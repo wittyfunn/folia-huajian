@@ -404,6 +404,204 @@ check('rhythm: too little audio gives no tempo; replays add up', async () => {
   assert.ok(again.snapshot().chromaFrames > short.snapshot().chromaFrames);
 });
 
+check('llm: tolerates trailing commas without mutating strings and reports truncated length clearly', async () => {
+  const { chatJson, extractJson } = await import('../src/llm.mjs');
+  assert.deepEqual(
+    extractJson('```json\n{"summary": "a, ] and b, }", "valence": 0.4, "energy": 0.5, "sections": [{"p": 1, "keyword": "x,}",},],}\n```'),
+    { summary: 'a, ] and b, }', valence: 0.4, energy: 0.5, sections: [{ p: 1, keyword: 'x,}' }] },
+  );
+  const truncatedFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: () => ({
+      choices: [{ message: { content: '{"valence": 0.3, "energy": 0.4, "sections": [{"p": 1' }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 1800, completion_tokens: 1800 },
+    }),
+  });
+  await assert.rejects(
+    () => chatJson({ fetch: truncatedFetch, baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test', model: 'm', temperature: 0.3, system: 's', user: 'u' }),
+    /截断/,
+  );
+});
+
+check('client: fallback temperature matches default 0.3 and settings copy has no stale seal/numerals', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/client.mjs', import.meta.url), 'utf8');
+  assert.ok(!src.includes('values.temperature ?? 0.5'), 'fallback temperature is still 0.5');
+  assert.ok(src.includes('values.temperature ?? 0.3'), 'fallback temperature should be 0.3');
+  assert.ok(!src.includes('页码和印章'), 'stale ornaments description still mentions 页码和印章');
+});
+
+check('emblems: motifs group emblems and calm intersects with quiet emblems', async () => {
+  const { EMBLEM_MOTIFS, QUIET_EMBLEMS, emblemsForMotif } = await import('../src/emblems.mjs');
+  assert.ok(EMBLEM_MOTIFS.celestial.includes('phases') && EMBLEM_MOTIFS.botanical.includes('petals'));
+  const calmEditorial = emblemsForMotif('editorial', true);
+  assert.ok(calmEditorial.length > 0 && calmEditorial.every((name) => QUIET_EMBLEMS.includes(name)), JSON.stringify(calmEditorial));
+  const celestial = emblemsForMotif('celestial', false);
+  assert.deepEqual(celestial, EMBLEM_MOTIFS.celestial);
+  assert.deepEqual(emblemsForMotif('unknown', true), QUIET_EMBLEMS);
+  assert.deepEqual(emblemsForMotif('constructor', false), await import('../src/emblems.mjs').then((m) => m.EMBLEM_NAMES));
+  assert.deepEqual(emblemsForMotif('toString', true), QUIET_EMBLEMS);
+});
+
+check('direction v2: prompt drops stale copy, validates motif & style, and respects calm veto', async () => {
+  const { DIRECTION_VERSION, MIN_DIRECTION_VERSION } = await import('../src/direction.mjs');
+  const { EMBLEM_MOTIFS, QUIET_EMBLEMS } = await import('../src/emblems.mjs');
+  assert.equal(DIRECTION_VERSION, 2);
+  assert.equal(MIN_DIRECTION_VERSION, 1);
+  const { analysis, fixture } = planFor('ballad');
+  const { system } = buildPrompt({ analysis, song: fixture.song, theme: fixture.theme, duration: fixture.duration });
+  assert.ok(!system.includes('空心字') && !system.includes('色块底板') && !system.includes('配印章') && !system.includes('- seal：'), 'system prompt still has stale copy');
+  assert.ok(system.includes('motif') && system.includes('style'), 'system prompt should expose motif and style');
+
+  const sadSections = analysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({ p: p.index, style: 'shards', motion: 'punchy' }));
+  const sadDir = validateDirection({ valence: 0.2, energy: 0.35, motif: 'editorial', sections: sadSections }, analysis);
+  assert.equal(sadDir.v, 2);
+  assert.equal(sadDir.motif, 'editorial');
+  assert.equal(sadDir.sections[0].style, 'shards');
+  const sadPlan = buildPlan({ analysis, direction: sadDir, seed: 3, segment: fallbackSegment, song: fixture.song });
+  assert.ok(sadPlan.calm);
+  assert.ok(sadPlan.shots.every((s) => s.layout !== 'shards'), 'calm song must veto shards even if AI asks');
+  assert.ok(sadPlan.shots.every((s) => QUIET_EMBLEMS.includes(s.emblem)), 'calm song must stay within quiet emblems');
+
+  const anthem = planFor('anthem');
+  const anthemSections = anthem.analysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({
+    p: p.index,
+    style: p.kind === 'verse' ? 'world' : 'shards',
+  }));
+  const anthemDir = validateDirection({ valence: 0.8, energy: 0.85, motif: 'celestial', sections: anthemSections }, anthem.analysis);
+  const anthemPlan = buildPlan({ analysis: anthem.analysis, direction: anthemDir, seed: 5, segment: fallbackSegment, song: anthem.fixture.song });
+  assert.ok(anthemPlan.shots.every((s) => EMBLEM_MOTIFS.celestial.includes(s.emblem)), 'celestial motif should guide emblem selection');
+  assert.ok(anthemPlan.shots.some((s) => s.layout === 'world'), 'AI style world should enable 浮名 on eligible verse');
+  assert.ok(anthemPlan.shots.some((s) => s.layout === 'shards'), 'AI style shards should enable 心象 on lively song');
+
+  // Prototype-key or non-string values must be rejected cleanly without throwing in buildPlan.
+  const hostile = validateDirection({ valence: 0.6, energy: 0.7, motif: 'constructor', sections: [{ p: 1, style: ['world'], scene: 'toString' }] }, anthem.analysis);
+  assert.equal(hostile.motif, null);
+  assert.equal(hostile.sections[0].style, null);
+  assert.equal(hostile.sections[0].scene, null);
+  assert.doesNotThrow(() => buildPlan({ analysis: anthem.analysis, direction: hostile, seed: 9, segment: fallbackSegment, song: anthem.fixture.song }));
+});
+
+check('director: accepts legacy v1 cached directions without calling AI', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const analysis = analyzeLyrics(SONGS.ballad.lines);
+  const fp = lyricFingerprint(analysis);
+  const mem = new Map([['dir:fixture:ballad', { fp, d: { v: 1, src: 'ai', summary: '旧缓存', valence: 0.25, energy: 0.35, warmth: 0.4, palette: [], weather: 'rain', sections: [] } }]]);
+  let fetched = 0;
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => 'sk-test' },
+    net: { fetch: async () => { fetched += 1; throw new Error('should not fetch'); } },
+    storage: {
+      get: async (k) => mem.get(k),
+      set: async (k, v) => mem.set(k, v),
+      delete: async (k) => mem.delete(k),
+    },
+    playback: {},
+    omni: {},
+  };
+  const store = createStore(folium.storage, folium.log);
+  const director = createDirector({ folium, store, getConfig: () => ({ ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 }) });
+  const handle = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: SONGS.ballad.duration, live: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(handle.entry.status, 'cached');
+  assert.equal(handle.direction.summary, '旧缓存');
+  assert.equal(fetched, 0);
+  director.dispose();
+});
+
+check('pace: effectiveBpm corrects double-time slow ballads and half-time fast vocals', async () => {
+  const { effectiveBpm, paceOf } = await import('../src/plan.mjs');
+  assert.equal(effectiveBpm(140, 2.0, false), 70);
+  assert.equal(effectiveBpm(136, 3.1, true), 68);
+  assert.equal(effectiveBpm(64, 4.5, false), 128);
+  assert.equal(effectiveBpm(128, 3.8, false), 128);
+  assert.equal(paceOf({ density: 2.1, bpm: 140, calm: false }), 'slow');
+  assert.equal(paceOf({ density: 4.5, bpm: 64, calm: false }), 'fast');
+});
+
+check('local mood: handles Japanese lyrics and calibrated upbeat audio without inflating slow ballads', async () => {
+  const jpLines = [
+    { fullText: '雨の夜に涙がこぼれる', startTime: 4, endTime: 9, renderHints: { renderEndTime: 9.5 } },
+    { fullText: 'さよならさえ言えないまま 寂しい', startTime: 10, endTime: 15, renderHints: { renderEndTime: 15.5 } },
+  ];
+  const jpAnalysis = analyzeLyrics(jpLines);
+  const jp = localDirection({ analysis: jpAnalysis, song: { title: '雨の夜' }, theme: null, audio: { bpm: 140, confidence: 0.8, loudness: 0.35, mode: 'minor', modeConfidence: 0.6 } });
+  assert.ok(jp.valence < 0.4, `jp valence ${jp.valence}`);
+  assert.ok(jp.energy < 0.55, `slow jp ballad with double-time 140 bpm got inflated energy ${jp.energy}`);
+  assert.equal(jp.weather, 'rain');
+
+  const anthemAnalysis = analyzeLyrics(SONGS.anthem.lines);
+  const upbeat = localDirection({
+    analysis: anthemAnalysis,
+    song: SONGS.anthem.song,
+    theme: null,
+    audio: { bpm: 128, confidence: 0.85, loudness: 0.72, mode: 'major', modeConfidence: 0.7 },
+  });
+  assert.ok(upbeat.energy >= 0.72, `upbeat energy ${upbeat.energy} too low`);
+});
+
+check('rhythm: short spectrum does not crash and remaps after a pause to full spectrum', async () => {
+  const { createRhythm } = await import('../src/rhythm.mjs');
+  const rhythm = createRhythm({ rate: 44100 });
+  const tiny = new Uint8Array(8).fill(120);
+  rhythm.feed(0.1, tiny, 0.5, 0.016);
+  rhythm.feed(0.12, tiny, 0.5, 0.016);
+  assert.equal(rhythm.estimate().bpm, null);
+  // Pause/gap clears `previous`; resuming with a full spectrum must remap bins.
+  rhythm.feed(0.15, null, 0, 0);
+  synthSong(rhythm, { bpm: 120, seconds: 15, notes: scale(0, false), start: 1 });
+  assert.ok(rhythm.snapshot().chromaFrames > 100, `chromaFrames=${rhythm.snapshot().chromaFrames}`);
+});
+
+check('transparent surface: stage hides grain & tracks surface key, shots enable shadow and normal blend', async () => {
+  const fs = await import('node:fs');
+  const stageSrc = fs.readFileSync(new URL('../src/stage.mjs', import.meta.url), 'utf8');
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(stageSrc.includes('transparent: Boolean(surface.transparent)'), 'stage should expose colors.transparent');
+  assert.ok(stageSrc.includes('!colors.transparent'), 'stage should hide grain on transparent surfaces');
+  assert.ok(stageSrc.includes('ctx.getSurface?.()?.transparent'), 'keyOfLook should track surface.transparent');
+  assert.ok(shotsSrc.includes('colors.transparent'), 'shots should adapt shadow and blend mode for transparent surfaces');
+});
+
+check('providers: supports Command Code preset, reasoning_effort none and singular completion URL typo', async () => {
+  const { PROVIDERS, THINKING_OFF, endpointUrl, thinkingMethodFor } = await import('../src/providers.mjs');
+  assert.equal(PROVIDERS.commandcode.url, 'https://api.commandcode.ai/provider/v1');
+  assert.equal(thinkingMethodFor({ method: 'auto', provider: 'custom', url: 'https://api.commandcode.ai/provider/v1' }), 'reasoning_effort_none');
+  assert.deepEqual(THINKING_OFF.reasoning_effort_none, { reasoning_effort: 'none' });
+  assert.equal(endpointUrl('https://api.commandcode.ai/provider/v1/chat/completion', 'chat/completions'), 'https://api.commandcode.ai/provider/v1/chat/completions');
+});
+
+check('director: describe and reanalyze work from settings page before stage mounts', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const song = { id: 'ballad', title: '雨停以后', artist: '花笺测试', source: 'fixture', ref: null };
+  const mem = new Map([['dir:fixture:ballad', { fp: 'x', d: { v: 2, src: 'ai', summary: '雨夜思念', valence: 0.2, energy: 0.3, warmth: 0.3, motif: 'celestial', sections: [] } }]]);
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => 'sk-test' },
+    net: { fetch: async () => { throw new Error('unused'); } },
+    storage: {
+      get: async (k) => mem.get(k),
+      set: async (k, v) => mem.set(k, v),
+      delete: async (k) => mem.delete(k),
+    },
+    playback: { getState: () => ({ song }) },
+    omni: {},
+  };
+  const store = createStore(folium.storage, folium.log);
+  const director = createDirector({ folium, store, getConfig: () => ({ ai: true, prefetch: false, provider: 'commandcode', baseUrl: '', model: 'deepseek/deepseek-v4.1-flash-fast', thinking: 'auto', temperature: 0.3 }) });
+  const desc = await director.describe();
+  assert.ok(desc.includes('雨夜思念') && desc.includes('星月'), desc);
+  const msg = await director.reanalyze();
+  assert.ok(msg.includes('已清除') && !mem.has('dir:fixture:ballad'), msg);
+  director.dispose();
+});
+
 const { plan } = planFor('ballad');
 console.log('\nballad plan:', plan.paragraphs.map((p) => `P${p.index} ${p.kind}→${p.scene}/${p.weather}${p.accent ? `+${p.accent}` : ''}${p.keyword ? `「${p.keyword.text}」` : ''}`).join('  '));
 const anthem = planFor('anthem').plan;

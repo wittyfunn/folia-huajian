@@ -185,6 +185,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const computeColors = () => {
       const theme = ctx.getTheme();
       const daylight = Boolean(theme.isDaylight);
+      const surface = ctx.getSurface?.() ?? { transparent: false };
+      const transparent = Boolean(surface.transparent);
       const ink = parseColor(theme.primaryColor, daylight ? '#1b1b1f' : '#f4f1ea');
       const accent = parseColor(theme.accentColor, daylight ? '#8a5a2b' : '#e8c48a');
       const palette = (plan?.palette ?? ['#ffffff']).map((css) => {
@@ -194,6 +196,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       const warm = daylight ? mix(parseColor('#c77a2c'), ink, 0.25) : mix(parseColor('#ffbd6e'), palette[0], 0.2);
       colors = {
         daylight,
+        transparent: Boolean(surface.transparent),
         ink: toNumber(ink),
         inkColor: ink,
         accent,
@@ -210,13 +213,12 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         hotTint: colors.hot,
         rain: toNumber(daylight ? mix(parseColor('#5d6f86'), ink, 0.3) : mix(parseColor('#c4d3e6'), ink, 0.15)),
       });
-      particles.setDaylight(daylight);
-      const surface = ctx.getSurface?.() ?? { transparent: false };
+      particles.setDaylight(daylight || transparent);
       field.forEach((light, i) => {
-        light.visible = !surface.transparent;
+        light.visible = !transparent;
         light.tint = toNumber(daylight ? mix(palette[i % palette.length], WHITE, 0.5) : palette[i % palette.length]);
       });
-      vignette.visible = !surface.transparent;
+      vignette.visible = !transparent;
       vignette.tint = daylight ? toNumber(mix(ink, WHITE, 0.6)) : 0x000000;
     };
 
@@ -251,10 +253,21 @@ export const mountStage = ({ folium, container, ctx, director }) => {
 
     const applyPlan = () => {
       note(`plan ${handle.entry?.status ?? ''}`);
+      const wasCalm = Boolean(plan?.calm);
       plan = buildPlan({ analysis: handle.analysis, direction: handle.direction, seed, segment, song: ctx.song, tempo: handle.entry?.audio ?? null });
-      scenes.setPlan(plan, handle.analysis, ctx.song, lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get()));
+      const now = lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get());
+      scenes.setPlan(plan, handle.analysis, ctx.song, now);
       particles.setPlan(plan);
       computeColors();
+      // Entering calm mid-song (e.g. AI confirms a sad song): drop any active punchy shot, flash or shell.
+      if (!wasCalm && plan.calm && lastTime !== null) {
+        punch = 0;
+        pulse = 0;
+        rgbKick = 0;
+        hits.length = 0;
+        particles.onSeek(now);
+        scenes.rebuild();
+      }
       dirty = true;
     };
 
@@ -491,7 +504,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         light.alpha = fieldAlpha * (i === 0 ? 1 : 0.75);
       });
       vignette.alpha = colors.daylight ? 0.14 : 0.5;
-      const grainOn = settings().grain !== false && autoBudget > 0.45;
+      const grainOn = settings().grain !== false && autoBudget > 0.45 && !colors.transparent;
       grain.visible = grainOn;
       if (grainOn) {
         const tick = Math.floor(t * 24);
@@ -533,7 +546,13 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const overlay = document.createElement('div');
     overlay.style.cssText = 'position:absolute;left:14px;bottom:12px;font:11px/1.5 system-ui,sans-serif;color:rgba(255,255,255,.6);text-shadow:0 1px 2px rgba(0,0,0,.6);white-space:pre;';
     host.appendChild(overlay);
-    const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '巨字', collage: '拼贴' };
+    const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '冲击', collage: '动感' };
+    const LAYOUT_NAMES = {
+      orbit: '环绕', impact: '冲击', column: '杂志栏', ribbon: '横带', scatter: '散布', tableau: '小诗',
+      stairs: '阶梯', split: '对角', drop: '侧栏', rhythm: '交替', lyric: '流光', cloud: '云阶',
+      shards: '心象', world: '浮名', page: '诗稿页', vertical: '竖排页', type: '凝彩', hero: '巨字',
+    };
+    const MOTIF_NAMES = { celestial: '星月', botanical: '花木', geometric: '几何', editorial: '取景' };
     const audioLine = (f) => {
       if (!f?.heard) return '节奏与调性：还在听';
       const bpm = f.bpm ? `${Math.round(f.bpm)} BPM（${f.confidence >= 0.45 ? '已对拍' : '不确定'}）` : '节奏还没听出来';
@@ -552,12 +571,14 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       const scene = p?.scene ? SCENE_NAMES[p.scene] : '—';
       const weather = WEATHER_NAMES[p?.weather ?? plan.weather] ?? '';
       const accent = p?.accent ? ` + ${WEATHER_NAMES[p.accent]}` : '';
+      const motif = plan.motif && MOTIF_NAMES[plan.motif] ? ` · 意象 ${MOTIF_NAMES[plan.motif]}` : '';
       const shot = currentShot;
-      const recipe = shot ? `${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${shot.layout} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
+      const layoutLabel = shot ? (LAYOUT_NAMES[shot.layout] ?? shot.layout) : '';
+      const recipe = shot ? `${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${layoutLabel} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
       overlay.textContent = [
         `花笺 · ${STATUS_TEXT[entry.status] ?? entry.status}${d.summary ? ` · ${d.summary}` : ''}`,
         audioLine(entry.audio),
-        `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}  ·  ${scene} / ${weather}${accent}`,
+        `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}${motif}  ·  ${scene} / ${weather}${accent}`,
         recipe,
         `平均 ${cost.toFixed(1)} ms · 峰值 ${peak.toFixed(1)} ms · ${particleCount} 粒子 · 预算 ${(autoBudget * 100).toFixed(0)}%`,
       ].join('\n');
@@ -580,7 +601,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const keyOfLook = () => {
       const theme = ctx.getTheme();
       const font = fonts();
-      return [font.family, font.weight, theme.primaryColor, theme.accentColor, theme.isDaylight, JSON.stringify(theme.wordColors ?? null), settings().fontScale, settings().typeface, settings().ornaments, ctx.getDisplay?.().lyricsFontScale].join('|');
+      return [font.family, font.weight, theme.primaryColor, theme.accentColor, theme.isDaylight, Boolean(ctx.getSurface?.()?.transparent), JSON.stringify(theme.wordColors ?? null), settings().fontScale, settings().typeface, settings().ornaments, ctx.getDisplay?.().lyricsFontScale].join('|');
     };
     lookKey = keyOfLook();
     const offChange = ctx.onChange(() => {

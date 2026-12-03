@@ -1,9 +1,9 @@
 /// <reference path="../dev/folium.d.ts" />
-// 花笺 — a lyric animation mode for Folia. Editorial typography (outline
-// keywords, hairlines, seals, poem-draft and vertical layouts) and a full set
-// of light (rain, snow, petals, fireflies, embers, stars, the sparkler,
-// fireworks), staged per paragraph by an AI director that reads each song once.
-// The director is optional: without it a local reading of the lyric directs.
+// 花笺 — a lyric animation mode for Folia. Editorial typography (line-art
+// emblems, hairlines, poem-draft, vertical and tempo-adapted layouts) and a
+// full set of light (rain, snow, petals, fireflies, embers, stars, the
+// sparkler, fireworks), staged per paragraph by an AI director that reads each
+// song once. The director is optional: without it a local reading directs.
 //
 // This file wires settings, commands and the visualizer to the director
 // (director.mjs) and the stage (stage.mjs).
@@ -36,6 +36,7 @@ const SECTION_SETTINGS = [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },
       { value: 'thinking', label: T('thinking: disabled（DeepSeek、智谱、豆包）', 'thinking: disabled') },
       { value: 'enable_thinking', label: T('enable_thinking: false（通义千问、硅基流动）', 'enable_thinking: false') },
+      { value: 'reasoning_effort_none', label: T('reasoning_effort: none（Command Code、OpenAI 新版）', 'reasoning_effort: none') },
       { value: 'reasoning_effort', label: T('reasoning_effort: low（OpenAI、Gemini）', 'reasoning_effort: low') },
       { value: 'none', label: T('不发送（模型本身不思考时）', 'Send nothing') },
     ] },
@@ -53,7 +54,7 @@ const VISUAL_SETTINGS = [
     { value: 'serif', label: T('宋体（衬线）', 'Serif') },
     { value: 'sans', label: T('黑体（无衬线）', 'Sans') },
   ] },
-  { key: 'ornaments', type: 'boolean', label: T('版式装饰', 'Ornaments'), description: T('细线、边框、页码和印章', 'Hairlines, frames, numerals and seals'), defaultValue: true },
+  { key: 'ornaments', type: 'boolean', label: T('版式装饰', 'Ornaments'), description: T('线描徽章、网格、五线谱和辅助线', 'Line-art emblems, grids, staves and guides'), defaultValue: true },
   { key: 'grain', type: 'boolean', label: T('胶片颗粒', 'Film grain'), defaultValue: true },
   { key: 'quality', type: 'select', label: T('画质', 'Quality'), description: T('“自动”在电脑吃力时自动减少粒子；“省电”限制在 30 帧', '"Auto" thins particles under load; "Eco" caps at 30 fps'), defaultValue: 'auto', options: [
     { value: 'auto', label: T('自动', 'Auto') },
@@ -110,8 +111,15 @@ export default async function activate(folium) {
   });
   command('test', '花笺：测试 AI 连接', 'Huajian: test AI connection', async () => {
     const report = await director.testConnection();
-    if (report.chatError) return `连接失败：${report.chatError}`;
-    if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
+    if (report.chatError) {
+      const sample = report.models?.length ? `；可用模型示例：${report.models.slice(0, 6).join(', ')}` : '';
+      return `连接失败：${report.chatError}${report.modelListed === false ? sample : ''}`;
+    }
+    if (!report.chat) {
+      if (report.modelsError) return `获取模型失败：${report.modelsError}`;
+      const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
+      return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
+    }
     return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议在设置里换一种关闭思考的方式' : ''}`;
   }, ['测试', '连接']);
   command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);

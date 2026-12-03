@@ -1,4 +1,4 @@
-// 花笺 1.0.2 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺 1.2.0 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 import * as PIXI from './vendor/pixi.min.mjs';
 
@@ -361,22 +361,24 @@ const { clamp } = __motion;
 
 const SAD = ['泪', '哭', '痛', '伤', '孤单', '孤独', '寂寞', '离开', '分手', '再见', '告别', '遗憾', '回忆', '想念', '思念', '错过', '失去',
   '后悔', '心碎', '难过', '悲', '等待', '放手', '不再', '曾经', '叹', '苦', '碎', '散', '忘', '梦醒', '一个人', '空', '冷', '黑夜', '凋',
-  'lonely', 'cry', 'tears', 'goodbye', 'miss', 'alone', 'broken', 'sorry', 'lost', 'pain', 'hurt', 'gone', 'cold', 'regret', 'fade', 'empty', 'sad'];
+  '涙', '泣', '寂し', 'さよなら', '別れ', '悲し', '痛み', '切な', '消え',
+  'lonely', 'cry', 'tears', 'goodbye', 'miss', 'alone', 'broken', 'sorry', 'lost', 'pain', 'hurt', 'gone', 'cold', 'regret', 'fade', 'empty', 'sad', 'heartbreak', 'shadow', 'sorrow', 'ache'];
 const BRIGHT = ['笑', '快乐', '开心', '阳光', '自由', '飞', '跳', '奔跑', '梦想', '青春', '燃', '嗨', '耶', '幸福', '甜', '希望', '未来', '一起',
-  '派对', '舞', '庆祝', 'happy', 'smile', 'sunshine', 'dance', 'party', 'free', 'fly', 'shine', 'yeah', 'fun', 'alive', 'tonight', 'together', 'jump'];
-const CALM = ['轻', '慢', '静', '温柔', '晚风', '安静', '呼吸', '睡', '摇篮', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep'];
-const INTENSE = ['燃', '冲', '炸', '狂', '吼', '战', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock'];
-const WARM = ['阳光', '火', '夏', '暖', '金', '黄昏', '夕阳', '灯', 'sun', 'summer', 'warm', 'gold', 'fire'];
-const COLD = ['冷', '雪', '冬', '蓝', '雨', '夜', '冰', '霜', '海', 'cold', 'snow', 'winter', 'blue', 'rain', 'ice', 'night'];
+  '派对', '舞', '庆祝', '笑顔', '輝く', '走る', '夢', '明日',
+  'happy', 'smile', 'sunshine', 'dance', 'party', 'free', 'fly', 'shine', 'yeah', 'fun', 'alive', 'tonight', 'together', 'jump', 'rise', 'higher', 'electric', 'victory', 'celebrate'];
+const CALM = ['轻', '慢', '静', '温柔', '晚风', '安静', '呼吸', '睡', '摇篮', '静か', '優し', 'そっと', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep'];
+const INTENSE = ['燃', '冲', '炸', '狂', '吼', '战', '叫ぶ', '燃え', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock', 'rhythm'];
+const WARM = ['阳光', '火', '夏', '暖', '金', '黄昏', '夕阳', '灯', '太陽', '夏', '温も', 'sun', 'summer', 'warm', 'gold', 'fire', 'glow'];
+const COLD = ['冷', '雪', '冬', '蓝', '雨', '夜', '冰', '霜', '海', '冷た', '夜空', 'cold', 'snow', 'winter', 'blue', 'rain', 'ice', 'night'];
 
 /** Imagery → the ambient element that draws it. */
 const IMAGERY = {
   rain: ['雨', 'rain'],
-  snow: ['雪', 'snow', '冬天', 'winter'],
-  petals: ['花', '樱', 'flower', 'bloom', 'petal', 'blossom', '春天'],
-  stars: ['星', '银河', '宇宙', '月', 'star', 'galaxy', 'moon', 'universe'],
-  fireflies: ['萤', '夏夜', 'firefly', 'fireflies', '灯火'],
-  embers: ['火', '烟', '灰烬', '余烬', '落叶', '秋', 'fire', 'ember', 'ash', 'autumn'],
+  snow: ['雪', 'snow', '冬天', 'winter', '冬'],
+  petals: ['花', '樱', '桜', 'flower', 'bloom', 'petal', 'blossom', '春天', '春'],
+  stars: ['星', '银河', '宇宙', '月', '夜空', 'star', 'galaxy', 'moon', 'universe'],
+  fireflies: ['萤', '蛍', '夏夜', 'firefly', 'fireflies', '灯火'],
+  embers: ['火', '烟', '灰烬', '余烬', '落叶', '秋', '炎', 'fire', 'ember', 'ash', 'autumn'],
 };
 
 const LATIN = /^[a-z' ]+$/;
@@ -427,13 +429,18 @@ const localMood = ({ analysis, song, theme, audio = null }) => {
   // the songs) across all 28 songs, and quiet songs bottomed out at 0.05. A plain affine lift.
   energy = clamp(0.3 + 0.75 * clamp(energy, 0.05, 0.95), 0.05, 0.95);
 
-  // What the song sounded like, when it has been heard: tempo and loudness lift or calm the energy,
-  // a clear major or minor key nudges the brightness. shortcut: uncalibrated weights, refit them
-  // against the AI's readings (dir:* entries) once enough songs have audio features.
+  // What the song sounded like, when it has been heard: cross-check BPM against vocal density
+  // to avoid double-time ballads reading as high-energy, then blend calibrated tempo & loudness.
   if (audio?.bpm && audio.confidence >= 0.4) {
-    const tempo = clamp((audio.bpm - 70) / 90);
-    const loud = audio.loudness === null ? 0.5 : clamp((audio.loudness - 0.35) / 0.4);
-    energy = clamp(0.5 * energy + 0.5 * (0.15 + 0.45 * tempo + 0.4 * loud), 0.05, 0.95);
+    let bpm = audio.bpm;
+    if ((valence < 0.45 && bpm >= 120) || (bpm >= 132 && density < 2.6)) bpm /= 2;
+    else if (valence >= 0.45 && bpm <= 68 && density >= 4.2) bpm *= 2;
+    const tempo = clamp((bpm - 65) / 90);
+    const loud = audio.loudness === null || audio.loudness === undefined ? 0.5 : clamp((audio.loudness - 0.25) / 0.5);
+    const audioEnergy = clamp(0.15 + 0.48 * tempo + 0.42 * loud);
+    energy = clamp(0.42 * energy + 0.58 * audioEnergy, 0.05, 0.95);
+    if (valence >= 0.5 && tempo >= 0.6 && loud >= 0.6) energy = Math.max(energy, 0.72);
+    if (valence < 0.4 && density < 2.6 && tempo < 0.3) energy = Math.min(energy, 0.48);
   }
   let shade = 0;
   if (audio?.mode && audio.modeConfidence >= 0.3) shade = (audio.mode === 'major' ? 0.06 : -0.06) * audio.modeConfidence;
@@ -450,7 +457,15 @@ const localMood = ({ analysis, song, theme, audio = null }) => {
   else if (valence > 0.62 && energy > 0.55) weather = 'dust';
   else weather = warmth > 0.55 ? 'fireflies' : 'dust';
 
-  return { valence: clamp(valence + shade, 0.05, 0.95), energy, warmth, weather, imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name) };
+  const motif = weather === 'stars' || weather === 'rain' || weather === 'snow'
+    ? 'celestial'
+    : weather === 'petals' || weather === 'fireflies'
+      ? 'botanical'
+      : weather === 'embers' || energy >= 0.65
+        ? 'geometric'
+        : null;
+
+  return { valence: clamp(valence + shade, 0.05, 0.95), energy, warmth, weather, motif, imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name) };
 };
 return { localMood };
 })();
@@ -465,17 +480,30 @@ const __direction = (() => {
 
 const { clamp } = __motion;
 const { localMood } = __mood;
-const { normalizeText, WIDE } = __lyrics;
+const { normalizeText } = __lyrics;
 
-const DIRECTION_VERSION = 1;
+const DIRECTION_VERSION = 2;
+const MIN_DIRECTION_VERSION = 1;
 
 const SCENES = {
-  center: '居中独白：一句居中，细线随演唱生长，克制、通用',
-  stanza: '诗稿：靠一侧排成竖向堆叠的诗行，旧句变淡上移，像手写稿，适合叙事、回忆、伤感',
-  vertical: '竖排：中文竖排从右往左，配印章，古典、留白，适合安静伤感或中国风（只适合中文短句）',
-  hero: '巨字：把关键词放成巨大的空心字压在背后，歌词在前，适合副歌、情绪最满的地方',
-  collage: '拼贴：词块错落、带色块底板，跳跃热闹，只适合欢快有力的段落',
-  whisper: '低语：小字偏在一角，大量留白，适合前奏、间奏、尾声、气口',
+  center: '整组排字（均衡错落）：按句读排成一组，主词放大，克制、通用',
+  stanza: '诗稿整页：全段沿页边线或交替留白排版，适合叙事、回忆、伤感主歌',
+  vertical: '竖排整页：中文古风竖排从右往左、配稿纸竖格，适合安静伤感或中国风（只适合中文短句）',
+  hero: '强对比冲击：主词放大到 3~5 倍作为视觉中心，适合副歌和情绪最满的地方',
+  collage: '动感节奏编排：散布、大小交替、心象等高能量排法，只适合欢快有力的段落',
+  whisper: '留白小诗：轻巧克制、大量留白，适合前奏、间奏、尾声、气口',
+};
+const MOTIFS = {
+  celestial: '星月宇宙：月相环、星座连线、行星环、珠串轨道，适合夜晚、思念、宇宙、遥远',
+  botanical: '花草自然：花瓣曼陀罗、生命之花、柔和圆环，适合温柔、青春、季节、雨雪花木',
+  geometric: '几何结构：刻度圆、套叠菱形、六边形、原子轨道，适合热血、都市、力量、节奏感强',
+  editorial: '取景精密：取景框、雷达刻度、标尺几何，适合说唱、现代感、都市叙事、酷炫节拍',
+};
+const STYLES = {
+  auto: '自动：按歌曲速度和情绪自动混合整组排字',
+  flowing: '流光 / 云阶：舒缓漂浮或阶梯错落，适合抒情、慢歌、留白感强的段落',
+  shards: '心象碎片：逐字沿路径散开漂动，只适合快节奏、动感有力的段落',
+  world: '浮名长卷：整段铺在大画布上镜头逐句飞跃，适合语速密集的说唱或快节奏主歌',
 };
 const WEATHERS = {
   none: '无',
@@ -491,7 +519,7 @@ const MOTIONS = {
   gentle: '静：字像墨晕开、雨滴落下、镜头对焦那样慢慢出现，缓慢推拉，溶解转场',
   lyrical: '抒：字升起、翻转、波浪式出现，演唱时轻轻鼓起，推拉摇移，柔和转场',
   dramatic: '烈而不闹：盖章、冲镜、拉伸、乱码解码，闪白和故障切换，适合伤感或悲壮的高潮',
-  punchy: '燃：弹跳、落下回弹、爆开、故障，甩镜和闪切，词块配色板，只适合欢快热烈的段落',
+  punchy: '燃：弹跳、落下回弹、爆开、故障，甩镜和闪切，只适合欢快热烈的段落',
 };
 const ACCENTS = {
   sparkler: '线香花火：一点小小的火花噼啪作响，伤感歌的高潮和回忆最合适',
@@ -520,12 +548,15 @@ const SYSTEM = `你是歌词动画的视觉导演。读懂一首歌后，为它�
 - palette：2~4 个 #rrggbb，用于粒子和装饰。要和情绪一致、彼此和谐、偏柔和；只有热烈欢快的歌才用高饱和色。
 - weather：整首歌的氛围元素，从下面选一个：
 ${list(WEATHERS)}
-- seal：最能代表这首歌的一个汉字，盖成印章；英文歌可以给空字符串。
-- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "weather": 这一段的元素, "burst": 0~1 火花或烟花的强度, "keyword": 这一段最值得放大的一个词}
+- motif：整首歌背景线描徽章的意象风格，从下面选一个：
+${list(MOTIFS)}
+- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "style": 镜头语言偏好, "weather": 这一段的元素, "burst": 0~1 火花或烟花的强度, "keyword": 这一段最值得放大的一个词}
   motion 决定字怎么进场、怎么唱、怎么退场，以及镜头和转场的力度，从下面选：
 ${list(MOTIONS)}
   scene 从下面选：
 ${list(SCENES)}
+  style 可选，决定是否偏向某套特色镜头语言，从下面选（不确定填 auto）：
+${list(STYLES)}
   weather 可以沿用整首的元素，也可以从上面的氛围元素或下面的点睛元素里选：
 ${list(ACCENTS)}
   点睛元素要省着用：一首歌最多 2~4 个段落用 sparkler 或 fireworks，留给副歌和最高潮，其余段落用氛围元素。
@@ -574,6 +605,7 @@ const buildPrompt = ({ analysis, song, theme, duration, audio = null }) => {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const unit = (value) => (value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : clamp(Number(value)));
+const ownKey = (vocab, value) => (typeof value === 'string' && Object.hasOwn(vocab, value) ? value : null);
 
 /* A keyword is kept only when it is really in the paragraph's lyric. */
 const keywordIn = (paragraph, analysis, raw) => {
@@ -599,22 +631,24 @@ const validateDirection = (json, analysis) => {
     .map((color) => String(color).trim())
     .filter((color) => HEX.test(color))
     .slice(0, 4);
-  const sealChar = Array.from(String(json.seal ?? '')).find((char) => WIDE.test(char)) ?? '';
+  const motif = ownKey(MOTIFS, json.motif);
   const sections = [];
   for (const raw of Array.isArray(json.sections) ? json.sections : []) {
     const p = Number.parseInt(raw?.p ?? String(raw?.P ?? '').replace(/^P/i, ''), 10);
     const paragraph = analysis.paragraphs[p];
     if (!paragraph || paragraph.kind === 'credits' || sections.some((s) => s.p === p)) continue;
-    const scene = SCENES[raw.scene] ? raw.scene : null;
-    const weather = WEATHERS[raw.weather] || ACCENTS[raw.weather] ? raw.weather : null;
+    const scene = ownKey(SCENES, raw?.scene);
+    const style = ownKey(STYLES, raw?.style);
+    const weather = ownKey(WEATHERS, raw?.weather) ?? ownKey(ACCENTS, raw?.weather);
     sections.push({
       p,
-      energy: unit(raw.energy),
-      motion: MOTIONS[raw.motion] ? raw.motion : null,
+      energy: unit(raw?.energy),
+      motion: ownKey(MOTIONS, raw?.motion),
       scene,
+      style,
       weather,
-      burst: unit(raw.burst),
-      keyword: keywordIn(paragraph, analysis, raw.keyword),
+      burst: unit(raw?.burst),
+      keyword: keywordIn(paragraph, analysis, raw?.keyword),
     });
   }
   return {
@@ -625,8 +659,8 @@ const validateDirection = (json, analysis) => {
     energy,
     warmth: unit(json.warmth) ?? 0.5,
     palette: palette.length >= 2 ? palette : [],
-    weather: WEATHERS[json.weather] ? json.weather : null,
-    seal: sealChar,
+    weather: ownKey(WEATHERS, json.weather),
+    motif,
     sections,
   };
 };
@@ -643,11 +677,11 @@ const localDirection = ({ analysis, song, theme, audio = null }) => {
     warmth: mood.warmth,
     palette: [],
     weather: mood.weather,
-    seal: '',
+    motif: mood.motif ?? null,
     sections: [],
   };
 };
-return { DIRECTION_VERSION, SCENES, WEATHERS, MOTIONS, ACCENTS, buildPrompt, validateDirection, localDirection };
+return { DIRECTION_VERSION, MIN_DIRECTION_VERSION, SCENES, MOTIFS, STYLES, WEATHERS, MOTIONS, ACCENTS, buildPrompt, validateDirection, localDirection };
 })();
 
 // ---- src/providers.mjs
@@ -668,6 +702,7 @@ const PROVIDERS = {
   volcengine: { label: '火山方舟（豆包）', url: 'https://ark.cn-beijing.volces.com/api/v3', thinking: 'thinking' },
   siliconflow: { label: '硅基流动 SiliconFlow', url: 'https://api.siliconflow.cn/v1', thinking: 'enable_thinking' },
   openrouter: { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
+  commandcode: { label: 'Command Code', url: 'https://api.commandcode.ai/provider/v1', thinking: 'reasoning_effort_none' },
   gemini: { label: 'Google Gemini（OpenAI 兼容端点）', url: 'https://generativelanguage.googleapis.com/v1beta/openai', thinking: 'reasoning_effort' },
   ollama: { label: 'Ollama（本机）', url: 'http://localhost:11434/v1', local: true },
   lmstudio: { label: 'LM Studio（本机）', url: 'http://localhost:1234/v1', local: true },
@@ -677,6 +712,7 @@ const PROVIDERS = {
 const THINKING_OFF = {
   thinking: { thinking: { type: 'disabled' } },
   enable_thinking: { enable_thinking: false },
+  reasoning_effort_none: { reasoning_effort: 'none' },
   reasoning_effort: { reasoning_effort: 'low' },
   none: {},
 };
@@ -688,6 +724,7 @@ const HOST_RULES = [
   [/volces\.com/, 'thinking'],
   [/dashscope|aliyuncs\.com/, 'enable_thinking'],
   [/siliconflow/, 'enable_thinking'],
+  [/commandcode\.ai/, 'reasoning_effort_none'],
   [/api\.openai\.com/, 'reasoning_effort'],
   [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
 ];
@@ -717,7 +754,7 @@ const endpointUrl = (base, endpoint) => {
   if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
   const cut = url.search(/[?#]/);
   const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
+  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions?|models)$/i, '');
   if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
   return `${path}/${endpoint}${query}`;
 };
@@ -743,6 +780,35 @@ const MAX_TOKENS = 1200;
 const MAX_ATTEMPTS = 6;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
+/* Strips structural trailing commas outside JSON string literals without touching string content. */
+const stripTrailingCommas = (text) => {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j += 1;
+      if (text[j] === '}' || text[j] === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+};
+
 const extractJson = (raw) => {
   let text = String(raw ?? '').trim();
   // Some local models wrap their answer in a <think> block even when asked not to.
@@ -753,7 +819,14 @@ const extractJson = (raw) => {
     const end = text.lastIndexOf('}');
     if (start !== -1 && end > start) text = text.slice(start, end + 1);
   }
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    // Minor trailing commas from weaker OpenAI-compatible endpoints (only outside strings).
+    const repaired = stripTrailingCommas(text);
+    if (repaired !== text) return JSON.parse(repaired);
+    throw error;
+  }
 };
 
 const contentOf = (message) => {
@@ -801,6 +874,7 @@ const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens =
     ...thinkingFields,
   };
   body[compat.maxTokensField ?? 'max_tokens'] = maxTokens;
+  if (compat.reasoningEffort && 'reasoning_effort' in body) body.reasoning_effort = compat.reasoningEffort;
   for (const field of compat.drop ?? []) delete body[field];
   return body;
 };
@@ -811,6 +885,9 @@ const nextCompat = (compat, body, errorText) => {
   const text = errorText.toLowerCase();
   if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
     return { ...compat, maxTokensField: 'max_completion_tokens' };
+  }
+  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort')) {
+    return { ...compat, reasoningEffort: 'low' };
   }
   const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
   const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
@@ -856,6 +933,9 @@ const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFi
       try {
         json = extractJson(text);
       } catch {
+        if (choice?.finish_reason === 'length') {
+          throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
+        }
         throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
       }
       return { json, usage, ms: Math.round(performance.now() - started), thought, compat };
@@ -912,7 +992,7 @@ const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, c
   }
   return report;
 };
-return { usageOf, chatJson, listModels, testConnection };
+return { extractJson, usageOf, chatJson, listModels, testConnection };
 })();
 
 // ---- src/random.mjs
@@ -987,14 +1067,14 @@ const __director = (() => {
 // for a few minutes.
 
 const { analyzeLyrics, lyricFingerprint, songKeyOf } = __lyrics;
-const { DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } = __direction;
+const { DIRECTION_VERSION, MIN_DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } = __direction;
 const { chatJson, testConnection } = __llm;
 const { THINKING_OFF, baseUrlFor, isLocalUrl, thinkingMethodFor } = __providers;
 const { hashString } = __random;
 
 const RETRY_AFTER_MS = 5 * 60 * 1000;
 const PREFETCH_DELAY_MS = 4000;
-const MAX_TOKENS = 1800;
+const MAX_TOKENS = 2600;
 
 const STATUS_TEXT = {
   local: '本地导演',
@@ -1092,7 +1172,8 @@ const createDirector = ({ folium, store, getConfig }) => {
       setStatus(entry, entry.ai ? entry.status : 'loading');
       try {
         const record = await store.getDirection(entry.key);
-        if (record?.d?.v === DIRECTION_VERSION && record.fp === entry.fingerprint) {
+        const version = Number(record?.d?.v);
+        if (version >= MIN_DIRECTION_VERSION && version <= DIRECTION_VERSION && record.fp === entry.fingerprint) {
           entry.ai = record.d;
           setStatus(entry, 'cached');
           return;
@@ -1236,7 +1317,8 @@ const createDirector = ({ folium, store, getConfig }) => {
     if (typeof folium.omni?.getLyrics !== 'function') return;
     try {
       const stored = await store.getDirection(key);
-      if (stored?.d?.v === DIRECTION_VERSION) return;
+      const version = Number(stored?.d?.v);
+      if (version >= MIN_DIRECTION_VERSION && version <= DIRECTION_VERSION) return;
       const lyrics = await folium.omni.getLyrics(song);
       if (!lyrics?.lines?.length) return;
       const entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
@@ -1327,15 +1409,38 @@ const createDirector = ({ folium, store, getConfig }) => {
 
     /** The entry of the song playing now, if a mount has seen it. */
     current() {
-      const key = songKeyOf(folium.playback?.getState?.().song ?? null);
-      return key ? entries.get(key) ?? null : null;
+      const song = folium.playback?.getState?.().song ?? null;
+      const key = songKeyOf(song);
+      if (key && entries.has(key)) return entries.get(key);
+      if (liveMounts.size > 0) return [...liveMounts][liveMounts.size - 1].entry;
+      return null;
     },
 
     /** Forgets the stored direction of the song playing now and asks again. */
     async reanalyze() {
-      const entry = this.current();
-      if (!entry) return '先在播放页用花笺放一首有歌词的歌';
       if (!configured()) return '还没有配置 AI：在 设置 → 模组 → 花笺 里选服务商、填模型和密钥';
+      let entry = this.current();
+      if (!entry) {
+        const song = folium.playback?.getState?.().song ?? null;
+        const key = songKeyOf(song);
+        if (!song || !key) return '先在播放页用花笺放一首有歌词的歌';
+        await store.forget(key);
+        if (song.ref && typeof folium.omni?.getLyrics === 'function') {
+          try {
+            const lyrics = await folium.omni.getLyrics(song);
+            if (lyrics?.lines?.length) {
+              entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
+              entry.ai = null;
+              entry.failedAt = 0;
+              enqueue(entry, true);
+              return `AI 正在后台重新分析《${song.title ?? '当前歌曲'}》，几秒后点“AI 怎么理解这首歌”或切回播放页即可看到`;
+            }
+          } catch {
+            // Fall through to cache-cleared message below.
+          }
+        }
+        return `已清除《${song.title ?? '当前歌曲'}》的旧缓存；切回播放页选中“花笺”歌词模式后会自动用新模型重新分析`;
+      }
       await store.forget(entry.key);
       entry.ai = null;
       entry.failedAt = 0;
@@ -1344,13 +1449,28 @@ const createDirector = ({ folium, store, getConfig }) => {
       return 'AI 正在重新读这首歌，几秒后画面会跟着变';
     },
 
-    describe() {
+    async describe() {
+      const format = (head, d) => {
+        const motifNames = { celestial: '星月', botanical: '花木', geometric: '几何', editorial: '取景' };
+        const motif = d.motif && motifNames[d.motif] ? ` · 意象 ${motifNames[d.motif]}` : '';
+        const mood = `明暗 ${d.valence.toFixed(2)} · 能量 ${d.energy.toFixed(2)} · 冷暖 ${d.warmth.toFixed(2)}${motif}`;
+        return [head, d.summary, mood].filter(Boolean).join('\n');
+      };
       const entry = this.current();
-      if (!entry) return '还没有用花笺放过这首歌';
-      const d = entry.ai ?? entry.local;
-      const head = `${STATUS_TEXT[entry.status] ?? entry.status}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
-      const mood = `明暗 ${d.valence.toFixed(2)} · 能量 ${d.energy.toFixed(2)} · 冷暖 ${d.warmth.toFixed(2)}`;
-      return [head, d.summary, mood].filter(Boolean).join('\n');
+      if (entry) {
+        const d = entry.ai ?? entry.local;
+        const head = `${STATUS_TEXT[entry.status] ?? entry.status}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
+        return format(head, d);
+      }
+      const song = folium.playback?.getState?.().song ?? null;
+      const key = songKeyOf(song);
+      if (key) {
+        const stored = await store.getDirection(key);
+        if (stored?.d && Number.isFinite(stored.d.valence) && Number.isFinite(stored.d.energy)) {
+          return format(`AI 导演（记忆 · ${song.title ?? '当前歌曲'}）`, stored.d);
+        }
+      }
+      return '还没有用花笺放过这首歌（请切回播放页并选择“花笺”歌词样式）';
     },
 
     async testConnection() {
@@ -2088,13 +2208,30 @@ const EMBLEMS = {
 const EMBLEM_NAMES = Object.keys(EMBLEMS);
 /** The quiet ones, for a sad song: no sweep, no crosshair. */
 const QUIET_EMBLEMS = ['orbits', 'phases', 'flower', 'dial', 'petals', 'constellation'];
+/** Thematic groups so the director can match line-art emblems to the song's imagery. */
+const EMBLEM_MOTIFS = {
+  celestial: ['phases', 'constellation', 'planet', 'orbits'],
+  botanical: ['petals', 'flower', 'orbits', 'dial'],
+  geometric: ['dial', 'diamond', 'hexagon', 'atom'],
+  editorial: ['viewfinder', 'radar', 'dial', 'diamond'],
+};
+
+/** Candidate emblems for a motif; a calm song always stays within QUIET_EMBLEMS. */
+const emblemsForMotif = (motif, calm = false) => {
+  const base = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
+  const themed = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif) ? EMBLEM_MOTIFS[motif] : null;
+  if (!themed) return base;
+  if (!calm) return themed;
+  const quiet = themed.filter((name) => QUIET_EMBLEMS.includes(name));
+  return quiet.length ? quiet : QUIET_EMBLEMS;
+};
 
 /** Draws an emblem of radius r on a Graphics (white; tint it). */
 const drawEmblem = (name, g, r, seed = 1) => {
   (EMBLEMS[name] ?? EMBLEMS.dial)(g, r, seed);
   return g;
 };
-return { EMBLEM_NAMES, QUIET_EMBLEMS, drawEmblem };
+return { EMBLEM_NAMES, QUIET_EMBLEMS, EMBLEM_MOTIFS, emblemsForMotif, drawEmblem };
 })();
 
 // ---- src/layouts.mjs
@@ -3080,7 +3217,7 @@ const { createRandom, hashString, weightedPick } = __random;
 const { WIDE, charTimings } = __lyrics;
 const { ACCENTS, WEATHERS, SCENES } = __direction;
 const { CALM, TEMPERAMENTS, orderFor, temperamentOf } = __kinetic;
-const { EMBLEM_NAMES, QUIET_EMBLEMS } = __emblems;
+const { EMBLEM_NAMES, QUIET_EMBLEMS, emblemsForMotif } = __emblems;
 const { MOVING_KINDS, pageStyleOf } = __layouts;
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
@@ -3281,6 +3418,7 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null }) =
       show,
       end,
       scene,
+      style: ai?.style ?? null,
       weather,
       accent,
       energy,
@@ -3336,7 +3474,8 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null }) =
   });
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
-  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm });
+  const motif = direction.motif ?? null;
+  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif });
   const { wipes } = stageParagraphs({ paragraphs, shots, seed, calm });
 
   // Title card: the song's name (and its credits) while the intro plays, when there is room.
@@ -3351,6 +3490,7 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null }) =
     mood,
     palette,
     weather: base,
+    motif,
     calm,
     paragraphs,
     shots,
@@ -3424,14 +3564,26 @@ const densityOf = (analysis, paragraph) => {
 const sungEndOf = (item) => (item.end > item.start + 0.3 ? Math.min(item.end, item.renderEnd + 1) : item.renderEnd);
 
 /**
+ * Cross-checks an audio BPM estimate against sung vocal density so a slow ballad heard at double
+ * time (~140 BPM) is folded back to half, and a rapid track heard at half time (~64 BPM) doubles.
+ */
+const effectiveBpm = (bpm, density, calm = false) => {
+  if (!Number.isFinite(bpm) || bpm <= 0) return null;
+  if ((calm && bpm >= 120) || (bpm >= 132 && density < 2.6)) return bpm / 2;
+  if (!calm && bpm <= 68 && density >= 4.2) return bpm * 2;
+  return bpm;
+};
+
+/**
  * A paragraph's pace: 'rap' when it is sung very densely, else from the heard tempo (or the density
  * until the tempo is heard): 'fast', 'slow' or 'mid'. A sad song is always taken slowly.
  */
 const paceOf = ({ density, bpm, calm }) => {
   if (density >= 5.5) return 'rap';
   if (calm) return 'slow';
-  if (bpm ? bpm >= 112 : density >= 4.2) return 'fast';
-  if (bpm ? bpm < 92 : density < 3) return 'slow';
+  const realBpm = effectiveBpm(bpm, density, calm);
+  if (realBpm ? realBpm >= 112 : density >= 4.2) return 'fast';
+  if (realBpm ? realBpm < 92 : density < 3) return 'slow';
   return 'mid';
 };
 /* The kinds a pace brings in (after Folia's modes): 流光 and 云阶 for slow songs, 心象 for fast ones. */
@@ -3497,9 +3649,10 @@ const groupLines = (analysis, paragraph, segment) => {
  * close and pushing in slowly. Neighbouring shots never repeat a kind; a returning chorus keeps its
  * motions but is set anew; its last return is set as big as it gets.
  */
-const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
+const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null }) => {
   const shots = [];
   const recipesByParagraph = new Map();
+  const emblemPool = emblemsForMotif(motif, calm);
   let previous = null;
   let earlier = null;
   let stanzaPaged = false;
@@ -3517,8 +3670,8 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
     // line after line (the user found that monotonous). Later ones get word shots; a repeat keeps its page.
     const pace = paceOf({ density: densityOf(analysis, paragraph), bpm, calm });
     let page = pageFor(paragraph, analysis);
-    // A rapped verse (浮名): the whole paragraph on one sheet, the camera flying line to line.
-    if (pace === 'rap' && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
+    // A rapped verse (or an AI-directed lively 'world' verse): the whole paragraph on one 浮名 sheet.
+    if ((pace === 'rap' || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
     if (page === 'page' && stanzaPaged && !source?.page) page = null;
     if (page === 'page') stanzaPaged = true;
     if (page) {
@@ -3537,7 +3690,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
         transIn: pickAvoiding(random, openers),
         order: 'forward',
         decor: [...(page === 'page' && pageStyleOf(variant) !== 'margin' ? [] : PAGE_DECOR[page]), 'emblem'],
-        emblem: pickAvoiding(random, calm ? QUIET_EMBLEMS : EMBLEM_NAMES, [previous?.emblem]),
+        emblem: pickAvoiding(random, emblemPool, [previous?.emblem]),
       };
       recipes.push(recipe);
       recipes.page = true;
@@ -3583,12 +3736,13 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
       if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
       if (group.length === 1 && random() < 0.35) pool = [...pool, ...(calm ? SINGLE_LINE.calm : SINGLE_LINE.lively).filter((name) => layoutFits(name, items[0], paragraph))];
       pool = [...pool, ...PACE_KINDS[pace]];
+      if (paragraph.style === 'flowing') pool = [...pool, 'lyric', 'cloud', 'lyric', 'cloud'];
+      if (paragraph.style === 'shards' && !calm) pool = [...pool, 'shards', 'shards', 'shards'];
       if (calm) pool = pool.filter((kind) => kind !== 'shards');
       if (!pool.length) pool = ['orbit'];
       // A returning chorus is set anew: another kind than the first time.
       const layout = pickAvoiding(random, pool, [previous?.layout, earlier?.layout, base?.layout]);
       const enter = base?.enter ?? pickAvoiding(random, pools.enter, [previous?.enter]);
-      const emblems = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
       const guides = calm ? GUIDES.calm : GUIDES.lively;
       const background = BACKGROUND[layout] ?? 'emblem';
       const recipe = {
@@ -3604,7 +3758,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
           : pickAvoiding(random, cuts, [previous?.transIn]),
         order: orderFor(enter, random()),
         decor: [background, pickAvoiding(random, guides, [previous?.decor?.[1]])],
-        emblem: pickAvoiding(random, emblems, [previous?.emblem, base?.emblem]),
+        emblem: pickAvoiding(random, emblemPool, [previous?.emblem, base?.emblem]),
       };
       recipes.push(recipe);
 
@@ -3745,7 +3899,7 @@ const fallbackSegment = (() => {
     return text.split(/(\s+)/).map((segment) => ({ segment, index: 0, isWordLike: /\S/.test(segment) }));
   };
 })();
-return { LINE_LEAD, buildPlan, densityOf, paceOf, paragraphAt, fallbackSegment };
+return { LINE_LEAD, buildPlan, densityOf, effectiveBpm, paceOf, paragraphAt, fallbackSegment };
 })();
 
 // ---- src/particles.mjs
@@ -4907,7 +5061,7 @@ const createShots = (env) => {
 
     leak(s, { colors, W, H }) {
       const sprite = centered(s.back, env.radial);
-      sprite.blendMode = colors.daylight ? 'normal' : 'add';
+      sprite.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
       sprite.tint = colors.warm;
       const side = s.shot.mirror ? -1 : 1;
       return (t) => {
@@ -4935,19 +5089,24 @@ const createShots = (env) => {
     let entry = atlases.get(key);
     if (!entry) {
       const atlas = createGlyphAtlas(chars, { font, size, dpr });
-      // Bigger glyphs, fewer per step.
-      const perStep = Math.max(1, Math.round(1100 / Math.max(1, size * dpr)));
-      while (!atlas.drawSharp(perStep)) yield;
-      yield;
-      env.upload(atlas.sharpSource);
-      yield;
-      let glowSource;
-      while (!(glowSource = atlas.buildGlow(perStep))) yield;
-      env.upload(glowSource);
-      yield;
-      entry = atlases.get(key) ?? { atlas, refs: 0, key };
-      if (entry.atlas !== atlas) atlas.destroy();
-      entry.atlas.key = key;
+      let handedOff = false;
+      try {
+        // Bigger glyphs, fewer per step.
+        const perStep = Math.max(1, Math.round(1100 / Math.max(1, size * dpr)));
+        while (!atlas.drawSharp(perStep)) yield;
+        yield;
+        env.upload(atlas.sharpSource);
+        yield;
+        let glowSource;
+        while (!(glowSource = atlas.buildGlow(perStep))) yield;
+        env.upload(glowSource);
+        yield;
+        entry = atlases.get(key) ?? { atlas, refs: 0, key };
+        if (entry.atlas === atlas) handedOff = true;
+        entry.atlas.key = key;
+      } finally {
+        if (!handedOff) atlas.destroy();
+      }
     }
     atlases.delete(key);
     atlases.set(key, entry); // most recently used last
@@ -5014,11 +5173,12 @@ const createShots = (env) => {
     const rgbLayer = new PIXI.Container();
     const sharpLayer = new PIXI.Container();
     const front = new PIXI.Container();
-    glowLayer.blendMode = colors.daylight ? 'normal' : 'add';
-    rgbLayer.blendMode = colors.daylight ? 'normal' : 'add';
+    const softBlend = colors.daylight || colors.transparent;
+    glowLayer.blendMode = softBlend ? 'normal' : 'add';
+    rgbLayer.blendMode = softBlend ? 'normal' : 'add';
     root.addChild(back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
-    // Set type (凝彩) carries a print shadow.
-    const printed = shot.layout === 'type';
+    // Set type (凝彩) carries a print shadow; transparent OBS surfaces also shadow text for legibility.
+    const shadowed = shot.layout === 'type' || colors.transparent;
 
     // Two glyph sheets: the large words drawn at their own size (sharp even at 340 px), the rest at
     // theirs, so a word shot's few huge characters do not make every small one a huge texture.
@@ -5095,9 +5255,9 @@ const createShots = (env) => {
       // A word shot's word travels in from its own side as it settles (商籁).
       glyph.offX = piece.enterX ?? 0;
       glyph.offY = piece.enterY ?? 0;
-      if (printed) {
+      if (shadowed) {
         glyph.shadow = centered(shadowLayer, entry.sharp);
-        glyph.shadow.tint = colors.daylight ? colors.ink : 0x000000;
+        glyph.shadow.tint = colors.daylight && !colors.transparent ? colors.ink : 0x000000;
       }
       glyph.enterAt = shot.mode === 'sung' ? Math.max(lineShow[g.line], timing.start - enterDuration * 0.55) : lineShow[g.line] + glyph.rank * staggerOf[g.line];
       glyph.exitAt = shot.exitStart + exitRank[i] * exitStagger;
@@ -5525,7 +5685,10 @@ const createShots = (env) => {
       const blur = clamp(o.blur);
       const visibility = o.alpha * pieceAlpha * (dim + (1 - dim) * sungness) * (1 - (glyph.pastFade ?? 0.6) * past);
       placeSprite(glyph.sharp, visibility * (1 - 0.4 * blur), x, y, sx, sy, rotation, o.skew);
-      if (glyph.shadow) placeSprite(glyph.shadow, visibility * (1 - blur) * (daylight ? 0.18 : 0.34), x + size * 0.06, y + size * 0.08, sx, sy, rotation, o.skew);
+      if (glyph.shadow) {
+        const shadowAlpha = env.colors().transparent ? 0.45 : (daylight ? 0.18 : 0.34);
+        placeSprite(glyph.shadow, visibility * (1 - blur) * shadowAlpha, x + size * 0.06, y + size * 0.08, sx, sy, rotation, o.skew);
+      }
       const glowAlpha = o.alpha * (o.glow + blur * 0.5 + (sungness > 0 ? 0.1 + 0.1 * frame.level : 0)) * glyph.glowScale * glowScale * (1 - past);
       const glowScaleUp = (1 + 0.15 * blur) / GLOW_RES;
       placeSprite(glyph.glow, glowAlpha, x, y, sx * glowScaleUp, sy * glowScaleUp, rotation, o.skew);
@@ -6130,9 +6293,18 @@ const sampleRate = () => {
   if (deviceRate) return deviceRate;
   try {
     const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (typeof Context !== 'function') {
+      deviceRate = 44100;
+      return deviceRate;
+    }
     const context = new Context();
-    deviceRate = context.sampleRate;
-    context.close?.();
+    const rate = Number(context.sampleRate);
+    deviceRate = Number.isFinite(rate) && rate > 0 ? rate : 44100;
+    try {
+      Promise.resolve(context.close?.()).catch(() => {});
+    } catch {
+      // Closing an unstarted AudioContext can reject under strict autoplay policies.
+    }
   } catch {
     deviceRate = 44100;
   }
@@ -6189,7 +6361,7 @@ const createRhythm = ({ rate = null } = {}) => {
         previous = null;
         return;
       }
-      if (!pitchBins || previous && previous.length !== spectrum.length) mapBins(spectrum.length);
+      if (!pitchBins || linear.length !== spectrum.length) mapBins(spectrum.length);
       if (!previous) {
         previous = Float32Array.from(spectrum);
         return;
@@ -6211,22 +6383,24 @@ const createRhythm = ({ rate = null } = {}) => {
       }
       // Chroma from spectral peaks only: a note's bin counts by how far it stands above the bins
       // 2–4 away on either side (the next ones share its leakage).
-      let total = 0;
-      frame.fill(0);
-      const first = pitchBins[0][0] - 4;
-      const last = pitchBins[pitchBins.length - 1][0] + 4;
-      for (let i = Math.max(0, first); i <= Math.min(spectrum.length - 1, last); i += 1) linear[i] = 10 ** (spectrum[i] * 0.02745); // 70 dB over 255 steps
-      for (const [bin, pc] of pitchBins) {
-        let around = 0;
-        for (let k = 2; k <= 4; k += 1) around += linear[bin - k] + linear[bin + k];
-        const peak = Math.max(linear[bin], linear[bin - 1] * 0.7, linear[bin + 1] * 0.7);
-        const salience = Math.max(0, peak / (around / 6) - 1.3);
-        frame[pc] += salience;
-        total += salience;
-      }
-      if (total > 0.5 && power > 0.02) {
-        for (let pc = 0; pc < 12; pc += 1) chroma[pc] += frame[pc] / total;
-        chromaFrames += 1;
+      if (pitchBins.length > 0) {
+        let total = 0;
+        frame.fill(0);
+        const first = pitchBins[0][0] - 4;
+        const last = pitchBins[pitchBins.length - 1][0] + 4;
+        for (let i = Math.max(0, first); i <= Math.min(spectrum.length - 1, last); i += 1) linear[i] = 10 ** (spectrum[i] * 0.02745); // 70 dB over 255 steps
+        for (const [bin, pc] of pitchBins) {
+          let around = 0;
+          for (let k = 2; k <= 4; k += 1) around += linear[bin - k] + linear[bin + k];
+          const peak = Math.max(linear[bin], linear[bin - 1] * 0.7, linear[bin + 1] * 0.7);
+          const salience = Math.max(0, peak / (around / 6) - 1.3);
+          frame[pc] += salience;
+          total += salience;
+        }
+        if (total > 0.5 && power > 0.02) {
+          for (let pc = 0; pc < 12; pc += 1) chroma[pc] += frame[pc] / total;
+          chromaFrames += 1;
+        }
       }
       powerSum += power;
       powerFrames += 1;
@@ -6507,6 +6681,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
     const computeColors = () => {
       const theme = ctx.getTheme();
       const daylight = Boolean(theme.isDaylight);
+      const surface = ctx.getSurface?.() ?? { transparent: false };
+      const transparent = Boolean(surface.transparent);
       const ink = parseColor(theme.primaryColor, daylight ? '#1b1b1f' : '#f4f1ea');
       const accent = parseColor(theme.accentColor, daylight ? '#8a5a2b' : '#e8c48a');
       const palette = (plan?.palette ?? ['#ffffff']).map((css) => {
@@ -6516,6 +6692,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
       const warm = daylight ? mix(parseColor('#c77a2c'), ink, 0.25) : mix(parseColor('#ffbd6e'), palette[0], 0.2);
       colors = {
         daylight,
+        transparent: Boolean(surface.transparent),
         ink: toNumber(ink),
         inkColor: ink,
         accent,
@@ -6532,13 +6709,12 @@ const mountStage = ({ folium, container, ctx, director }) => {
         hotTint: colors.hot,
         rain: toNumber(daylight ? mix(parseColor('#5d6f86'), ink, 0.3) : mix(parseColor('#c4d3e6'), ink, 0.15)),
       });
-      particles.setDaylight(daylight);
-      const surface = ctx.getSurface?.() ?? { transparent: false };
+      particles.setDaylight(daylight || transparent);
       field.forEach((light, i) => {
-        light.visible = !surface.transparent;
+        light.visible = !transparent;
         light.tint = toNumber(daylight ? mix(palette[i % palette.length], WHITE, 0.5) : palette[i % palette.length]);
       });
-      vignette.visible = !surface.transparent;
+      vignette.visible = !transparent;
       vignette.tint = daylight ? toNumber(mix(ink, WHITE, 0.6)) : 0x000000;
     };
 
@@ -6573,10 +6749,21 @@ const mountStage = ({ folium, container, ctx, director }) => {
 
     const applyPlan = () => {
       note(`plan ${handle.entry?.status ?? ''}`);
+      const wasCalm = Boolean(plan?.calm);
       plan = buildPlan({ analysis: handle.analysis, direction: handle.direction, seed, segment, song: ctx.song, tempo: handle.entry?.audio ?? null });
-      scenes.setPlan(plan, handle.analysis, ctx.song, lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get()));
+      const now = lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get());
+      scenes.setPlan(plan, handle.analysis, ctx.song, now);
       particles.setPlan(plan);
       computeColors();
+      // Entering calm mid-song (e.g. AI confirms a sad song): drop any active punchy shot, flash or shell.
+      if (!wasCalm && plan.calm && lastTime !== null) {
+        punch = 0;
+        pulse = 0;
+        rgbKick = 0;
+        hits.length = 0;
+        particles.onSeek(now);
+        scenes.rebuild();
+      }
       dirty = true;
     };
 
@@ -6813,7 +7000,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
         light.alpha = fieldAlpha * (i === 0 ? 1 : 0.75);
       });
       vignette.alpha = colors.daylight ? 0.14 : 0.5;
-      const grainOn = settings().grain !== false && autoBudget > 0.45;
+      const grainOn = settings().grain !== false && autoBudget > 0.45 && !colors.transparent;
       grain.visible = grainOn;
       if (grainOn) {
         const tick = Math.floor(t * 24);
@@ -6855,7 +7042,13 @@ const mountStage = ({ folium, container, ctx, director }) => {
     const overlay = document.createElement('div');
     overlay.style.cssText = 'position:absolute;left:14px;bottom:12px;font:11px/1.5 system-ui,sans-serif;color:rgba(255,255,255,.6);text-shadow:0 1px 2px rgba(0,0,0,.6);white-space:pre;';
     host.appendChild(overlay);
-    const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '巨字', collage: '拼贴' };
+    const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '冲击', collage: '动感' };
+    const LAYOUT_NAMES = {
+      orbit: '环绕', impact: '冲击', column: '杂志栏', ribbon: '横带', scatter: '散布', tableau: '小诗',
+      stairs: '阶梯', split: '对角', drop: '侧栏', rhythm: '交替', lyric: '流光', cloud: '云阶',
+      shards: '心象', world: '浮名', page: '诗稿页', vertical: '竖排页', type: '凝彩', hero: '巨字',
+    };
+    const MOTIF_NAMES = { celestial: '星月', botanical: '花木', geometric: '几何', editorial: '取景' };
     const audioLine = (f) => {
       if (!f?.heard) return '节奏与调性：还在听';
       const bpm = f.bpm ? `${Math.round(f.bpm)} BPM（${f.confidence >= 0.45 ? '已对拍' : '不确定'}）` : '节奏还没听出来';
@@ -6874,12 +7067,14 @@ const mountStage = ({ folium, container, ctx, director }) => {
       const scene = p?.scene ? SCENE_NAMES[p.scene] : '—';
       const weather = WEATHER_NAMES[p?.weather ?? plan.weather] ?? '';
       const accent = p?.accent ? ` + ${WEATHER_NAMES[p.accent]}` : '';
+      const motif = plan.motif && MOTIF_NAMES[plan.motif] ? ` · 意象 ${MOTIF_NAMES[plan.motif]}` : '';
       const shot = currentShot;
-      const recipe = shot ? `${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${shot.layout} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
+      const layoutLabel = shot ? (LAYOUT_NAMES[shot.layout] ?? shot.layout) : '';
+      const recipe = shot ? `${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${layoutLabel} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
       overlay.textContent = [
         `花笺 · ${STATUS_TEXT[entry.status] ?? entry.status}${d.summary ? ` · ${d.summary}` : ''}`,
         audioLine(entry.audio),
-        `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}  ·  ${scene} / ${weather}${accent}`,
+        `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}${motif}  ·  ${scene} / ${weather}${accent}`,
         recipe,
         `平均 ${cost.toFixed(1)} ms · 峰值 ${peak.toFixed(1)} ms · ${particleCount} 粒子 · 预算 ${(autoBudget * 100).toFixed(0)}%`,
       ].join('\n');
@@ -6902,7 +7097,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
     const keyOfLook = () => {
       const theme = ctx.getTheme();
       const font = fonts();
-      return [font.family, font.weight, theme.primaryColor, theme.accentColor, theme.isDaylight, JSON.stringify(theme.wordColors ?? null), settings().fontScale, settings().typeface, settings().ornaments, ctx.getDisplay?.().lyricsFontScale].join('|');
+      return [font.family, font.weight, theme.primaryColor, theme.accentColor, theme.isDaylight, Boolean(ctx.getSurface?.()?.transparent), JSON.stringify(theme.wordColors ?? null), settings().fontScale, settings().typeface, settings().ornaments, ctx.getDisplay?.().lyricsFontScale].join('|');
     };
     lookKey = keyOfLook();
     const offChange = ctx.onChange(() => {
@@ -6968,11 +7163,11 @@ return { createEvaluator };
 })();
 
 // ---- src/client.mjs (entry)
-// 花笺 — a lyric animation mode for Folia. Editorial typography (outline
-// keywords, hairlines, seals, poem-draft and vertical layouts) and a full set
-// of light (rain, snow, petals, fireflies, embers, stars, the sparkler,
-// fireworks), staged per paragraph by an AI director that reads each song once.
-// The director is optional: without it a local reading of the lyric directs.
+// 花笺 — a lyric animation mode for Folia. Editorial typography (line-art
+// emblems, hairlines, poem-draft, vertical and tempo-adapted layouts) and a
+// full set of light (rain, snow, petals, fireflies, embers, stars, the
+// sparkler, fireworks), staged per paragraph by an AI director that reads each
+// song once. The director is optional: without it a local reading directs.
 //
 // This file wires settings, commands and the visualizer to the director
 // (director.mjs) and the stage (stage.mjs).
@@ -7005,6 +7200,7 @@ const SECTION_SETTINGS = [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },
       { value: 'thinking', label: T('thinking: disabled（DeepSeek、智谱、豆包）', 'thinking: disabled') },
       { value: 'enable_thinking', label: T('enable_thinking: false（通义千问、硅基流动）', 'enable_thinking: false') },
+      { value: 'reasoning_effort_none', label: T('reasoning_effort: none（Command Code、OpenAI 新版）', 'reasoning_effort: none') },
       { value: 'reasoning_effort', label: T('reasoning_effort: low（OpenAI、Gemini）', 'reasoning_effort: low') },
       { value: 'none', label: T('不发送（模型本身不思考时）', 'Send nothing') },
     ] },
@@ -7022,7 +7218,7 @@ const VISUAL_SETTINGS = [
     { value: 'serif', label: T('宋体（衬线）', 'Serif') },
     { value: 'sans', label: T('黑体（无衬线）', 'Sans') },
   ] },
-  { key: 'ornaments', type: 'boolean', label: T('版式装饰', 'Ornaments'), description: T('细线、边框、页码和印章', 'Hairlines, frames, numerals and seals'), defaultValue: true },
+  { key: 'ornaments', type: 'boolean', label: T('版式装饰', 'Ornaments'), description: T('线描徽章、网格、五线谱和辅助线', 'Line-art emblems, grids, staves and guides'), defaultValue: true },
   { key: 'grain', type: 'boolean', label: T('胶片颗粒', 'Film grain'), defaultValue: true },
   { key: 'quality', type: 'select', label: T('画质', 'Quality'), description: T('“自动”在电脑吃力时自动减少粒子；“省电”限制在 30 帧', '"Auto" thins particles under load; "Eco" caps at 30 fps'), defaultValue: 'auto', options: [
     { value: 'auto', label: T('自动', 'Auto') },
@@ -7079,8 +7275,15 @@ export default async function activate(folium) {
   });
   command('test', '花笺：测试 AI 连接', 'Huajian: test AI connection', async () => {
     const report = await director.testConnection();
-    if (report.chatError) return `连接失败：${report.chatError}`;
-    if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
+    if (report.chatError) {
+      const sample = report.models?.length ? `；可用模型示例：${report.models.slice(0, 6).join(', ')}` : '';
+      return `连接失败：${report.chatError}${report.modelListed === false ? sample : ''}`;
+    }
+    if (!report.chat) {
+      if (report.modelsError) return `获取模型失败：${report.modelsError}`;
+      const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
+      return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
+    }
     return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议在设置里换一种关闭思考的方式' : ''}`;
   }, ['测试', '连接']);
   command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);

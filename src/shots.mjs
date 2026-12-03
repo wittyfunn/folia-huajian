@@ -360,7 +360,7 @@ export const createShots = (env) => {
 
     leak(s, { colors, W, H }) {
       const sprite = centered(s.back, env.radial);
-      sprite.blendMode = colors.daylight ? 'normal' : 'add';
+      sprite.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
       sprite.tint = colors.warm;
       const side = s.shot.mirror ? -1 : 1;
       return (t) => {
@@ -388,19 +388,24 @@ export const createShots = (env) => {
     let entry = atlases.get(key);
     if (!entry) {
       const atlas = createGlyphAtlas(chars, { font, size, dpr });
-      // Bigger glyphs, fewer per step.
-      const perStep = Math.max(1, Math.round(1100 / Math.max(1, size * dpr)));
-      while (!atlas.drawSharp(perStep)) yield;
-      yield;
-      env.upload(atlas.sharpSource);
-      yield;
-      let glowSource;
-      while (!(glowSource = atlas.buildGlow(perStep))) yield;
-      env.upload(glowSource);
-      yield;
-      entry = atlases.get(key) ?? { atlas, refs: 0, key };
-      if (entry.atlas !== atlas) atlas.destroy();
-      entry.atlas.key = key;
+      let handedOff = false;
+      try {
+        // Bigger glyphs, fewer per step.
+        const perStep = Math.max(1, Math.round(1100 / Math.max(1, size * dpr)));
+        while (!atlas.drawSharp(perStep)) yield;
+        yield;
+        env.upload(atlas.sharpSource);
+        yield;
+        let glowSource;
+        while (!(glowSource = atlas.buildGlow(perStep))) yield;
+        env.upload(glowSource);
+        yield;
+        entry = atlases.get(key) ?? { atlas, refs: 0, key };
+        if (entry.atlas === atlas) handedOff = true;
+        entry.atlas.key = key;
+      } finally {
+        if (!handedOff) atlas.destroy();
+      }
     }
     atlases.delete(key);
     atlases.set(key, entry); // most recently used last
@@ -467,11 +472,12 @@ export const createShots = (env) => {
     const rgbLayer = new PIXI.Container();
     const sharpLayer = new PIXI.Container();
     const front = new PIXI.Container();
-    glowLayer.blendMode = colors.daylight ? 'normal' : 'add';
-    rgbLayer.blendMode = colors.daylight ? 'normal' : 'add';
+    const softBlend = colors.daylight || colors.transparent;
+    glowLayer.blendMode = softBlend ? 'normal' : 'add';
+    rgbLayer.blendMode = softBlend ? 'normal' : 'add';
     root.addChild(back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
-    // Set type (凝彩) carries a print shadow.
-    const printed = shot.layout === 'type';
+    // Set type (凝彩) carries a print shadow; transparent OBS surfaces also shadow text for legibility.
+    const shadowed = shot.layout === 'type' || colors.transparent;
 
     // Two glyph sheets: the large words drawn at their own size (sharp even at 340 px), the rest at
     // theirs, so a word shot's few huge characters do not make every small one a huge texture.
@@ -548,9 +554,9 @@ export const createShots = (env) => {
       // A word shot's word travels in from its own side as it settles (商籁).
       glyph.offX = piece.enterX ?? 0;
       glyph.offY = piece.enterY ?? 0;
-      if (printed) {
+      if (shadowed) {
         glyph.shadow = centered(shadowLayer, entry.sharp);
-        glyph.shadow.tint = colors.daylight ? colors.ink : 0x000000;
+        glyph.shadow.tint = colors.daylight && !colors.transparent ? colors.ink : 0x000000;
       }
       glyph.enterAt = shot.mode === 'sung' ? Math.max(lineShow[g.line], timing.start - enterDuration * 0.55) : lineShow[g.line] + glyph.rank * staggerOf[g.line];
       glyph.exitAt = shot.exitStart + exitRank[i] * exitStagger;
@@ -978,7 +984,10 @@ export const createShots = (env) => {
       const blur = clamp(o.blur);
       const visibility = o.alpha * pieceAlpha * (dim + (1 - dim) * sungness) * (1 - (glyph.pastFade ?? 0.6) * past);
       placeSprite(glyph.sharp, visibility * (1 - 0.4 * blur), x, y, sx, sy, rotation, o.skew);
-      if (glyph.shadow) placeSprite(glyph.shadow, visibility * (1 - blur) * (daylight ? 0.18 : 0.34), x + size * 0.06, y + size * 0.08, sx, sy, rotation, o.skew);
+      if (glyph.shadow) {
+        const shadowAlpha = env.colors().transparent ? 0.45 : (daylight ? 0.18 : 0.34);
+        placeSprite(glyph.shadow, visibility * (1 - blur) * shadowAlpha, x + size * 0.06, y + size * 0.08, sx, sy, rotation, o.skew);
+      }
       const glowAlpha = o.alpha * (o.glow + blur * 0.5 + (sungness > 0 ? 0.1 + 0.1 * frame.level : 0)) * glyph.glowScale * glowScale * (1 - past);
       const glowScaleUp = (1 + 0.15 * blur) / GLOW_RES;
       placeSprite(glyph.glow, glowAlpha, x, y, sx * glowScaleUp, sy * glowScaleUp, rotation, o.skew);

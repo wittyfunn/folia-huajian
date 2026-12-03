@@ -10,14 +10,14 @@
 // for a few minutes.
 
 import { analyzeLyrics, lyricFingerprint, songKeyOf } from './lyrics.mjs';
-import { DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } from './direction.mjs';
+import { DIRECTION_VERSION, MIN_DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } from './direction.mjs';
 import { chatJson, testConnection } from './llm.mjs';
 import { THINKING_OFF, baseUrlFor, isLocalUrl, thinkingMethodFor } from './providers.mjs';
 import { hashString } from './random.mjs';
 
 const RETRY_AFTER_MS = 5 * 60 * 1000;
 const PREFETCH_DELAY_MS = 4000;
-const MAX_TOKENS = 1800;
+const MAX_TOKENS = 2600;
 
 export const STATUS_TEXT = {
   local: '本地导演',
@@ -115,7 +115,8 @@ export const createDirector = ({ folium, store, getConfig }) => {
       setStatus(entry, entry.ai ? entry.status : 'loading');
       try {
         const record = await store.getDirection(entry.key);
-        if (record?.d?.v === DIRECTION_VERSION && record.fp === entry.fingerprint) {
+        const version = Number(record?.d?.v);
+        if (version >= MIN_DIRECTION_VERSION && version <= DIRECTION_VERSION && record.fp === entry.fingerprint) {
           entry.ai = record.d;
           setStatus(entry, 'cached');
           return;
@@ -259,7 +260,8 @@ export const createDirector = ({ folium, store, getConfig }) => {
     if (typeof folium.omni?.getLyrics !== 'function') return;
     try {
       const stored = await store.getDirection(key);
-      if (stored?.d?.v === DIRECTION_VERSION) return;
+      const version = Number(stored?.d?.v);
+      if (version >= MIN_DIRECTION_VERSION && version <= DIRECTION_VERSION) return;
       const lyrics = await folium.omni.getLyrics(song);
       if (!lyrics?.lines?.length) return;
       const entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
@@ -350,15 +352,38 @@ export const createDirector = ({ folium, store, getConfig }) => {
 
     /** The entry of the song playing now, if a mount has seen it. */
     current() {
-      const key = songKeyOf(folium.playback?.getState?.().song ?? null);
-      return key ? entries.get(key) ?? null : null;
+      const song = folium.playback?.getState?.().song ?? null;
+      const key = songKeyOf(song);
+      if (key && entries.has(key)) return entries.get(key);
+      if (liveMounts.size > 0) return [...liveMounts][liveMounts.size - 1].entry;
+      return null;
     },
 
     /** Forgets the stored direction of the song playing now and asks again. */
     async reanalyze() {
-      const entry = this.current();
-      if (!entry) return '先在播放页用花笺放一首有歌词的歌';
       if (!configured()) return '还没有配置 AI：在 设置 → 模组 → 花笺 里选服务商、填模型和密钥';
+      let entry = this.current();
+      if (!entry) {
+        const song = folium.playback?.getState?.().song ?? null;
+        const key = songKeyOf(song);
+        if (!song || !key) return '先在播放页用花笺放一首有歌词的歌';
+        await store.forget(key);
+        if (song.ref && typeof folium.omni?.getLyrics === 'function') {
+          try {
+            const lyrics = await folium.omni.getLyrics(song);
+            if (lyrics?.lines?.length) {
+              entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
+              entry.ai = null;
+              entry.failedAt = 0;
+              enqueue(entry, true);
+              return `AI 正在后台重新分析《${song.title ?? '当前歌曲'}》，几秒后点“AI 怎么理解这首歌”或切回播放页即可看到`;
+            }
+          } catch {
+            // Fall through to cache-cleared message below.
+          }
+        }
+        return `已清除《${song.title ?? '当前歌曲'}》的旧缓存；切回播放页选中“花笺”歌词模式后会自动用新模型重新分析`;
+      }
       await store.forget(entry.key);
       entry.ai = null;
       entry.failedAt = 0;
@@ -367,13 +392,28 @@ export const createDirector = ({ folium, store, getConfig }) => {
       return 'AI 正在重新读这首歌，几秒后画面会跟着变';
     },
 
-    describe() {
+    async describe() {
+      const format = (head, d) => {
+        const motifNames = { celestial: '星月', botanical: '花木', geometric: '几何', editorial: '取景' };
+        const motif = d.motif && motifNames[d.motif] ? ` · 意象 ${motifNames[d.motif]}` : '';
+        const mood = `明暗 ${d.valence.toFixed(2)} · 能量 ${d.energy.toFixed(2)} · 冷暖 ${d.warmth.toFixed(2)}${motif}`;
+        return [head, d.summary, mood].filter(Boolean).join('\n');
+      };
       const entry = this.current();
-      if (!entry) return '还没有用花笺放过这首歌';
-      const d = entry.ai ?? entry.local;
-      const head = `${STATUS_TEXT[entry.status] ?? entry.status}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
-      const mood = `明暗 ${d.valence.toFixed(2)} · 能量 ${d.energy.toFixed(2)} · 冷暖 ${d.warmth.toFixed(2)}`;
-      return [head, d.summary, mood].filter(Boolean).join('\n');
+      if (entry) {
+        const d = entry.ai ?? entry.local;
+        const head = `${STATUS_TEXT[entry.status] ?? entry.status}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
+        return format(head, d);
+      }
+      const song = folium.playback?.getState?.().song ?? null;
+      const key = songKeyOf(song);
+      if (key) {
+        const stored = await store.getDirection(key);
+        if (stored?.d && Number.isFinite(stored.d.valence) && Number.isFinite(stored.d.energy)) {
+          return format(`AI 导演（记忆 · ${song.title ?? '当前歌曲'}）`, stored.d);
+        }
+      }
+      return '还没有用花笺放过这首歌（请切回播放页并选择“花笺”歌词样式）';
     },
 
     async testConnection() {

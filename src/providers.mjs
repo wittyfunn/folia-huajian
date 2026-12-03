@@ -14,6 +14,7 @@ export const PROVIDERS = {
   volcengine: { label: '火山方舟（豆包）', url: 'https://ark.cn-beijing.volces.com/api/v3', thinking: 'thinking' },
   siliconflow: { label: '硅基流动 SiliconFlow', url: 'https://api.siliconflow.cn/v1', thinking: 'enable_thinking' },
   openrouter: { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
+  commandcode: { label: 'Command Code', url: 'https://api.commandcode.ai/provider/v1', thinking: 'reasoning_effort_none' },
   gemini: { label: 'Google Gemini（OpenAI 兼容端点）', url: 'https://generativelanguage.googleapis.com/v1beta/openai', thinking: 'reasoning_effort' },
   ollama: { label: 'Ollama（本机）', url: 'http://localhost:11434/v1', local: true },
   lmstudio: { label: 'LM Studio（本机）', url: 'http://localhost:1234/v1', local: true },
@@ -23,6 +24,7 @@ export const PROVIDERS = {
 export const THINKING_OFF = {
   thinking: { thinking: { type: 'disabled' } },
   enable_thinking: { enable_thinking: false },
+  reasoning_effort_none: { reasoning_effort: 'none' },
   reasoning_effort: { reasoning_effort: 'low' },
   none: {},
 };
@@ -34,6 +36,7 @@ const HOST_RULES = [
   [/volces\.com/, 'thinking'],
   [/dashscope|aliyuncs\.com/, 'enable_thinking'],
   [/siliconflow/, 'enable_thinking'],
+  [/commandcode\.ai/, 'reasoning_effort_none'],
   [/api\.openai\.com/, 'reasoning_effort'],
   [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
 ];
@@ -63,7 +66,7 @@ export const endpointUrl = (base, endpoint) => {
   if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
   const cut = url.search(/[?#]/);
   const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
+  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions?|models)$/i, '');
   if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
   return `${path}/${endpoint}${query}`;
 };

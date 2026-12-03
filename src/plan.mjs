@@ -10,7 +10,7 @@ import { createRandom, hashString, weightedPick } from './random.mjs';
 import { WIDE, charTimings } from './lyrics.mjs';
 import { ACCENTS, WEATHERS, SCENES } from './direction.mjs';
 import { CALM, TEMPERAMENTS, orderFor, temperamentOf } from './kinetic.mjs';
-import { EMBLEM_NAMES, QUIET_EMBLEMS } from './emblems.mjs';
+import { EMBLEM_NAMES, QUIET_EMBLEMS, emblemsForMotif } from './emblems.mjs';
 import { MOVING_KINDS, pageStyleOf } from './layouts.mjs';
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
@@ -211,6 +211,7 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
       show,
       end,
       scene,
+      style: ai?.style ?? null,
       weather,
       accent,
       energy,
@@ -266,7 +267,8 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
   });
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
-  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm });
+  const motif = direction.motif ?? null;
+  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif });
   const { wipes } = stageParagraphs({ paragraphs, shots, seed, calm });
 
   // Title card: the song's name (and its credits) while the intro plays, when there is room.
@@ -281,6 +283,7 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     mood,
     palette,
     weather: base,
+    motif,
     calm,
     paragraphs,
     shots,
@@ -354,14 +357,26 @@ export const densityOf = (analysis, paragraph) => {
 const sungEndOf = (item) => (item.end > item.start + 0.3 ? Math.min(item.end, item.renderEnd + 1) : item.renderEnd);
 
 /**
+ * Cross-checks an audio BPM estimate against sung vocal density so a slow ballad heard at double
+ * time (~140 BPM) is folded back to half, and a rapid track heard at half time (~64 BPM) doubles.
+ */
+export const effectiveBpm = (bpm, density, calm = false) => {
+  if (!Number.isFinite(bpm) || bpm <= 0) return null;
+  if ((calm && bpm >= 120) || (bpm >= 132 && density < 2.6)) return bpm / 2;
+  if (!calm && bpm <= 68 && density >= 4.2) return bpm * 2;
+  return bpm;
+};
+
+/**
  * A paragraph's pace: 'rap' when it is sung very densely, else from the heard tempo (or the density
  * until the tempo is heard): 'fast', 'slow' or 'mid'. A sad song is always taken slowly.
  */
 export const paceOf = ({ density, bpm, calm }) => {
   if (density >= 5.5) return 'rap';
   if (calm) return 'slow';
-  if (bpm ? bpm >= 112 : density >= 4.2) return 'fast';
-  if (bpm ? bpm < 92 : density < 3) return 'slow';
+  const realBpm = effectiveBpm(bpm, density, calm);
+  if (realBpm ? realBpm >= 112 : density >= 4.2) return 'fast';
+  if (realBpm ? realBpm < 92 : density < 3) return 'slow';
   return 'mid';
 };
 /* The kinds a pace brings in (after Folia's modes): 流光 and 云阶 for slow songs, 心象 for fast ones. */
@@ -427,9 +442,10 @@ const groupLines = (analysis, paragraph, segment) => {
  * close and pushing in slowly. Neighbouring shots never repeat a kind; a returning chorus keeps its
  * motions but is set anew; its last return is set as big as it gets.
  */
-const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
+const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null }) => {
   const shots = [];
   const recipesByParagraph = new Map();
+  const emblemPool = emblemsForMotif(motif, calm);
   let previous = null;
   let earlier = null;
   let stanzaPaged = false;
@@ -447,8 +463,8 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
     // line after line (the user found that monotonous). Later ones get word shots; a repeat keeps its page.
     const pace = paceOf({ density: densityOf(analysis, paragraph), bpm, calm });
     let page = pageFor(paragraph, analysis);
-    // A rapped verse (浮名): the whole paragraph on one sheet, the camera flying line to line.
-    if (pace === 'rap' && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
+    // A rapped verse (or an AI-directed lively 'world' verse): the whole paragraph on one 浮名 sheet.
+    if ((pace === 'rap' || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
     if (page === 'page' && stanzaPaged && !source?.page) page = null;
     if (page === 'page') stanzaPaged = true;
     if (page) {
@@ -467,7 +483,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
         transIn: pickAvoiding(random, openers),
         order: 'forward',
         decor: [...(page === 'page' && pageStyleOf(variant) !== 'margin' ? [] : PAGE_DECOR[page]), 'emblem'],
-        emblem: pickAvoiding(random, calm ? QUIET_EMBLEMS : EMBLEM_NAMES, [previous?.emblem]),
+        emblem: pickAvoiding(random, emblemPool, [previous?.emblem]),
       };
       recipes.push(recipe);
       recipes.page = true;
@@ -513,12 +529,13 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
       if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
       if (group.length === 1 && random() < 0.35) pool = [...pool, ...(calm ? SINGLE_LINE.calm : SINGLE_LINE.lively).filter((name) => layoutFits(name, items[0], paragraph))];
       pool = [...pool, ...PACE_KINDS[pace]];
+      if (paragraph.style === 'flowing') pool = [...pool, 'lyric', 'cloud', 'lyric', 'cloud'];
+      if (paragraph.style === 'shards' && !calm) pool = [...pool, 'shards', 'shards', 'shards'];
       if (calm) pool = pool.filter((kind) => kind !== 'shards');
       if (!pool.length) pool = ['orbit'];
       // A returning chorus is set anew: another kind than the first time.
       const layout = pickAvoiding(random, pool, [previous?.layout, earlier?.layout, base?.layout]);
       const enter = base?.enter ?? pickAvoiding(random, pools.enter, [previous?.enter]);
-      const emblems = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
       const guides = calm ? GUIDES.calm : GUIDES.lively;
       const background = BACKGROUND[layout] ?? 'emblem';
       const recipe = {
@@ -534,7 +551,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm }) => {
           : pickAvoiding(random, cuts, [previous?.transIn]),
         order: orderFor(enter, random()),
         decor: [background, pickAvoiding(random, guides, [previous?.decor?.[1]])],
-        emblem: pickAvoiding(random, emblems, [previous?.emblem, base?.emblem]),
+        emblem: pickAvoiding(random, emblemPool, [previous?.emblem, base?.emblem]),
       };
       recipes.push(recipe);
 

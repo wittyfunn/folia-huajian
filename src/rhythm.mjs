@@ -183,9 +183,18 @@ const sampleRate = () => {
   if (deviceRate) return deviceRate;
   try {
     const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (typeof Context !== 'function') {
+      deviceRate = 44100;
+      return deviceRate;
+    }
     const context = new Context();
-    deviceRate = context.sampleRate;
-    context.close?.();
+    const rate = Number(context.sampleRate);
+    deviceRate = Number.isFinite(rate) && rate > 0 ? rate : 44100;
+    try {
+      Promise.resolve(context.close?.()).catch(() => {});
+    } catch {
+      // Closing an unstarted AudioContext can reject under strict autoplay policies.
+    }
   } catch {
     deviceRate = 44100;
   }
@@ -242,7 +251,7 @@ export const createRhythm = ({ rate = null } = {}) => {
         previous = null;
         return;
       }
-      if (!pitchBins || previous && previous.length !== spectrum.length) mapBins(spectrum.length);
+      if (!pitchBins || linear.length !== spectrum.length) mapBins(spectrum.length);
       if (!previous) {
         previous = Float32Array.from(spectrum);
         return;
@@ -264,22 +273,24 @@ export const createRhythm = ({ rate = null } = {}) => {
       }
       // Chroma from spectral peaks only: a note's bin counts by how far it stands above the bins
       // 2–4 away on either side (the next ones share its leakage).
-      let total = 0;
-      frame.fill(0);
-      const first = pitchBins[0][0] - 4;
-      const last = pitchBins[pitchBins.length - 1][0] + 4;
-      for (let i = Math.max(0, first); i <= Math.min(spectrum.length - 1, last); i += 1) linear[i] = 10 ** (spectrum[i] * 0.02745); // 70 dB over 255 steps
-      for (const [bin, pc] of pitchBins) {
-        let around = 0;
-        for (let k = 2; k <= 4; k += 1) around += linear[bin - k] + linear[bin + k];
-        const peak = Math.max(linear[bin], linear[bin - 1] * 0.7, linear[bin + 1] * 0.7);
-        const salience = Math.max(0, peak / (around / 6) - 1.3);
-        frame[pc] += salience;
-        total += salience;
-      }
-      if (total > 0.5 && power > 0.02) {
-        for (let pc = 0; pc < 12; pc += 1) chroma[pc] += frame[pc] / total;
-        chromaFrames += 1;
+      if (pitchBins.length > 0) {
+        let total = 0;
+        frame.fill(0);
+        const first = pitchBins[0][0] - 4;
+        const last = pitchBins[pitchBins.length - 1][0] + 4;
+        for (let i = Math.max(0, first); i <= Math.min(spectrum.length - 1, last); i += 1) linear[i] = 10 ** (spectrum[i] * 0.02745); // 70 dB over 255 steps
+        for (const [bin, pc] of pitchBins) {
+          let around = 0;
+          for (let k = 2; k <= 4; k += 1) around += linear[bin - k] + linear[bin + k];
+          const peak = Math.max(linear[bin], linear[bin - 1] * 0.7, linear[bin + 1] * 0.7);
+          const salience = Math.max(0, peak / (around / 6) - 1.3);
+          frame[pc] += salience;
+          total += salience;
+        }
+        if (total > 0.5 && power > 0.02) {
+          for (let pc = 0; pc < 12; pc += 1) chroma[pc] += frame[pc] / total;
+          chromaFrames += 1;
+        }
       }
       powerSum += power;
       powerFrames += 1;

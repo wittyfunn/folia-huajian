@@ -195,6 +195,23 @@ const EMBLEMS = {
 export const EMBLEM_NAMES = Object.keys(EMBLEMS);
 /** The quiet ones, for a sad song: no sweep, no crosshair. */
 export const QUIET_EMBLEMS = ['orbits', 'phases', 'flower', 'dial', 'petals', 'constellation'];
+/** Thematic groups so the director can match line-art emblems to the song's imagery. */
+export const EMBLEM_MOTIFS = {
+  celestial: ['phases', 'constellation', 'planet', 'orbits'],
+  botanical: ['petals', 'flower', 'orbits', 'dial'],
+  geometric: ['dial', 'diamond', 'hexagon', 'atom'],
+  editorial: ['viewfinder', 'radar', 'dial', 'diamond'],
+};
+
+/** Candidate emblems for a motif; a calm song always stays within QUIET_EMBLEMS. */
+export const emblemsForMotif = (motif, calm = false) => {
+  const base = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
+  const themed = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif) ? EMBLEM_MOTIFS[motif] : null;
+  if (!themed) return base;
+  if (!calm) return themed;
+  const quiet = themed.filter((name) => QUIET_EMBLEMS.includes(name));
+  return quiet.length ? quiet : QUIET_EMBLEMS;
+};
 
 /** Draws an emblem of radius r on a Graphics (white; tint it). */
 export const drawEmblem = (name, g, r, seed = 1) => {

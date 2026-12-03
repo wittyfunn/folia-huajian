@@ -15,7 +15,36 @@ const MAX_TOKENS = 1200;
 const MAX_ATTEMPTS = 6;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
-const extractJson = (raw) => {
+/* Strips structural trailing commas outside JSON string literals without touching string content. */
+const stripTrailingCommas = (text) => {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j += 1;
+      if (text[j] === '}' || text[j] === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+};
+
+export const extractJson = (raw) => {
   let text = String(raw ?? '').trim();
   // Some local models wrap their answer in a <think> block even when asked not to.
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
@@ -25,7 +54,14 @@ const extractJson = (raw) => {
     const end = text.lastIndexOf('}');
     if (start !== -1 && end > start) text = text.slice(start, end + 1);
   }
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    // Minor trailing commas from weaker OpenAI-compatible endpoints (only outside strings).
+    const repaired = stripTrailingCommas(text);
+    if (repaired !== text) return JSON.parse(repaired);
+    throw error;
+  }
 };
 
 const contentOf = (message) => {
@@ -73,6 +109,7 @@ const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens =
     ...thinkingFields,
   };
   body[compat.maxTokensField ?? 'max_tokens'] = maxTokens;
+  if (compat.reasoningEffort && 'reasoning_effort' in body) body.reasoning_effort = compat.reasoningEffort;
   for (const field of compat.drop ?? []) delete body[field];
   return body;
 };
@@ -83,6 +120,9 @@ const nextCompat = (compat, body, errorText) => {
   const text = errorText.toLowerCase();
   if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
     return { ...compat, maxTokensField: 'max_completion_tokens' };
+  }
+  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort')) {
+    return { ...compat, reasoningEffort: 'low' };
   }
   const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
   const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
@@ -128,6 +168,9 @@ export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thi
       try {
         json = extractJson(text);
       } catch {
+        if (choice?.finish_reason === 'length') {
+          throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
+        }
         throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
       }
       return { json, usage, ms: Math.round(performance.now() - started), thought, compat };

@@ -7,22 +7,24 @@ import { clamp } from './motion.mjs';
 
 const SAD = ['泪', '哭', '痛', '伤', '孤单', '孤独', '寂寞', '离开', '分手', '再见', '告别', '遗憾', '回忆', '想念', '思念', '错过', '失去',
   '后悔', '心碎', '难过', '悲', '等待', '放手', '不再', '曾经', '叹', '苦', '碎', '散', '忘', '梦醒', '一个人', '空', '冷', '黑夜', '凋',
-  'lonely', 'cry', 'tears', 'goodbye', 'miss', 'alone', 'broken', 'sorry', 'lost', 'pain', 'hurt', 'gone', 'cold', 'regret', 'fade', 'empty', 'sad'];
+  '涙', '泣', '寂し', 'さよなら', '別れ', '悲し', '痛み', '切な', '消え',
+  'lonely', 'cry', 'tears', 'goodbye', 'miss', 'alone', 'broken', 'sorry', 'lost', 'pain', 'hurt', 'gone', 'cold', 'regret', 'fade', 'empty', 'sad', 'heartbreak', 'shadow', 'sorrow', 'ache'];
 const BRIGHT = ['笑', '快乐', '开心', '阳光', '自由', '飞', '跳', '奔跑', '梦想', '青春', '燃', '嗨', '耶', '幸福', '甜', '希望', '未来', '一起',
-  '派对', '舞', '庆祝', 'happy', 'smile', 'sunshine', 'dance', 'party', 'free', 'fly', 'shine', 'yeah', 'fun', 'alive', 'tonight', 'together', 'jump'];
-const CALM = ['轻', '慢', '静', '温柔', '晚风', '安静', '呼吸', '睡', '摇篮', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep'];
-const INTENSE = ['燃', '冲', '炸', '狂', '吼', '战', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock'];
-const WARM = ['阳光', '火', '夏', '暖', '金', '黄昏', '夕阳', '灯', 'sun', 'summer', 'warm', 'gold', 'fire'];
-const COLD = ['冷', '雪', '冬', '蓝', '雨', '夜', '冰', '霜', '海', 'cold', 'snow', 'winter', 'blue', 'rain', 'ice', 'night'];
+  '派对', '舞', '庆祝', '笑顔', '輝く', '走る', '夢', '明日',
+  'happy', 'smile', 'sunshine', 'dance', 'party', 'free', 'fly', 'shine', 'yeah', 'fun', 'alive', 'tonight', 'together', 'jump', 'rise', 'higher', 'electric', 'victory', 'celebrate'];
+const CALM = ['轻', '慢', '静', '温柔', '晚风', '安静', '呼吸', '睡', '摇篮', '静か', '優し', 'そっと', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep'];
+const INTENSE = ['燃', '冲', '炸', '狂', '吼', '战', '叫ぶ', '燃え', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock', 'rhythm'];
+const WARM = ['阳光', '火', '夏', '暖', '金', '黄昏', '夕阳', '灯', '太陽', '夏', '温も', 'sun', 'summer', 'warm', 'gold', 'fire', 'glow'];
+const COLD = ['冷', '雪', '冬', '蓝', '雨', '夜', '冰', '霜', '海', '冷た', '夜空', 'cold', 'snow', 'winter', 'blue', 'rain', 'ice', 'night'];
 
 /** Imagery → the ambient element that draws it. */
 const IMAGERY = {
   rain: ['雨', 'rain'],
-  snow: ['雪', 'snow', '冬天', 'winter'],
-  petals: ['花', '樱', 'flower', 'bloom', 'petal', 'blossom', '春天'],
-  stars: ['星', '银河', '宇宙', '月', 'star', 'galaxy', 'moon', 'universe'],
-  fireflies: ['萤', '夏夜', 'firefly', 'fireflies', '灯火'],
-  embers: ['火', '烟', '灰烬', '余烬', '落叶', '秋', 'fire', 'ember', 'ash', 'autumn'],
+  snow: ['雪', 'snow', '冬天', 'winter', '冬'],
+  petals: ['花', '樱', '桜', 'flower', 'bloom', 'petal', 'blossom', '春天', '春'],
+  stars: ['星', '银河', '宇宙', '月', '夜空', 'star', 'galaxy', 'moon', 'universe'],
+  fireflies: ['萤', '蛍', '夏夜', 'firefly', 'fireflies', '灯火'],
+  embers: ['火', '烟', '灰烬', '余烬', '落叶', '秋', '炎', 'fire', 'ember', 'ash', 'autumn'],
 };
 
 const LATIN = /^[a-z' ]+$/;
@@ -73,13 +75,18 @@ export const localMood = ({ analysis, song, theme, audio = null }) => {
   // the songs) across all 28 songs, and quiet songs bottomed out at 0.05. A plain affine lift.
   energy = clamp(0.3 + 0.75 * clamp(energy, 0.05, 0.95), 0.05, 0.95);
 
-  // What the song sounded like, when it has been heard: tempo and loudness lift or calm the energy,
-  // a clear major or minor key nudges the brightness. shortcut: uncalibrated weights, refit them
-  // against the AI's readings (dir:* entries) once enough songs have audio features.
+  // What the song sounded like, when it has been heard: cross-check BPM against vocal density
+  // to avoid double-time ballads reading as high-energy, then blend calibrated tempo & loudness.
   if (audio?.bpm && audio.confidence >= 0.4) {
-    const tempo = clamp((audio.bpm - 70) / 90);
-    const loud = audio.loudness === null ? 0.5 : clamp((audio.loudness - 0.35) / 0.4);
-    energy = clamp(0.5 * energy + 0.5 * (0.15 + 0.45 * tempo + 0.4 * loud), 0.05, 0.95);
+    let bpm = audio.bpm;
+    if ((valence < 0.45 && bpm >= 120) || (bpm >= 132 && density < 2.6)) bpm /= 2;
+    else if (valence >= 0.45 && bpm <= 68 && density >= 4.2) bpm *= 2;
+    const tempo = clamp((bpm - 65) / 90);
+    const loud = audio.loudness === null || audio.loudness === undefined ? 0.5 : clamp((audio.loudness - 0.25) / 0.5);
+    const audioEnergy = clamp(0.15 + 0.48 * tempo + 0.42 * loud);
+    energy = clamp(0.42 * energy + 0.58 * audioEnergy, 0.05, 0.95);
+    if (valence >= 0.5 && tempo >= 0.6 && loud >= 0.6) energy = Math.max(energy, 0.72);
+    if (valence < 0.4 && density < 2.6 && tempo < 0.3) energy = Math.min(energy, 0.48);
   }
   let shade = 0;
   if (audio?.mode && audio.modeConfidence >= 0.3) shade = (audio.mode === 'major' ? 0.06 : -0.06) * audio.modeConfidence;
@@ -96,5 +103,13 @@ export const localMood = ({ analysis, song, theme, audio = null }) => {
   else if (valence > 0.62 && energy > 0.55) weather = 'dust';
   else weather = warmth > 0.55 ? 'fireflies' : 'dust';
 
-  return { valence: clamp(valence + shade, 0.05, 0.95), energy, warmth, weather, imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name) };
+  const motif = weather === 'stars' || weather === 'rain' || weather === 'snow'
+    ? 'celestial'
+    : weather === 'petals' || weather === 'fireflies'
+      ? 'botanical'
+      : weather === 'embers' || energy >= 0.65
+        ? 'geometric'
+        : null;
+
+  return { valence: clamp(valence + shade, 0.05, 0.95), energy, warmth, weather, motif, imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name) };
 };

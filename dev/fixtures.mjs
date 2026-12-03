@@ -73,7 +73,7 @@ export const SONGS = {
       summary: '雨夜里等一个不会回来的人',
       valence: 0.18, energy: 0.34, warmth: 0.32,
       palette: ['#dbe4ee', '#9fb3c8', '#e6c79a'],
-      weather: 'rain', seal: '念',
+      weather: 'rain', motif: 'celestial',
       byKind: {
         intro: { scene: 'vertical', motion: 'gentle', weather: 'rain', energy: 0.22, burst: 0 },
         verse: { scene: 'stanza', motion: 'gentle', weather: 'rain', energy: 0.3, burst: 0 },
@@ -119,7 +119,7 @@ export const SONGS = {
       summary: '盛夏里一起奔向光',
       valence: 0.86, energy: 0.82, warmth: 0.8,
       palette: ['#ffd166', '#ff8a6b', '#7fd6ff', '#c9a7ff'],
-      weather: 'dust', seal: '燃',
+      weather: 'dust', motif: 'geometric',
       byKind: {
         intro: { scene: 'center', motion: 'lyrical', weather: 'dust', energy: 0.6, burst: 0 },
         verse: { scene: 'center', motion: 'lyrical', weather: 'dust', energy: 0.62, burst: 0 },
@@ -152,7 +152,7 @@ export const SONGS = {
       summary: 'a quiet promise on a night river',
       valence: 0.55, energy: 0.4, warmth: 0.75,
       palette: ['#ffe2b0', '#f3b77a', '#fff4e2'],
-      weather: 'fireflies', seal: '',
+      weather: 'fireflies', motif: 'botanical',
       byKind: {
         intro: { scene: 'stanza', motion: 'gentle', weather: 'fireflies', energy: 0.35, burst: 0 },
         verse: { scene: 'center', motion: 'lyrical', weather: 'fireflies', energy: 0.45, burst: 0 },
