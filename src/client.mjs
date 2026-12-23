@@ -47,14 +47,20 @@ const SECTION_SETTINGS = [
 /** Under the mode picker: how it looks. */
 const VISUAL_SETTINGS = [
   { key: 'fusionStyle', type: 'select', label: T('场景融合流派', 'Scene fusion style'),
-    description: T('融合花火、绘光、隐喻、镜台、雾笺五大官方视觉基因；“五场景智能融合”随歌曲悲欢与段落高潮自动起承转合', 'Five-scene official fusion engine; Auto orchestrates across moods and sections'),
+    description: T('遵循“一首歌一灵魂”原则，融合花火、绘光、隐喻、镜台、雾笺五大官方视觉体系；默认按节奏与歌词为每首歌精准锁定 1~2 个专精场景', 'One-Song-One-Soul 5-scene engine; Auto curates 1–2 dedicated scenes per song'),
     defaultValue: 'auto', options: [
-      { value: 'auto', label: T('五场景智能融合（推荐 · 随情绪起承转合）', 'Auto 5-Scene Fusion (Recommended)') },
-      { value: 'hanabi', label: T('花火（欢快燃曲 · 大角度旋升甩镜）', 'Hanabi (Joyful · Bold spin & firework bloom)') },
-      { value: 'lumiere', label: T('绘光（空灵抒情 · 体积追光与光学拉焦）', 'Lumiere (Ethereal · Volumetric beam & focus pull)') },
-      { value: 'metaphor', label: T('隐喻（戏剧摇滚/说唱 · 分阶冲镜与漫墨浪潮）', 'Metaphor (Dramatic · Stepped push-in & ink flood)') },
-      { value: 'diorama', label: T('镜台（2.5D 史诗穿廊 · 景深摇臂与弧绕）', 'Diorama (2.5D Corridor · Flyby & bank turn)') },
-      { value: 'nebbia', label: T('雾笺（雨夜伤感 · 多句留韵与哈气追光）', 'Nebbia (Rainy ballad · Breath mist & dual spot)') },
+      { value: 'auto', label: T('智能专精导演（推荐 · 单曲 1~2 场景定调）', 'Smart Auteur Director (Recommended · 1–2 scenes per song)') },
+      { value: 'hanabi', label: T('花火（欢快燃曲 · 35mm 胶片与暖金烟花）', 'Hanabi (Joyful · 35mm film & sunset firework bloom)') },
+      { value: 'lumiere', label: T('绘光（空灵抒情 · 丁达尔光束与剧场拉焦）', 'Lumiere (Ethereal · Volumetric Tyndall beam & focus pull)') },
+      { value: 'metaphor', label: T('隐喻（冷峻摇滚/说唱 · 瑞士海报与玄墨潮）', 'Metaphor (Dramatic · Swiss poster, draft figures & ink flood)') },
+      { value: 'diorama', label: T('镜台（2.5D 史诗穿廊 · 三层透视建筑门廊）', 'Diorama (2.5D Corridor · 3-layer Z-perspective portals)') },
+      { value: 'nebbia', label: T('雾笺（雨夜伤感 · 双色街灯追词与哈气白雾）', 'Nebbia (Rainy ballad · Dual streetlamp spot & breath mist)') },
+    ] },
+  { key: 'curationDepth', type: 'select', label: T('单曲纯粹度', 'Song curation depth'),
+    description: T('“智能 1~2 场景”随歌曲主副歌张力自动选择单场景纯享或黄金双场景对比；“始终单场景纯享”全曲一镜到底极致统一', 'Auto picks Pure (1) or Gold Duet (1+1); Pure locks 1 scene for the whole song'),
+    defaultValue: 'auto', options: [
+      { value: 'auto', label: T('智能 1~2 场景（推荐 · 随歌曲张力选纯享或双场对比）', 'Auto 1–2 Scenes (Recommended · Pure or Gold Duet)') },
+      { value: 'pure', label: T('始终单场景纯享（全曲一镜到底极致纯度）', 'Always Pure 1 Scene (One-take visual unity)') },
     ] },
   { key: 'fastStyle', type: 'select', label: T('快歌动效', 'Fast-song style'),
     description: T('快歌与高能段落的零抖动镜头引擎；慢歌与抒情段始终保持安静克制', 'Zero-jitter engine for fast passages; ballads always stay calm'),
@@ -138,7 +144,9 @@ export default async function activate(folium) {
       const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
       return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
     }
-    return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议在设置里换一种关闭思考的方式' : ''}`;
+    const jsonStatus = report.chat.directJson ? 'JSON 一次直通' : 'JSON 平衡栈提取正常';
+    const thinkStatus = report.chat.thought ? '，但模型仍在“思考”（建议在设置里切换关闭思考方式）' : '，思考已关闭';
+    return `连接正常：${report.chat.ms} ms · ${jsonStatus}${thinkStatus}`;
   }, ['测试', '连接']);
   command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);
   command('describe', '花笺：AI 怎么理解这首歌', 'Huajian: how the AI reads this song', () => director.describe(), ['理解', '情绪']);

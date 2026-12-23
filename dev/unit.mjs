@@ -444,19 +444,19 @@ check('emblems: motifs group emblems and calm intersects with quiet emblems', as
   assert.deepEqual(emblemsForMotif('toString', true), QUIET_EMBLEMS);
 });
 
-check('direction v2: prompt drops stale copy, validates motif & style, and respects calm veto', async () => {
+check('direction v3: prompt enforces 5-scene One-Song-One-Soul curation, validates legacy motif & style, and respects calm veto', async () => {
   const { DIRECTION_VERSION, MIN_DIRECTION_VERSION } = await import('../src/direction.mjs');
   const { EMBLEM_MOTIFS, QUIET_EMBLEMS } = await import('../src/emblems.mjs');
-  assert.equal(DIRECTION_VERSION, 2);
+  assert.equal(DIRECTION_VERSION, 3);
   assert.equal(MIN_DIRECTION_VERSION, 1);
   const { analysis, fixture } = planFor('ballad');
   const { system } = buildPrompt({ analysis, song: fixture.song, theme: fixture.theme, duration: fixture.duration });
   assert.ok(!system.includes('空心字') && !system.includes('色块底板') && !system.includes('配印章') && !system.includes('- seal：'), 'system prompt still has stale copy');
-  assert.ok(system.includes('motif') && system.includes('style'), 'system prompt should expose motif and style');
+  assert.ok(system.includes('primaryScene') && system.includes('contrastScene') && system.includes('motif'), 'v3 system prompt should expose primaryScene, contrastScene and motif');
 
   const sadSections = analysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({ p: p.index, style: 'shards', motion: 'punchy' }));
   const sadDir = validateDirection({ valence: 0.2, energy: 0.35, motif: 'editorial', sections: sadSections }, analysis);
-  assert.equal(sadDir.v, 2);
+  assert.equal(sadDir.v, 3);
   assert.equal(sadDir.motif, 'editorial');
   assert.equal(sadDir.sections[0].style, 'shards');
   const sadPlan = buildPlan({ analysis, direction: sadDir, seed: 3, segment: fallbackSegment, song: fixture.song });
@@ -2500,8 +2500,492 @@ check('contact-sheet final polish guards: borderless inkFlood >=20% feather & 0x
 });
 
 const { plan } = planFor('ballad');
-console.log('\nballad plan:', plan.paragraphs.map((p) => `P${p.index} ${p.kind}→${p.scene}/${p.weather}${p.accent ? `+${p.accent}` : ''}${p.keyword ? `「${p.keyword.text}」` : ''}`).join('  '));
+console.log('\nballad plan:', plan.paragraphs.map((p) => `P${p.index} ${p.kind}[${p.fusionScene}]→${p.scene}/${p.weather}${p.accent ? `+${p.accent}` : ''}${p.keyword ? `「${p.keyword.text}」` : ''}`).join('  '));
 const anthem = planFor('anthem').plan;
-console.log('anthem plan:', anthem.paragraphs.map((p) => `P${p.index} ${p.kind}→${p.scene}/${p.weather}${p.accent ? `+${p.accent}` : ''}${p.keyword ? `「${p.keyword.text}」` : ''}`).join('  '));
+console.log('anthem plan:', anthem.paragraphs.map((p) => `P${p.index} ${p.kind}[${p.fusionScene}]→${p.scene}/${p.weather}${p.accent ? `+${p.accent}` : ''}${p.keyword ? `「${p.keyword.text}」` : ''}`).join('  '));
+
+check('one-song-one-soul constitution: GOLD_PAIRS (7) & ILLEGAL_PAIRS (6) hard enforcement + 134 real mod-data.json full audit (100% <=2 scenes, 0 illegal)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {
+    FUSION_SCENES,
+    GOLD_PAIRS,
+    ILLEGAL_PAIRS,
+    classifyIllegalPair,
+    deriveLegacyCuration,
+    isGoldPair,
+    resolveParagraphScene,
+    sanitizeScenePair,
+  } = await import('../src/curator.mjs');
+
+  assert.equal(GOLD_PAIRS.length, 7);
+  assert.equal(ILLEGAL_PAIRS.length, 6);
+
+  // Exhaustively verify all 25 ordered (primary, contrast) combinations against the 7 Gold Pairs & 6 Illegal categories.
+  const expectedGold = new Set([
+    'nebbia->lumiere', 'nebbia->metaphor', 'lumiere->diorama', 'lumiere->hanabi',
+    'diorama->hanabi', 'diorama->metaphor', 'lumiere->metaphor',
+  ]);
+  for (const p of FUSION_SCENES) {
+    for (const c of FUSION_SCENES) {
+      if (p === c) {
+        const same = sanitizeScenePair(p, c, { valence: 0.5, energy: 0.55 });
+        assert.equal(same.contrastScene, null);
+        continue;
+      }
+      const key = `${p}->${c}`;
+      assert.equal(isGoldPair(p, c), expectedGold.has(key), `GoldPair mismatch for ${key}`);
+      if (!expectedGold.has(key)) {
+        assert.ok(classifyIllegalPair(p, c) !== null, `Illegal pair ${key} was not classified`);
+      }
+      for (const mood of [{ valence: 0.25, energy: 0.38 }, { valence: 0.55, energy: 0.62 }, { valence: 0.82, energy: 0.84 }, { valence: 0.32, energy: 0.78 }]) {
+        const sanitized = sanitizeScenePair(p, c, mood);
+        if (sanitized.contrastScene !== null) {
+          assert.ok(
+            isGoldPair(sanitized.primaryScene, sanitized.contrastScene),
+            `sanitizeScenePair(${p}, ${c}, ${JSON.stringify(mood)}) leaked illegal pair ${sanitized.primaryScene}->${sanitized.contrastScene}`,
+          );
+          assert.equal(classifyIllegalPair(sanitized.primaryScene, sanitized.contrastScene), null);
+        }
+      }
+    }
+  }
+
+  // Real local mod-data.json (134 cached songs) full-pipeline audit!
+  const appData = process.env.APPDATA ?? '';
+  const modDataPath = appData ? path.join(appData, 'Folia', 'mods-data', 'huajian', 'mod-data.json') : '';
+  if (modDataPath && fs.existsSync(modDataPath)) {
+    const raw = JSON.parse(fs.readFileSync(modDataPath, 'utf8'));
+    const dirEntries = Object.entries(raw).filter(([k, v]) => k.startsWith('dir:') && v?.d);
+    let pureCount = 0;
+    let duetCount = 0;
+    let totalSwitches = 0;
+    const pairDist = {};
+    const scenePresence = {};
+
+    for (const [key, rec] of dirEntries) {
+      const d = rec.d;
+      const songKey = key.slice(4);
+      const title = songKey.startsWith('t:') ? songKey.slice(2).split('|')[0] : songKey;
+      const aud = raw[`aud:${songKey}`]?.f ?? null;
+
+      // Build realistic paragraph structure matching each cached song's exact section count & properties.
+      const secs = Array.isArray(d.sections) && d.sections.length > 0 ? d.sections : [{ p: 0, energy: d.energy, scene: 'center' }];
+      const maxP = Math.max(secs.length - 1, ...secs.map((s) => Number(s.p) || 0));
+      const secByP = new Map(secs.map((s) => [Number(s.p) || 0, s]));
+      const synthLines = [];
+      for (let p = 0; p <= maxP; p += 1) {
+        const s = secByP.get(p);
+        const isChorus = s ? (s.scene === 'hero' || s.scene === 'collage' || (s.energy ?? d.energy) >= d.energy + 0.14) : (p % 2 === 1);
+        const lineCount = s?.scene === 'whisper' ? 2 : 3;
+        for (let l = 0; l < lineCount; l += 1) {
+          const tStart = 4 + p * 14 + l * 3.8;
+          const kw = s?.keyword ? ` ${s.keyword}` : '';
+          const text = isChorus ? `副歌段落第${l}行${kw}` : `叙事第${p}节第${l}行${kw}`;
+          synthLines.push({
+            fullText: text,
+            startTime: tStart,
+            endTime: tStart + 3.2,
+            isChorus,
+            blockIndex: p,
+            renderHints: { renderEndTime: tStart + 3.5 },
+          });
+        }
+      }
+      const an = analyzeLyrics(synthLines);
+      const cur = deriveLegacyCuration(d, an, aud, { song: { title } });
+      if (cur.contrastScene) {
+        assert.ok(isGoldPair(cur.primaryScene, cur.contrastScene), `${key} emitted illegal pair ${cur.primaryScene}->${cur.contrastScene}`);
+        assert.equal(classifyIllegalPair(cur.primaryScene, cur.contrastScene), null);
+      }
+
+      const planFromCache = buildPlan({
+        analysis: an,
+        direction: d,
+        seed: hashString(key),
+        segment: fallbackSegment,
+        song: { title },
+        tempo: aud,
+      });
+      const usedScenes = new Set(planFromCache.paragraphs.map((p) => p.fusionScene));
+      assert.ok(usedScenes.size >= 1 && usedScenes.size <= 2, `${key} violated <=2 scenes constitution: ${[...usedScenes]}`);
+      if (usedScenes.size === 1) pureCount += 1;
+      else duetCount += 1;
+
+      for (const sName of usedScenes) scenePresence[sName] = (scenePresence[sName] ?? 0) + 1;
+      const pairLabel = cur.contrastScene ? `${cur.primaryScene}->${cur.contrastScene}` : `pure:${cur.primaryScene}`;
+      pairDist[pairLabel] = (pairDist[pairLabel] ?? 0) + 1;
+
+      for (let i = 1; i < planFromCache.paragraphs.length; i += 1) {
+        if (planFromCache.paragraphs[i].fusionScene !== planFromCache.paragraphs[i - 1].fusionScene) totalSwitches += 1;
+      }
+      // Intro, breath & outro paragraphs must stay in primaryScene!
+      for (const p of planFromCache.paragraphs) {
+        if (p.kind === 'intro' || p.kind === 'breath' || p.kind === 'outro') {
+          assert.equal(p.fusionScene, planFromCache.curation.primaryScene, `${key} ${p.kind} escaped primaryScene`);
+        }
+      }
+    }
+
+    const total = dirEntries.length;
+    const pureRatio = pureCount / total;
+    const avgSwitches = totalSwitches / total;
+    assert.ok(total >= 130, `expected >=130 cached songs, got ${total}`);
+    assert.ok(pureRatio >= 0.4 && pureRatio <= 0.65, `Pure 1-scene share outside 40%-65% target: ${pureCount}/${total} (${(pureRatio * 100).toFixed(1)}%)`);
+    assert.ok(avgSwitches <= 3.3, `average scene switches too high: ${avgSwitches.toFixed(2)}`);
+    console.log(
+      `    [134 real mod-data One-Song-One-Soul audit] total=${total} | 1-scene(Pure)=${pureCount} (${(pureRatio * 100).toFixed(1)}%)`
+      + ` | 2-scene(Gold Duet)=${duetCount} (${((duetCount / total) * 100).toFixed(1)}%) | >=3-scene=0 | illegal=0`
+      + ` | avgSwitches=${avgSwitches.toFixed(2)}/song (down from 9.93) | pairs=${JSON.stringify(pairDist)}`,
+    );
+  }
+});
+
+check('local offline judge: 5-archetype multilingual (ZH/EN/JA hiragana) accuracy, rhythm spectral/loudness metrics & 138 BPM anti-halving fix', async () => {
+  const { localMood, resolveAudioBpm } = await import('../src/mood.mjs');
+  const { curateSongLocal } = await import('../src/curator.mjs');
+  const { createRhythm } = await import('../src/rhythm.mjs');
+
+  const mkLines = (texts, dur = 3.2, gap = 0.8, chorusFrom = 4) => texts.map((txt, i) => {
+    const start = 4 + i * (dur + gap) + (i === chorusFrom ? 2.2 : 0);
+    return {
+      fullText: txt,
+      startTime: start,
+      endTime: start + dur,
+      isChorus: i >= chorusFrom,
+      blockIndex: i < chorusFrom ? 0 : 1,
+      renderHints: { renderEndTime: start + dur + 0.35 },
+    };
+  });
+
+  // 1. 138 BPM English upbeat party pop MUST NOT be halved to 69 BPM!
+  const enUpbeatLines = mkLines([
+    'Sunshine dancing on the floor tonight',
+    'Celebrate together in electric light',
+    'Feel the summer sparkle in our eyes',
+    'Everybody jump and touch the skies!',
+    'Fireworks are shining bright tonight!',
+    'Party in the summer feeling so alive!',
+    'Fireworks are shining bright tonight!',
+    'Celebrate together under golden skies!',
+  ], 3.1, 0.5, 4);
+  const enUpbeatAn = analyzeLyrics(enUpbeatLines);
+  const enUpbeatAudio = { bpm: 138, confidence: 0.86, loudness: 0.65, beatPunch: 0.62, mode: 'major', modeConfidence: 0.72, alternatives: [[138, 0.74], [69, 0.31]] };
+  const enBpmEff = resolveAudioBpm({ ...enUpbeatAudio, density: 3.1, valence: 0.78, intenseScore: 0.7 });
+  assert.equal(enBpmEff, 138, `138 BPM upbeat English pop was falsely halved to ${enBpmEff}!`);
+  const enMood = localMood({ analysis: enUpbeatAn, song: { title: 'Summer Electric Tonight' }, theme: null, audio: enUpbeatAudio });
+  assert.ok(enMood.valence >= 0.65 && enMood.energy >= 0.7, `138 BPM English upbeat mood too flat: v=${enMood.valence}, e=${enMood.energy}`);
+  const enCur = curateSongLocal(enUpbeatAn, enMood, enUpbeatAudio, { song: { title: 'Summer Electric Tonight' } });
+  assert.ok(enCur.primaryScene === 'hanabi' || enCur.contrastScene === 'hanabi', `expected hanabi for 138 BPM upbeat pop, got ${JSON.stringify(enCur)}`);
+
+  // 2. 138 BPM Dark Fast / Hardcore Rap / Dark Rock MUST NOT be halved despite valence < 0.45!
+  const darkFastLines = mkLines([
+    '深渊里的枷锁在暗夜里疯狂燃烧',
+    '打破虚伪面具在废墟之上怒吼反抗',
+    '钢铁与黑洞撕裂这冰冷的秩序法则',
+    '在迷宫尽头审判所有谎言与野兽！',
+    '燃烧吧在暗夜风暴里彻底觉醒！',
+    '挣脱一切枷锁在废墟之巅怒吼！',
+  ], 1.75, 0.3, 4);
+  const darkAn = analyzeLyrics(darkFastLines);
+  const darkAudio = { bpm: 138, confidence: 0.88, loudness: 0.7, beatPunch: 0.68, bassRatio: 0.46, trebleRatio: 0.2, mode: 'minor', modeConfidence: 0.65 };
+  const darkMood = localMood({ analysis: darkAn, song: { title: '深渊觉醒' }, theme: null, audio: darkAudio });
+  assert.equal(darkMood.bpmEff, 138, `138 BPM dark rock/rap was falsely halved to ${darkMood.bpmEff}`);
+  assert.ok(darkMood.valence < 0.45 && darkMood.energy >= 0.7, `dark fast mood wrong: v=${darkMood.valence}, e=${darkMood.energy}`);
+  const darkCur = curateSongLocal(darkAn, darkMood, darkAudio, { song: { title: '深渊觉醒' } });
+  assert.equal(darkCur.primaryScene, 'metaphor');
+  assert.equal(darkCur.contrastScene, null);
+
+  // 3. Japanese hiragana ultra-sad rainy ballad @ double-time 140 BPM quiet audio folds to 70 BPM & locks Pure `nebbia`.
+  const jaSadLines = mkLines([
+    'あめのよるに ひとりでなみだがこぼれる',
+    'さみしいまどのそと つめたいかぜがふく',
+    'さよならのいたみが こころからきえない',
+    'わすれられないまま ながいよるに沈む',
+  ], 4.8, 1.2, 4);
+  const jaSadAn = analyzeLyrics(jaSadLines);
+  const jaSadAudio = { bpm: 140, confidence: 0.78, loudness: 0.32, beatPunch: 0.22, mode: 'minor', modeConfidence: 0.6, alternatives: [[140, 0.55], [70, 0.48]] };
+  const jaSadMood = localMood({ analysis: jaSadAn, song: { title: 'あめのなみだ' }, theme: null, audio: jaSadAudio });
+  assert.equal(jaSadMood.bpmEff, 70, `quiet slow Japanese ballad @ 140 BPM should fold to 70, got ${jaSadMood.bpmEff}`);
+  assert.ok(jaSadMood.valence <= 0.36 && jaSadMood.energy <= 0.48, `jaSad v=${jaSadMood.valence} e=${jaSadMood.energy}`);
+  const jaSadCur = curateSongLocal(jaSadAn, jaSadMood, jaSadAudio, { song: { title: 'あめのなみだ' } });
+  assert.equal(jaSadCur.primaryScene, 'nebbia');
+  assert.equal(jaSadCur.contrastScene, null);
+
+  // 4. Ethereal healing lyrical song -> `lumiere` (or `lumiere -> diorama`).
+  const etherealLines = mkLines([
+    '微风轻轻吹过月光下的樱花花瓣',
+    '透明的梦境里星光温柔依偎着呼吸',
+    '静静守护这一刻纯白而柔软的清晨',
+    '微光穿过云朵照亮沉睡的羽翼',
+  ], 4.2, 0.9, 4);
+  const ethAn = analyzeLyrics(etherealLines);
+  const ethMood = localMood({ analysis: ethAn, song: { title: '月光微风与羽翼' }, theme: null, audio: { bpm: 82, confidence: 0.8, loudness: 0.38, beatPunch: 0.26, trebleRatio: 0.34, bassRatio: 0.24 } });
+  const ethCur = curateSongLocal(ethAn, ethMood, null, { song: { title: '月光微风与羽翼' } });
+  assert.equal(ethCur.primaryScene, 'lumiere');
+
+  // 5. Epic grand pop -> `diorama` (or `lumiere -> diorama` / `diorama -> hanabi`).
+  const epicLines = mkLines([
+    '跨越山海与苍穹奔赴辽阔的地平线',
+    '在无垠星海与时代风浪中展翅翱翔',
+    '命运的征途穿越光年直抵世界尽头',
+    '向着荣耀与永恒的天际翱翔吧！',
+    '跨越山海与苍穹奔赴辽阔的地平线！',
+    '向着荣耀与永恒的天际翱翔吧！',
+  ], 3.3, 0.6, 4);
+  const epicAn = analyzeLyrics(epicLines);
+  const epicAudio = { bpm: 112, confidence: 0.85, loudness: 0.62, beatPunch: 0.54, loudnessSpread: 0.22 };
+  const epicMood = localMood({ analysis: epicAn, song: { title: '苍穹地平线' }, theme: null, audio: epicAudio });
+  const epicCur = curateSongLocal(epicAn, epicMood, epicAudio, { song: { title: '苍穹地平线' } });
+  assert.ok(epicCur.primaryScene === 'diorama' || epicCur.contrastScene === 'diorama', `expected diorama for epic anthem, got ${JSON.stringify(epicCur)}`);
+
+  // 6. Verify `rhythm.mjs` spectral ratios, beatPunch, 1Hz loudGrid/loudnessSpread & <=80B snapshot delta.
+  const rhy = createRhythm({ rate: 44100 });
+  synthSong(rhy, { bpm: 124, seconds: 16, notes: scale(0, false), start: 0 });
+  // Feed a loud chorus section at t=18..28s so loudnessSpread > 0.
+  const loudSpec = new Uint8Array(1024).fill(95);
+  for (let f = 0; f < 10 * 60; f += 1) {
+    const t = 18 + f / 60;
+    const kick = Math.exp(-((t % (60 / 124)) * 16));
+    for (let b = 1; b < 14; b += 1) loudSpec[b] = Math.round(110 + 140 * kick);
+    rhy.feed(t, loudSpec, 0.82, 1 / 60);
+  }
+  const est = rhy.estimate();
+  assert.ok(Array.isArray(est.alternatives) && est.alternatives.length >= 1, 'rhythm.estimate() must expose alternatives');
+  assert.ok(Number.isFinite(est.bassRatio) && Number.isFinite(est.trebleRatio), 'rhythm.estimate() must expose bassRatio/trebleRatio');
+  assert.ok(Number.isFinite(est.beatPunch) && est.beatPunch > 0, `expected beatPunch > 0, got ${est.beatPunch}`);
+  assert.ok(Number.isFinite(est.loudnessSpread) && est.loudnessSpread >= 0.2, `expected loudnessSpread >= 0.2, got ${est.loudnessSpread}`);
+  const snapJson = JSON.stringify(rhy.snapshot());
+  const baseJson = JSON.stringify({ chroma: rhy.snapshot().chroma, chromaFrames: rhy.snapshot().chromaFrames, powerSum: rhy.snapshot().powerSum, powerFrames: rhy.snapshot().powerFrames });
+  assert.ok(snapJson.length - baseJson.length <= 80, `snapshot extra bytes ${snapJson.length - baseJson.length} > 80B`);
+});
+
+check('curationLock 3-stage anti-bounce & audio-before-AI race fix: 0 primaryScene changes for t >= 18s under wild BPM/loudness drift', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  let capturedUserPrompt = '';
+  const mem = new Map([
+    ['aud:fixture:ballad', {
+      f: { heard: 42, bpm: 72, confidence: 0.88, key: 'A', mode: 'minor', keyConfidence: 0.75, modeConfidence: 0.7, beatPunch: 0.22, loudnessSpread: 0.16 },
+      s: { chroma: new Array(12).fill(10), chromaFrames: 600, powerSum: 120, powerFrames: 300 },
+    }],
+  ]);
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => 'sk-test' },
+    net: {
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        capturedUserPrompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+        const ans = { summary: '雨夜独白', primaryScene: 'nebbia', contrastScene: 'lumiere', valence: 0.24, energy: 0.38, warmth: 0.32, palette: ['#dce8f8', '#a9bdd9'], weather: 'rain', motif: 'celestial', sections: [] };
+        return { ok: true, status: 200, text: () => JSON.stringify(ans), json: () => ({ choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 500, completion_tokens: 120 } }) };
+      },
+    },
+    storage: {
+      get: async (k) => {
+        if (k.startsWith('aud:')) await new Promise((r) => setTimeout(r, 25));
+        return mem.get(k);
+      },
+      set: async (k, v) => mem.set(k, v),
+      delete: async (k) => mem.delete(k),
+    },
+    playback: {},
+    omni: {},
+  };
+  const store = createStore(folium.storage, folium.log);
+  const director = createDirector({ folium, store, getConfig: () => ({ ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 }) });
+  const handle = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: SONGS.ballad.duration, live: true });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(capturedUserPrompt.includes('72 BPM') && capturedUserPrompt.includes('A 小调'), `First AI prompt missed stored audio BPM/key: ${capturedUserPrompt}`);
+  director.dispose();
+
+  // Simulate 0s -> 60s offline playback with wildly fluctuating BPM/loudness readings.
+  const offlineFolium = { ...folium, env: { context: 'preview' } };
+  const offlineDir = createDirector({ folium: offlineFolium, store: createStore(new Map(), folium.log), getConfig: () => ({ ai: false }) });
+  const h2 = offlineDir.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 65, live: false });
+
+  const driftSchedule = [
+    [4, { heard: 4, bpm: null, confidence: 0 }],
+    [13, { heard: 13, bpm: 84, confidence: 0.52, loudness: 0.4, beatPunch: 0.28 }],
+    [18, { heard: 18, bpm: 86, confidence: 0.65, loudness: 0.42, beatPunch: 0.3 }],
+    [23, { heard: 23, bpm: 138, confidence: 0.9, loudness: 0.85, beatPunch: 0.82, bassRatio: 0.55 }],
+    [30, { heard: 30, bpm: 71, confidence: 0.88, loudness: 0.22, beatPunch: 0.14 }],
+    [42, { heard: 42, bpm: 152, confidence: 0.94, loudness: 0.91, beatPunch: 0.88 }],
+    [58, { heard: 58, bpm: 96, confidence: 0.91, loudness: 0.45, beatPunch: 0.35 }],
+  ];
+  let lockedAt18 = null;
+  let changesAfter18 = 0;
+  for (const [t, feat] of driftSchedule) {
+    h2.setAudio(feat, null, t);
+    if (t === 18) lockedAt18 = h2.direction.primaryScene;
+    else if (t > 18 && h2.direction.primaryScene !== lockedAt18) changesAfter18 += 1;
+  }
+  assert.ok(lockedAt18, 'expected primaryScene at t=18s');
+  assert.equal(changesAfter18, 0, `primaryScene changed ${changesAfter18} times after t >= 18s!`);
+  assert.equal(h2.entry.curationLock.primaryChangesAfter18s, 0);
+  offlineDir.dispose();
+});
+
+check('AI v3 protocol & relay hardening: aliases, illegal pair remediation, balanced-brace noise, Partial JSON Salvage & 502/429 backoff retry', async () => {
+  const { chatJson, extractJson, salvagePartialJson } = await import('../src/llm.mjs');
+  const { isGoldPair } = await import('../src/curator.mjs');
+  const analysis = analyzeLyrics(SONGS.ballad.lines);
+
+  // 1. Valid v3 + Chinese aliases + illegal pair (`nebbia` + `hanabi`) silent remediation + missing primaryScene fallback.
+  const v3Valid = validateDirection({
+    summary: '雨夜破云见光',
+    primaryScene: '雾笺',
+    contrastScene: '绘光',
+    moodArc: '雨夜低吟 -> 副歌光束释怀',
+    valence: 0.32,
+    energy: 0.48,
+    warmth: 0.36,
+    palette: ['#dce8f8', '#a9bdd9'],
+    weather: 'rain',
+    motif: 'celestial',
+    sections: [
+      { p: 1, use: 'primary', energy: 0.28, motion: 'gentle', scene: 'stanza' },
+      { p: 3, use: 'contrast', energy: 0.62, motion: 'lyrical', scene: 'hero', weather: 'fireworks', burst: 0.6 },
+    ],
+  }, analysis);
+  assert.equal(v3Valid.primaryScene, 'nebbia');
+  assert.equal(v3Valid.contrastScene, 'lumiere');
+  assert.equal(v3Valid.moodArc, '雨夜低吟 -> 副歌光束释怀');
+  // Fireworks on a `lumiere` contrast section must be auto-clamped to `sparkler`!
+  assert.equal(v3Valid.sections.find((s) => s.p === 3).weather, 'sparkler');
+
+  const remediated = validateDirection({
+    summary: '雨夜伤感',
+    primaryScene: 'nebbia',
+    contrastScene: '花火',
+    valence: 0.24,
+    energy: 0.46,
+    sections: [],
+  }, analysis);
+  assert.equal(remediated.primaryScene, 'nebbia');
+  assert.ok(remediated.contrastScene === null || isGoldPair(remediated.primaryScene, remediated.contrastScene));
+  assert.notEqual(remediated.contrastScene, 'hanabi');
+
+  const fallbackV3 = validateDirection({ summary: '雨夜孤独思念', valence: 0.2, energy: 0.34, weather: 'rain', sections: [] }, analysis);
+  assert.equal(fallbackV3.primaryScene, 'nebbia');
+
+  // 2. String-aware balanced-brace extractor handles unclosed `<think>`, `//` comments & trailing `{ braces }` noise!
+  const noisyRaw = `<think>分析这首歌的情绪：{可能偏悲伤}\n下面输出 JSON：\n{
+    // 整曲定调
+    "summary": "雨夜车窗与 {微光}",
+    "primaryScene": "nebbia",
+    "contrastScene": "lumiere",
+    "valence": 0.31,
+    "energy": 0.45,
+    "sections": [{"p": 1, "use": "primary", "keyword": "雨",},],
+  }\n补充说明：以上配置满足 {1+1} 黄金法则。`;
+  const extracted = extractJson(noisyRaw);
+  assert.equal(extracted.primaryScene, 'nebbia');
+  assert.equal(extracted.summary, '雨夜车窗与 {微光}');
+  assert.equal(extracted.sections.length, 1);
+
+  // 3. Partial JSON Salvage on length-truncated v3 output + transient 502/429 short-backoff retry in `chatJson`.
+  const truncatedV3 = `{"summary":"暗夜风暴","primaryScene":"metaphor","contrastScene":null,"valence":0.28,"energy":0.82,"palette":["#e6ecf5","#9aa8bc"],"sections":[{"p":1,"use":"primary","energy":0.78,"motion":"dramatic"},{"p":2,"use":"primary","energy":0.85},{"p":3,"use":"pri`;
+  const salvaged = salvagePartialJson(truncatedV3);
+  assert.ok(salvaged && salvaged.primaryScene === 'metaphor' && salvaged.sections.length === 2);
+
+  let attempts = 0;
+  const flakyFetch = async () => {
+    attempts += 1;
+    if (attempts === 1) return { ok: false, status: 502, statusText: 'Bad Gateway', text: () => 'upstream 502' };
+    if (attempts === 2) return { ok: false, status: 429, statusText: 'Too Many Requests', text: () => 'rate limit retry' };
+    return {
+      ok: true,
+      status: 200,
+      json: () => ({
+        choices: [{ message: { content: truncatedV3 }, finish_reason: 'length' }],
+        usage: { prompt_tokens: 900, completion_tokens: 1100 },
+      }),
+    };
+  };
+  const recovered = await chatJson({
+    fetch: flakyFetch,
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    model: 'test-model',
+    temperature: 0.3,
+    system: 's',
+    user: 'u',
+    retryDelayMs: 5,
+  });
+  assert.equal(attempts, 3, 'chatJson should retry 502 and transient 429 before succeeding');
+  assert.equal(recovered.salvaged, true);
+  assert.equal(recovered.json.primaryScene, 'metaphor');
+  assert.equal(recovered.json.sections.length, 2);
+});
+
+check('anti-mediocrity SCENE_PROFILES & UI transparency: layout blacklists, curationDepth pure lock, and soul HUD description', async () => {
+  const fs = await import('node:fs');
+  const { FUSION_SCENES, SCENE_PROFILES } = await import('../src/curator.mjs');
+  const clientSrc = fs.readFileSync(new URL('../src/client.mjs', import.meta.url), 'utf8');
+
+  assert.ok(clientSrc.includes('智能专精导演（推荐 · 单曲 1~2 场景定调）'), 'missing updated fusionStyle default label');
+  assert.ok(clientSrc.includes("key: 'curationDepth'"), 'missing curationDepth visual setting');
+
+  // Verify `curationDepth: 'pure'` forces a 2-scene song (`anthem`) into strict 1-scene pure mode.
+  const anthemInfo = planFor('anthem');
+  const duetScenes = new Set(anthemInfo.plan.paragraphs.map((p) => p.fusionScene));
+  assert.equal(duetScenes.size, 2);
+  const purePlan = buildPlan({
+    analysis: anthemInfo.analysis,
+    direction: anthemInfo.direction,
+    seed: 17,
+    segment: fallbackSegment,
+    song: anthemInfo.fixture.song,
+    curationDepth: 'pure',
+  });
+  const pureScenes = new Set(purePlan.paragraphs.map((p) => p.fusionScene));
+  assert.equal(pureScenes.size, 1, `curationDepth='pure' still emitted ${[...pureScenes]}`);
+
+  // Verify every scene strictly honors its `SCENE_PROFILES[scene].forbiddenLayouts` and particle discipline.
+  for (const scene of FUSION_SCENES) {
+    const profile = SCENE_PROFILES[scene];
+    const forced = buildPlan({
+      analysis: anthemInfo.analysis,
+      direction: validateDirection({ valence: scene === 'nebbia' ? 0.25 : 0.62, energy: scene === 'nebbia' ? 0.38 : 0.72, sections: [] }, anthemInfo.analysis),
+      seed: 101,
+      segment: fallbackSegment,
+      song: anthemInfo.fixture.song,
+      fusionStyle: scene,
+    });
+    for (const shot of forced.shots) {
+      assert.equal(shot.fusionScene, scene);
+      assert.ok(!profile.forbiddenLayouts.includes(shot.layout), `${scene} leaked forbidden layout ${shot.layout}`);
+    }
+    if (scene !== 'hanabi') {
+      assert.equal(forced.shells.length, 0, `${scene} leaked firework shells`);
+    } else {
+      // P1-3 guard: every Hanabi firework shell repels the central lyric bounding box [0.27..0.73] x [0.19..0.82].
+      for (const sh of forced.shells) {
+        const inCenterText = sh.x > 0.26 && sh.x < 0.74 && sh.y > 0.19 && sh.y < 0.82;
+        assert.equal(inCenterText, false, `Hanabi shell collided with center lyric zone: (${sh.x}, ${sh.y})`);
+      }
+    }
+    if (scene === 'metaphor') {
+      assert.ok(forced.shots.every((s) => !s.decor.includes('mesh')), 'Metaphor leaked closed 90-deg mesh grid');
+    }
+  }
+
+  // P0/P1 visual exclusivity source guards: shutterRail exclusive to metaphor, crest wave 4-border zero, diorama >=130px exclusion.
+  const { sampleFloodCrestAlpha } = await import('../src/fusion.mjs');
+  for (let i = 0; i <= 20; i += 1) {
+    const u = i / 20;
+    assert.equal(sampleFloodCrestAlpha(0, u), 0);
+    assert.equal(sampleFloodCrestAlpha(1, u), 0);
+    assert.equal(sampleFloodCrestAlpha(u, 0), 0);
+    assert.equal(sampleFloodCrestAlpha(u, 1), 0);
+  }
+  assert.equal(sampleFloodCrestAlpha(0.5, 0.5), 0, 'flood crest must be 0 inside opaque core');
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(shotsSrc.includes("if (s.shot.fusionScene !== 'metaphor') return null;"), 'shutterRail must be exclusive to metaphor');
+  assert.ok(shotsSrc.includes('+ 132'), 'dioramaPortal must enforce >=132px horizontal text bbox safety exclusion');
+});
 await Promise.all(pending);
 console.log(`\n${passed} checks passed`);

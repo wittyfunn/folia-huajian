@@ -1,14 +1,14 @@
-// A song's "direction": how it feels and how each paragraph should be staged.
-// The AI director writes one per song (one call, cached); the local reading in
-// mood.mjs stands in when there is no AI, no network, or while the call runs.
-// The planner (plan.mjs) turns a direction into the exact scene schedule, so a
-// direction only names choices from fixed vocabularies and never draws anything.
+// A song's "direction" (Protocol v3 — One-Song-One-Soul 1~2 Scene Auteur Edition):
+// The AI director curates 1 primaryScene (+ at most 1 legal Gold Pair contrastScene)
+// and per-paragraph staging once per song (cached; v1/v2 caches remain 100% compatible).
+// Without AI or while waiting, the upgraded local mood + curator stands in immediately.
 
 import { clamp } from './motion.mjs';
-import { localMood } from './mood.mjs';
+import { analyzeLyricCadence, localMood, resolveAudioBpm } from './mood.mjs';
 import { normalizeText } from './lyrics.mjs';
+import { curateSongLocal, deriveLegacyCuration, normalizeSceneAlias, sanitizeScenePair } from './curator.mjs';
 
-export const DIRECTION_VERSION = 2;
+export const DIRECTION_VERSION = 3;
 export const MIN_DIRECTION_VERSION = 1;
 
 export const SCENES = {
@@ -68,6 +68,23 @@ export const ACCENTS = {
   fireworks: '烟花：在夜空绽放，只用于真正热烈欢快的段落',
 };
 
+const USE_ALIASES = {
+  primary: 'primary',
+  p: 'primary',
+  主: 'primary',
+  主场景: 'primary',
+  contrast: 'contrast',
+  c: 'contrast',
+  副: 'contrast',
+  辅: 'contrast',
+  副场景: 'contrast',
+};
+export const normalizeSectionUse = (value) => {
+  if (typeof value !== 'string') return null;
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(USE_ALIASES, key) ? USE_ALIASES[key] : null;
+};
+
 const SECTION_LABELS = { intro: '前奏后首段', verse: '主歌', lift: '推进', chorus: '副歌', breath: '气口', outro: '尾声' };
 
 const clock = (seconds) => {
@@ -78,52 +95,52 @@ const clip = (text, max) => {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
-const list = (vocab) => Object.entries(vocab).map(([key, text]) => `  - ${key}：${text}`).join('\n');
 
-const SYSTEM = `你是高级音乐影像（MV）与平面排版视觉导演。读懂一首歌的词意、情绪暗流与段落起伏后，为渲染器写一份克制、有电影感的分镜方向。只输出一个 JSON 对象，不要任何解释或 Markdown 包裹。
+const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首歌的歌词情绪、节奏脉搏与段落结构后，按“一首歌一灵魂”原则为渲染器制定高度纯粹的电影分镜方向。只输出一个合法 JSON 对象，严禁任何解释或 Markdown 代码块包裹。
 
-字段（严格遵守键名与取值范围）：
-- summary：一句话（不超过 24 字）精准点出这首歌的核心情绪与画面意象，有文学感，避免空洞套话。
-- valence：0~1，歌词真实情绪明暗。0 极度悲伤破碎，0.45 惆怅克制，0.55 平静温暖，1 明亮欢欣。
-- energy：0~1，整首歌的动态能量。0 极静谧，1 极炽烈。
-- warmth：0~1，整体光影色温。0 清冷月色/雨雪，0.5 中性，1 暖阳/夕照/灯火。
-- palette：2~4 个 #rrggbb 十六进制色，用于氛围粒子与极细装饰。遵循“电影胶片莫兰迪调色法则”：
-  - 主色与辅色必须在色相上彼此和谐（同类色或低饱和邻近色 + 至多 1 个克制点睛色），明度保持清透（L 约 62%~88%）；
-  - 严禁廉价荧光霓虹色（如 #ff00ff、#00ffff、#00ff00）与浑浊暗泥色/脏土黄（如深褐 #7a5533、暗土黄 #997733）；
-  - 伤感冷歌偏向月白、雾蓝、淡靛、银灰；怀旧暖歌偏向象牙纸白、柔杏金、浅陶粉；只有高能欢快燃曲才适度提高饱和度，仍须像晚霞与电影灯光般协调，不要彩虹糖拼盘。
-- weather：整首歌的主氛围元素，从下面选一个：
-${list(WEATHERS)}
-- motif：整首歌背景水印线描的意象风格，从下面选一个：
-${list(MOTIFS)}
-- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "style": 镜头语言偏好, "weather": 这一段的元素, "burst": 0~1 点睛火花强度, "keyword": 这一段最具画面感的核心词}
-  motion 从下面选：
-${list(MOTIONS)}
-  scene 从下面选：
-${list(SCENES)}
-  style 可选，从下面选（不确定填 auto）：
-${list(STYLES)}
-  weather 可以沿用整首的元素，也可以选下面的点睛元素：
-${list(ACCENTS)}
-  点睛元素务必留白省用：全曲最多 2~3 个段落用 sparkler 或 fireworks（只给副歌或最高潮），其余保持氛围元素；burst 仅在 sparkler/fireworks 时非 0，其他填 0。
-  keyword 选词铁律：
-  - 必须是该段歌词里原样连续出现的词，使用原文语言（绝不翻译）；
-  - 优先挑最具诗意、具象画面或情绪重锤的【实词/意象词】（中文严格优先 2~4 字，如“雨停”“长巷”“烟花”“明天”；英文优先 1~2 个核心实词，如“lanterns”“glow”“fireworks”）；
-  - 严禁挑选虚词、代词、助词或平庸口语连接词（如“你的”“我们的”“会不会”“然后”“just”“and the”），也不要挑超过 5 字的半句；若整段无合适焦点词则留空字符串 ""。
+【一、一首歌一灵魂：五大场景选角宪法（最重要！）】
+本引擎拥有 5 套鲜明的电影视觉体系，任何一首歌全曲只允许选 1 个主场景（primaryScene），或仅在主副歌/说唱段存在显著情绪反差时再配 1 个副高潮场景（contrastScene）——严禁一首歌混用 3 个及以上场景！
+五大场景气质：
+- nebbia（雾笺）：极悲/伤感/雨夜/雪夜/思念独白慢歌；玻璃雨丝、冷暖双街灯追词、原位哈气白雾、清润宋体。
+- lumiere（绘光）：空灵/温柔/治愈/梦幻抒情/剧场吟唱；体积丁达尔光束、十字星芒、剧场熄灯呼吸、高雅衬线体。
+- diorama（镜台）：宏大/史诗/山海/远行/阔步流行；2.5D 三层建筑透视门廊、Z 轴纵深穿廊、宽幕大字距仪式感。
+- hanabi（花火）：欢快/明朗/盛夏/青春/派对/热血高能；暖金晚霞辉光、35mm 胶片边轨、垂直旋升、副歌踩拍烟花。
+- metaphor（隐喻）：冷峻/暗黑摇滚/硬核说唱/工业电子/哲学解构；瑞士印刷巨字海报、费曼/星图精密草稿、无边玄墨浪潮、锐利黑体。
 
-导演美学原则：
-1. 情绪以歌词内核为准：旋律轻快但词意悲凉（强颜欢笑、遗憾告别）时，压低 valence（< 0.42）而保留适度 energy。
-2. 伤感与安静铁律（valence < 0.45 且 energy < 0.65）：严禁使用 fireworks、collage、shards 和 punchy；高潮克制地通过 hero 大字比例、dramatic/lyrical 柔光呼吸、sparkler（线香花火）或加浓雨雪来传达撕裂与不舍。
-3. 电影剪辑级起承转合（呼吸感 > 堆砌感）：
-   - 前奏/首段主歌以 whisper、stanza 或 vertical（仅限中文短句古风/抒情）沉静铺垫，motion 用 gentle；
-   - 推进段（lift）或第一遍副歌开始展开（center / hero），motion 升一级；
-   - 桥段或气口（breath）果断收束留白（whisper + gentle），为终极高潮蓄力；
-   - 最后一次副歌给全曲最饱满的视觉重心（hero / collage + 点睛火花），尾声（outro）回归 whisper / stanza 与 gentle 余韵散场。
-4. 相邻段落尽量避免重复同一 scene；重复出现的副歌可在首次与终次拉开能量层次（首副克制、终副最满）。
-5. 留白是最高级的镜头语言，绝不让每一段都塞满特效。`;
+纯 1 场景 vs 1+1 黄金搭档铁律：
+1. 纯度优先！若整首歌情绪统一、结构平缓、极度悲伤无爆发、全程欢快派对、或全程硬核说唱，务必令 contrastScene 为 null（全曲纯享 1 个场景，靠能量与版式变化表达起承转合）。
+2. 仅当主歌与副歌/说唱段有明显戏剧反差时，才设置 contrastScene，且必须严格从以下 7 组黄金搭档中选择（禁止其他一切违和混搭！）：
+   - nebbia -> lumiere（雨夜独白，副歌破云见光升华）
+   - nebbia -> metaphor（压抑低吟，副歌摇滚撕裂或硬核说唱爆发）
+   - lumiere -> diorama（空灵叙事，副歌推开宏大 2.5D 史诗长廊）
+   - lumiere -> hanabi（温柔铺陈，副歌浪漫青春烟花绽放）
+   - diorama -> hanabi（疾驰蓄势，副歌盛典烟花引爆）
+   - diorama -> metaphor（都市穿行，副歌/说唱段玄墨冷峻爆裂）
+   - lumiere -> metaphor（清冷抒情，中段突入硬核说唱或冷峻桥段）
+3. 严禁 nebbia 与 hanabi 混搭，严禁 metaphor 与 hanabi 混搭，严禁主场景已是 hanabi 或 metaphor 时再配其他副场景。
+
+【二、输出字段（严格遵守键名与取值范围）】
+- summary：一句话（<= 24 字）精准点出情绪与画面意象，具文学感。
+- primaryScene：5 选 1（nebbia / lumiere / diorama / hanabi / metaphor）。
+- contrastScene：null，或上述 7 组中的 1 个合法副高潮场景。
+- moodArc：一句话（<= 28 字）说明全曲起承转合的情绪弧线。
+- valence：0~1 歌词真实情绪明暗（0 极悲，0.5 平静复杂，1 欢欣）。
+- energy：0~1 整曲动态能量（0 极静，1 极炽烈）。
+- warmth：0~1 光影色温（0 清冷，0.5 中性，1 暖阳灯火）。
+- palette：2~4 个 #rrggbb 电影莫兰迪色（明度清透 L 62%~88%，和谐邻近色 + 至多 1 点睛色；严禁廉价荧光霓虹与脏暗泥黄）。
+- weather：主氛围元素（none / dust / rain / snow / petals / fireflies / embers / stars）。
+- motif：背景线描徽章风格（celestial / botanical / geometric / editorial；metaphor 仅用 editorial 或 geometric）。
+- sections：数组，对应用户给出的每个段落 P：
+  {"p": 段落编号, "use": "primary"或"contrast", "energy": 0~1, "motion": "gentle"|"lyrical"|"dramatic"|"punchy", "scene": "center"|"stanza"|"vertical"|"hero"|"collage"|"whisper", "weather": 氛围元素或点睛元素(sparkler/fireworks), "burst": 0~1, "keyword": "该段原样出现的核心实词"}
+  规则：
+  - use：contrastScene 为 null 时一律填 "primary"（可省略）；1+1 模式下仅高潮副歌或爆发说唱段填 "contrast"，前奏/主歌/气口/尾声一律 "primary"；
+  - fireworks 点睛只允许出现在 hanabi 场景的高潮段！非 hanabi 场景高潮请用 sparkler 或加浓氛围元素；全曲点睛最多 2~3 段，非点睛段 burst 填 0；
+  - 伤感安静曲（valence < 0.45 且 energy < 0.65）严禁 fireworks、collage、punchy；
+  - keyword 必须是该段原样连续出现的意象/情绪实词（原文语言不翻译，中文优先 2~4 字，英文 1~2 词，禁虚词代词，无合适则 ""）。`;
 
 /**
- * `{ system, user }` for one song. Paragraph numbers are the analysis' paragraph
- * indexes; credits are left out; a repeated paragraph is shown once and referenced.
+ * `{ system, user }` for one song, enriched with objective vocal prosody/rap cues
+ * and measured local audio cues (BPM, key, beat punch, loudness dynamics).
  */
 export const buildPrompt = ({ analysis, song, theme, duration, audio = null }) => {
   const rows = [
@@ -133,10 +150,34 @@ export const buildPrompt = ({ analysis, song, theme, duration, audio = null }) =
   if (song?.album) rows.push(`专辑：${clip(song.album, 60)}`);
   if (theme?.description) rows.push(`播放器为这首歌生成的主题：${clip(theme.name, 20)}（${clip(theme.description, 120)}）`);
   if (duration > 0) rows.push(`时长：${clock(duration)}`);
-  if (audio?.bpm && audio.confidence >= 0.4) {
-    const key = audio.key && audio.keyConfidence >= 0.4 ? `，${audio.key} ${audio.mode === 'minor' ? '小调' : '大调'}` : '';
-    rows.push(`本机听出的音频特征：约 ${Math.round(audio.bpm)} BPM${key}（自动估算，可能有半拍或倍拍误差）`);
+
+  const cadence = analyzeLyricCadence(analysis);
+  if (analysis.sung.length > 0) {
+    const rapTag = cadence.hasRapBurst || cadence.rapParaShare >= 0.35 ? '，含高密说唱段' : '';
+    const deltaTag = cadence.verseChorusLyricDelta >= 0.16 ? '副歌与主歌语速差显著' : '全曲语速起伏平缓';
+    rows.push(`人声韵律：平均词密 ${cadence.avgDensity.toFixed(1)} 字/秒（峰值 ${cadence.peakParaDensity.toFixed(1)} 字/秒${rapTag}）；${deltaTag}`);
   }
+  if (audio?.bpm && audio.confidence >= 0.4) {
+    const bpmEff = resolveAudioBpm({
+      bpm: audio.bpm,
+      confidence: audio.confidence,
+      alternatives: audio.alternatives,
+      loudness: audio.loudness,
+      beatPunch: audio.beatPunch ?? 0,
+      density: cadence.avgDensity || 3,
+      valence: 0.5,
+      intenseScore: 0.5,
+    }) ?? audio.bpm;
+    const key = audio.key && audio.keyConfidence >= 0.4 ? `，${audio.key} ${audio.mode === 'minor' ? '小调' : '大调'}` : '';
+    const punch = Number.isFinite(audio.beatPunch) && audio.beatPunch >= 0.55
+      ? '，鼓点冲击较强'
+      : (Number.isFinite(audio.beatPunch) && audio.beatPunch > 0 && audio.beatPunch < 0.3 ? '，轻鼓柔缓' : '');
+    const spread = Number.isFinite(audio.loudnessSpread)
+      ? (audio.loudnessSpread >= 0.22 ? '，段落响度起伏明显' : (audio.loudnessSpread < 0.12 ? '，全曲响度平稳' : ''))
+      : '';
+    rows.push(`本机音频实测：约 ${Math.round(bpmEff)} BPM${key}${punch}${spread}`);
+  }
+
   rows.push('', '段落（P 编号，[] 里是本地按结构判断的段落类型，仅供参考）：');
   for (const paragraph of analysis.paragraphs) {
     if (paragraph.kind === 'credits') continue;
@@ -160,7 +201,6 @@ const ownKey = (vocab, value) => (typeof value === 'string' && Object.hasOwn(voc
 /* A keyword is kept only when it is really in the paragraph's lyric. */
 const keywordIn = (paragraph, analysis, raw) => {
   const word = String(raw ?? '').trim().replace(/^["'“”‘’「」]+|["'“”‘’「」]+$/g, '');
-  // 24: two English words ("summertime sadness") are often longer than 16 characters.
   if (!word || Array.from(word).length > 24) return '';
   const target = normalizeText(word);
   if (target.length < 1) return '';
@@ -169,19 +209,27 @@ const keywordIn = (paragraph, analysis, raw) => {
 };
 
 /**
- * Checks and clamps a model's answer. Throws when the song-level reading is
- * missing (nothing usable); drops any section field outside the vocabularies.
+ * Validates, normalizes and clamps an AI v3 (or cached v1/v2) direction:
+ * - Normalizes Chinese/English scene aliases (`花火` -> `hanabi`);
+ * - Silently remediates illegal scene pairs (`nebbia + hanabi`) via `sanitizeScenePair`;
+ * - Automatically falls back to `deriveLegacyCuration` when a weak model or v1/v2 JSON omits `primaryScene`;
+ * - Drops `use` on pure 1-scene songs to protect the 1 MB storage cap.
  */
 export const validateDirection = (json, analysis) => {
   if (!json || typeof json !== 'object') throw new Error('不是 JSON 对象');
   const valence = unit(json.valence);
   const energy = unit(json.energy);
   if (valence === null || energy === null) throw new Error('缺少 valence 或 energy');
+  const warmth = unit(json.warmth) ?? 0.5;
   const palette = (Array.isArray(json.palette) ? json.palette : [])
     .map((color) => String(color).trim())
     .filter((color) => HEX.test(color))
     .slice(0, 4);
+  const weather = ownKey(WEATHERS, json.weather);
   const motif = ownKey(MOTIFS, json.motif);
+  const summary = String(json.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const moodArc = String(json.moodArc ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+
   const sections = [];
   for (const raw of Array.isArray(json.sections) ? json.sections : []) {
     const p = Number.parseInt(raw?.p ?? String(raw?.P ?? '').replace(/^P/i, ''), 10);
@@ -189,39 +237,90 @@ export const validateDirection = (json, analysis) => {
     if (!paragraph || paragraph.kind === 'credits' || sections.some((s) => s.p === p)) continue;
     const scene = ownKey(SCENES, raw?.scene);
     const style = ownKey(STYLES, raw?.style);
-    const weather = ownKey(WEATHERS, raw?.weather) ?? ownKey(ACCENTS, raw?.weather);
+    const secWeather = ownKey(WEATHERS, raw?.weather) ?? ownKey(ACCENTS, raw?.weather);
+    const rawUse = normalizeSectionUse(raw?.use);
+    const safeUse = (paragraph.kind === 'intro' || paragraph.kind === 'breath' || paragraph.kind === 'outro')
+      ? 'primary'
+      : rawUse;
     sections.push({
       p,
+      ...(safeUse ? { use: safeUse } : {}),
       energy: unit(raw?.energy),
       motion: normalizeMotion(raw?.motion),
       scene,
       style,
-      weather,
+      weather: secWeather,
       burst: unit(raw?.burst),
       keyword: keywordIn(paragraph, analysis, raw?.keyword),
     });
   }
+
+  const rawPrimary = normalizeSceneAlias(json.primaryScene);
+  const rawContrast = normalizeSceneAlias(json.contrastScene);
+  let primaryScene;
+  let contrastScene;
+
+  if (rawPrimary) {
+    const cadence = analyzeLyricCadence(analysis);
+    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth }, {
+      hasRap: cadence.hasRapBurst || cadence.rapParaShare >= 0.35,
+      hasHighPeak: sections.some((s) => (s.energy ?? 0) >= 0.68),
+    });
+    primaryScene = pair.primaryScene;
+    contrastScene = pair.contrastScene;
+  } else {
+    const derived = deriveLegacyCuration(
+      { summary, valence, energy, warmth, weather, motif, sections },
+      analysis,
+    );
+    primaryScene = derived.primaryScene;
+    contrastScene = derived.contrastScene;
+  }
+
+  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks on non-Hanabi scenes.
+  for (const sec of sections) {
+    if (!contrastScene) {
+      delete sec.use;
+    } else if (!sec.use) {
+      const para = analysis.paragraphs[sec.p];
+      sec.use = (para?.kind === 'chorus' || sec.scene === 'hero' || sec.scene === 'collage') ? 'contrast' : 'primary';
+    }
+    const targetScene = sec.use === 'contrast' && contrastScene ? contrastScene : primaryScene;
+    if (sec.weather === 'fireworks' && targetScene !== 'hanabi') {
+      sec.weather = (valence < 0.45 && energy < 0.65) || targetScene === 'lumiere' || targetScene === 'nebbia'
+        ? 'sparkler'
+        : (weather ?? 'dust');
+    }
+  }
+
   return {
     v: DIRECTION_VERSION,
     src: 'ai',
-    summary: String(json.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
+    summary,
+    ...(moodArc ? { moodArc } : {}),
+    primaryScene,
+    contrastScene,
     valence,
     energy,
-    warmth: unit(json.warmth) ?? 0.5,
+    warmth,
     palette: palette.length >= 2 ? palette : [],
-    weather: ownKey(WEATHERS, json.weather),
+    weather,
     motif,
     sections,
   };
 };
 
-/** The direction without AI: the local mood, no per-section choices (the planner decides). */
-export const localDirection = ({ analysis, song, theme, audio = null }) => {
+/** The direction without AI: the upgraded local mood + Pure-First 5-scene curation. */
+export const localDirection = ({ analysis, song, theme, audio = null, curationDepth = 'auto' }) => {
   const mood = localMood({ analysis, song, theme, audio });
+  const curation = curateSongLocal(analysis, mood, audio, { song, theme, curationDepth });
   return {
     v: DIRECTION_VERSION,
     src: 'local',
     summary: '',
+    primaryScene: curation.primaryScene,
+    contrastScene: curation.contrastScene,
+    curation,
     valence: mood.valence,
     energy: mood.energy,
     warmth: mood.warmth,

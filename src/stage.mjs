@@ -13,13 +13,14 @@ import { createShots } from './shots.mjs';
 import { createPost } from './post.mjs';
 import { createEar } from './audio.mjs';
 import { createRhythm, keyName } from './rhythm.mjs';
-import { createGrainTexture, createParticleAtlas, createRadialTexture } from './textures.mjs';
+import { createBokehOrbTexture, createGrainTexture, createLightBladeTexture, createParticleAtlas, createRadialTexture } from './textures.mjs';
 import { WHITE, desaturate, mix, parseColor, toNumber } from './color.mjs';
 import { clamp, damp, smoothDamp, smootherstep, smoothstep } from './motion.mjs';
 import { hash01, hashString } from './random.mjs';
 import { STATUS_TEXT } from './director.mjs';
 import { computeStageCamera, normalizeFastStyle, resolveFastEngine, shotEngineOf, stepDollyBreath } from './kinetic.mjs';
-import { FUSION_SCENE_NAMES, createNebbiaSpotState, normalizeFusionStyle, resolveHanabiBloom, stepNebbiaSpot } from './fusion.mjs';
+import { FUSION_SCENE_NAMES, createNebbiaSpotState, normalizeFusionStyle, pickFireworkSkyAnchor, resolveHanabiBloom, stepNebbiaSpot } from './fusion.mjs';
+import { SCENE_PROFILES, formatCurationSoul, normalizeCurationDepth } from './curator.mjs';
 
 // Song-time math in shaders and long-lived sprites wants full precision.
 PIXI.GlProgram.defaultOptions.preferredFragmentPrecision = 'highp';
@@ -128,7 +129,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     let estimating = false;
     let lastEstimate = 0;
     /* Estimates in idle time (a whole song's record takes a few to ~20 ms), every 5 s while playing. */
-    const estimateSoon = () => {
+    const estimateSoon = (songTime = null) => {
       if (estimating || performance.now() - lastEstimate < 5000) return;
       estimating = true;
       const run = () => {
@@ -137,7 +138,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         if (disposed) return;
         const features = rhythm.estimate();
         useGrid(features);
-        handle.setAudio(features, rhythm.snapshot());
+        handle.setAudio(features, rhythm.snapshot(), songTime ?? lastTime);
       };
       if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
       else setTimeout(run, 0);
@@ -156,6 +157,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const washTexture = createRadialTexture('rgba(255,255,255,1)', 'rgba(255,255,255,0)');
     const vignetteTexture = createRadialTexture('rgba(0,0,0,0)', 'rgba(0,0,0,1)');
     const grainTexture = createGrainTexture();
+    const lightBladeTexture = createLightBladeTexture();
+    const bokehOrbTexture = createBokehOrbTexture();
     // The colour field: three soft lights in the song's palette, wandering slowly.
     const field = [0, 1, 2].map(() => {
       const light = new PIXI.Sprite(washTexture);
@@ -163,20 +166,24 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       return light;
     });
     // Five-Scene Fusion Stage Lighting Layer (strictly between background colour field and camera/textLayer):
-    // 1. Lumiere volumetric sweeping stage spotlight cones;
-    // 2. Nebbia dual critically-damped soft streetlamp/window beams + condensation focus halo;
-    // 3. Hanabi chorus festival screen-bloom wash.
+    // 1. Lumiere v3: 5 crisp trapezoidal Tyndall light blades flanking golden negative space + airy dawn canopy glow;
+    // 2. Nebbia v3: Wong Kar-wai wet rain-window cold cyan (#6eb8ff) x warm tungsten-amber (#ffb86b) out-of-focus bokeh orbs;
+    // 3. Hanabi chorus festival screen-bloom wash & Diorama corridor horizon skylight.
     const stageLightLayer = new PIXI.Container();
-    const lumiereCones = [0, 1, 2].map((idx) => {
-      const sp = new PIXI.Sprite(washTexture);
-      sp.anchor.set(0.5, idx === 2 ? 0.5 : 0.34);
+    const lumiereCanopyGlow = new PIXI.Sprite(washTexture);
+    lumiereCanopyGlow.anchor.set(0.5);
+    lumiereCanopyGlow.visible = false;
+    stageLightLayer.addChild(lumiereCanopyGlow);
+    const lumiereCones = [0, 1, 2, 3, 4].map(() => {
+      const sp = new PIXI.Sprite(lightBladeTexture);
+      sp.anchor.set(0.5, 0);
       sp.visible = false;
       stageLightLayer.addChild(sp);
       return sp;
     });
-    const nebbiaBeams = [0, 1].map(() => {
-      const sp = new PIXI.Sprite(washTexture);
-      sp.anchor.set(0.5, 0.64);
+    const nebbiaBokehs = [0, 1, 2, 3, 4, 5].map((idx) => {
+      const sp = new PIXI.Sprite(idx === 0 || idx === 3 ? washTexture : bokehOrbTexture);
+      sp.anchor.set(0.5);
       sp.visible = false;
       stageLightLayer.addChild(sp);
       return sp;
@@ -185,10 +192,18 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     nebbiaHalo.anchor.set(0.5);
     nebbiaHalo.visible = false;
     stageLightLayer.addChild(nebbiaHalo);
+    const hanabiBloomOuter = new PIXI.Sprite(washTexture);
+    hanabiBloomOuter.anchor.set(0.5);
+    hanabiBloomOuter.visible = false;
+    stageLightLayer.addChild(hanabiBloomOuter);
     const hanabiBloomSprite = new PIXI.Sprite(washTexture);
     hanabiBloomSprite.anchor.set(0.5);
     hanabiBloomSprite.visible = false;
     stageLightLayer.addChild(hanabiBloomSprite);
+    const dioramaSkylight = new PIXI.Sprite(washTexture);
+    dioramaSkylight.anchor.set(0.5);
+    dioramaSkylight.visible = false;
+    stageLightLayer.addChild(dioramaSkylight);
 
     const camera = new PIXI.Container();
     const textLayer = new PIXI.Container();
@@ -204,21 +219,29 @@ export const mountStage = ({ folium, container, ctx, director }) => {
 
     // ------------------------------------------------------------ look: fonts, colors, metrics
 
-    const fonts = () => {
+    const fonts = (fusionScene = null) => {
       const face = String(settings().typeface ?? 'theme');
       const theme = ctx.getTheme();
-      const baseWeight = plan?.calm ? 400 : 500;
-      if (face === 'serif') return { family: SERIF, weight: baseWeight, display: SERIF };
-      if (face === 'sans') return { family: SANS, weight: baseWeight, display: SERIF };
+      const targetScene = fusionScene ?? plan?.curation?.primaryScene ?? (plan?.calm ? 'nebbia' : 'lumiere');
+      const sceneProfile = SCENE_PROFILES[targetScene] ?? SCENE_PROFILES.lumiere;
+      const baseWeight = plan?.calm ? 400 : sceneProfile.verseWeight;
+      if (face === 'serif') return { family: SERIF, weight: baseWeight, display: SERIF, locked: true };
+      if (face === 'sans') return { family: SANS, weight: baseWeight, display: SERIF, locked: true };
       const hasCustomFamily = Boolean(theme?.fontFamily && String(theme.fontFamily).trim());
-      const preferSerif = theme?.fontStyle === 'serif' || (Boolean(plan?.calm) && !theme?.fontStyle);
-      const family = hasCustomFamily && typeof folium.theme?.resolveFontStack === 'function'
-        ? folium.theme.resolveFontStack(theme)
-        : (preferSerif ? SERIF : SANS);
-      const weight = typeof folium.theme?.resolveFontWeight === 'function'
-        ? folium.theme.resolveFontWeight(theme, baseWeight)
-        : baseWeight;
-      return { family, weight, display: SERIF };
+      if (hasCustomFamily && typeof folium.theme?.resolveFontStack === 'function') {
+        const family = folium.theme.resolveFontStack(theme);
+        const weight = typeof folium.theme?.resolveFontWeight === 'function'
+          ? folium.theme.resolveFontWeight(theme, baseWeight)
+          : baseWeight;
+        return { family, weight, display: SERIF, locked: true };
+      }
+      const preferSerif = sceneProfile.fontStyle === 'serif';
+      return {
+        family: preferSerif ? SERIF : SANS,
+        weight: baseWeight,
+        display: preferSerif ? SERIF : SANS,
+        locked: false,
+      };
     };
 
     let colors = null;
@@ -265,26 +288,66 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         light.tint = toNumber(daylight ? mix(palette[i % palette.length], WHITE, 0.45) : palette[i % palette.length]);
       });
       const softLightBlend = daylight || transparent ? 'normal' : 'add';
-      const beamTint = daylight
-        ? toNumber(mix(accent, WHITE, 0.35))
-        : toNumber(mix(palette[0], mix(accent, WHITE, 0.42), 0.55));
-      lumiereCones.forEach((sp, i) => {
+      // Lumiere v3 crystalline cyan-ivory (verse) & dawn champagne-gold (chorus) light-blade tints (sunlit paper ivory in daylight, zero grey mud!)
+      colors.lumiereVerseTint = daylight
+        ? toNumber(parseColor('#fffdf7'))
+        : toNumber(parseColor('#cae7ff'));
+      colors.lumiereChorusGold = daylight
+        ? toNumber(parseColor('#fff4d8'))
+        : toNumber(parseColor('#ffe3a8'));
+      colors.lumiereChorusIvory = daylight
+        ? toNumber(parseColor('#fffaf0'))
+        : toNumber(parseColor('#edf6ff'));
+      lumiereCanopyGlow.blendMode = softLightBlend;
+      lumiereCanopyGlow.tint = daylight
+        ? toNumber(parseColor('#fff7e6'))
+        : toNumber(parseColor('#9ec5ff'));
+      lumiereCones.forEach((sp) => {
         sp.blendMode = softLightBlend;
-        sp.tint = i === 2 ? colors.hot : beamTint;
+        sp.tint = colors.lumiereVerseTint;
       });
-      const spotTint = daylight
-        ? toNumber(mix(accent, WHITE, 0.28))
-        : toNumber(mix(parseColor('#cfe0f8'), accent, 0.34));
-      nebbiaBeams.forEach((sp) => {
+      // Nebbia v3 Wong Kar-wai wet rain-window optical bokeh: pure wet rain-cyan (#6eb8ff) x warm tungsten-amber (#ffb86b).
+      const wetCyanTint = daylight
+        ? toNumber(parseColor('#8bbbe8'))
+        : toNumber(parseColor('#6eb8ff'));
+      const wetCyanBright = daylight
+        ? toNumber(parseColor('#a6cff4'))
+        : toNumber(parseColor('#96d1ff'));
+      const tungstenAmberTint = daylight
+        ? toNumber(parseColor('#e5a35c'))
+        : toNumber(parseColor('#ffb86b'));
+      const tungstenGoldBright = daylight
+        ? toNumber(parseColor('#efc07d'))
+        : toNumber(parseColor('#ffd28e'));
+      nebbiaBokehs.forEach((sp, idx) => {
         sp.blendMode = softLightBlend;
-        sp.tint = spotTint;
+        sp.tint = idx === 0 ? wetCyanTint
+          : idx === 1 ? wetCyanBright
+            : idx === 2 ? wetCyanTint
+              : idx === 3 ? tungstenAmberTint
+                : idx === 4 ? tungstenGoldBright
+                  : tungstenAmberTint;
       });
       nebbiaHalo.blendMode = softLightBlend;
-      nebbiaHalo.tint = spotTint;
+      nebbiaHalo.tint = daylight
+        ? toNumber(parseColor('#fff4e2'))
+        : toNumber(mix(parseColor('#8bc8ff'), parseColor('#ffc987'), 0.54));
+      // Concentric dual-layer sunset bloom for Hanabi: warm coral outer wash + amber-gold inner core.
+      hanabiBloomOuter.blendMode = softLightBlend;
+      hanabiBloomOuter.tint = toNumber(daylight ? mix(parseColor('#ff8f73'), WHITE, 0.34) : mix(parseColor('#ff886a'), palette[0], 0.38));
       hanabiBloomSprite.blendMode = softLightBlend;
-      hanabiBloomSprite.tint = toNumber(daylight ? mix(warm, WHITE, 0.3) : mix(warm, palette[0], 0.45));
+      hanabiBloomSprite.tint = toNumber(daylight ? mix(warm, WHITE, 0.28) : mix(parseColor('#ffd478'), warm, 0.48));
+      dioramaSkylight.blendMode = softLightBlend;
+      dioramaSkylight.tint = toNumber(daylight ? mix(accent, WHITE, 0.36) : mix(palette[0], mix(accent, WHITE, 0.55), 0.56));
       vignette.visible = !transparent;
-      vignette.tint = daylight ? toNumber(mix(ink, WHITE, 0.65)) : 0x000000;
+      // Warm parchment aging in daylight instead of cement-grey ink mix (zero muddy grey/black corners on paper!).
+      vignette.tint = daylight ? toNumber(mix(parseColor('#dfd3c0'), accent, 0.16)) : 0x000000;
+      if (overlay) {
+        overlay.style.color = daylight ? 'rgba(30,26,22,.76)' : 'rgba(244,247,252,.78)';
+        overlay.style.background = daylight ? 'rgba(252,248,240,.78)' : 'rgba(9,13,22,.56)';
+        overlay.style.borderColor = daylight ? 'rgba(30,26,22,.11)' : 'rgba(255,255,255,.11)';
+        overlay.style.textShadow = daylight ? 'none' : '0 1px 2px rgba(0,0,0,.65)';
+      }
     };
 
     const computeSafeRect = () => {
@@ -341,6 +404,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const intensityOf = () => ({ calm: 0.8, chaotic: 1.2 }[ctx.getTheme().animationIntensity] ?? 1);
     const fastStyleOf = () => normalizeFastStyle(settings().fastStyle);
     const fusionStyleOf = () => normalizeFusionStyle(settings().fusionStyle);
+    const curationDepthOf = () => normalizeCurationDepth(settings().curationDepth);
 
     // ------------------------------------------------------------ frame state
 
@@ -359,6 +423,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     let lumierePivotX = 0.36;
     let planFastStyle = fastStyleOf();
     let planFusionStyle = fusionStyleOf();
+    let planCurationDepth = curationDepthOf();
     let lastLiveShell = -Infinity;
     let currentShot = null;
     let autoBudget = 1;
@@ -386,6 +451,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       const wasCalm = Boolean(plan?.calm);
       const nextFastStyle = fastStyleOf();
       const nextFusionStyle = fusionStyleOf();
+      const nextCurationDepth = curationDepthOf();
       plan = buildPlan({
         analysis: handle.analysis,
         direction: handle.direction,
@@ -395,9 +461,11 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         tempo: handle.entry?.audio ?? null,
         fastStyle: nextFastStyle,
         fusionStyle: nextFusionStyle,
+        curationDepth: nextCurationDepth,
       });
       planFastStyle = plan.fastStyle;
       planFusionStyle = plan.fusionStyle;
+      planCurationDepth = plan.curationDepth;
       const now = lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get());
       scenes.setPlan(plan, handle.analysis, ctx.song, rebuildAll ? -Infinity : now);
       particles.setPlan(plan);
@@ -446,15 +514,30 @@ export const mountStage = ({ folium, container, ctx, director }) => {
 
     const ambientTargets = (paragraph, level) => {
       const density = numberSetting(settings(), 'particles', 1);
+      if (density <= 0) return {};
+      const fusion = paragraph?.fusionScene ?? plan?.curation?.primaryScene ?? 'lumiere';
       const name = paragraph?.weather ?? plan.weather;
       const e = paragraph?.energy ?? plan.mood.energy * 0.8;
       const quiet = paragraph?.accent === 'sparkler' ? 0.75 : 1;
-      const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * Math.min(1.2, density + 0.1));
+      const sceneScale = fusion === 'metaphor' ? 0.68 : 1;
+      const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * sceneScale * Math.min(1.2, density + 0.1));
       const out = name && name !== 'none' ? { [name]: amount } : {};
-      // Nebbia rainy-night intimacy: subtly layer window-rain streaks & soft bokeh condensation motes.
-      if (paragraph?.fusionScene === 'nebbia' && density > 0 && name !== 'none') {
-        out.rain = Math.max(out.rain ?? 0, amount * 0.58);
-        out.dust = Math.max(out.dust ?? 0, amount * 0.52);
+      // Nebbia rainy/snowy-night intimacy: layer window-rain (or snow) streaks & soft bokeh condensation motes.
+      if (fusion === 'nebbia') {
+        if (name === 'snow' || plan.weather === 'snow') {
+          out.snow = Math.max(out.snow ?? 0, amount * 0.65);
+        } else if (name !== 'none') {
+          out.rain = Math.max(out.rain ?? 0, amount * 0.62);
+        }
+        out.dust = Math.max(out.dust ?? 0, amount * 0.55);
+      } else if (fusion === 'metaphor') {
+        delete out.petals;
+        delete out.fireflies;
+        delete out.rain;
+        delete out.snow;
+      } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
+        out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
+        out.dust = Math.max(out.dust ?? 0, amount * 0.5);
       }
       return out;
     };
@@ -556,6 +639,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       lastWall = wall;
       if (seeked) {
         note(`seek to ${t.toFixed(2)}`);
+        peak = 0;
+        cost = 0.8;
         resetFastBeatState();
         particles.onSeek(t);
         scenes.onSeek();
@@ -570,7 +655,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       const reading = playing ? ear.step(ctx.audio, t, dt) : ear.idle();
       if (playing) {
         rhythm.feed(t, ctx.audio.getSpectrum?.() ?? null, ctx.audio.getPower(), dt);
-        estimateSoon();
+        estimateSoon(t);
       }
       const paragraph = paragraphAt(plan, t, 1.5) ?? (plan.paragraphs.length === 0 ? { weather: plan.weather, energy: plan.mood.energy, burst: 0.5, accent: plan.mood.valence > 0.6 && plan.mood.energy > 0.6 ? 'fireworks' : null } : null);
       current = paragraph;
@@ -586,7 +671,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       if (onset > 0 && paragraph?.accent === 'fireworks' && paragraph?.fusionScene === 'hanabi' && shellCue && t - lastLiveShell > Math.max(0.45, 1.6 - paragraph.burst)) {
         lastLiveShell = t;
         const r = (slot) => hash01(Math.floor(t * 20), slot, seed);
-        particles.addLiveShell({ t0: t, x: 0.15 + 0.7 * r(1), y: 0.12 + 0.3 * r(2), type: r(3) < 0.6 ? 'spark' : 'peony', color: Math.floor(r(4) * 8), scale: 0.5 + 0.3 * onset, rise: false, seed: Math.floor(r(5) * 1e9) });
+        const sky = pickFireworkSkyAnchor(r(1), r(2), Math.floor(t * 3));
+        particles.addLiveShell({ t0: t, x: sky.x, y: sky.y, type: r(3) < 0.6 ? 'spark' : 'peony', color: Math.floor(r(4) * 8), scale: (0.5 + 0.3 * onset) * sky.scaleMul, rise: false, seed: Math.floor(r(5) * 1e9) });
       }
       // Dual-engine zero-jitter beat routing:
       // - `shutter` (Engine B v2): stage locked (1.000, XY=0), beat drives only outer 1px shutterRail caliper.
@@ -672,17 +758,15 @@ export const mountStage = ({ folium, container, ctx, director }) => {
 
       if (lumiereLevel > 0.004) {
         const spec = currentShot?.lumiere;
-        let goalAngle = spec?.beamAngle ?? (0.24 * Math.sin(t * 0.22));
-        let goalPivot = spec?.beamPivotX ?? 0.38;
+        let goalAngle = -0.31 + 0.035 * Math.sin(t * 0.28);
         if (spec && currentShot) {
           const sweepU = smootherstep(clamp((t - currentShot.show) / 0.68));
-          goalAngle = spec.beamFrom + (spec.beamAngle - spec.beamFrom) * sweepU;
-        } else if (focalTarget) {
-          goalAngle = clamp(((focalTarget.x / W) - goalPivot) * 0.85, -0.46, 0.46);
+          const microOffset = clamp((spec.beamFrom + (spec.beamAngle - spec.beamFrom) * sweepU) * 0.14, -0.06, 0.06);
+          goalAngle = -0.31 + microOffset;
         }
-        lumiereAngle = snapFrame ? goalAngle : damp(lumiereAngle, goalAngle, 0.24, dt);
-        lumierePivotX = snapFrame ? goalPivot : damp(lumierePivotX, goalPivot, 0.32, dt);
-        // Lights-out transition dimming: smoothly dims volumetric beam & stage glow without exposing harsh light background.
+        lumiereAngle = snapFrame ? goalAngle : damp(lumiereAngle, goalAngle, 0.28, dt);
+        lumierePivotX = 0.22;
+        // Lights-out transition dimming: smoothly dims volumetric blades & canopy glow.
         let lightsOutFactor = 1;
         for (const lo of plan.lightsOuts ?? []) {
           const u = (t - lo.t) / Math.max(0.2, lo.dur);
@@ -691,27 +775,49 @@ export const mountStage = ({ folium, container, ctx, director }) => {
             lightsOutFactor = Math.min(lightsOutFactor, 1 - 0.94 * dip);
           }
         }
-        const beamBase = (colors.daylight ? 0.085 : 0.22) * lumiereLevel * lightsOutFactor;
+        const lumiereVis = lumiereLevel * lightsOutFactor;
+        const isLumiereChorus = Boolean(paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.54);
         const diag = Math.hypot(W, H);
+        // Upper theatre dawn canopy glow: cool morning-mist azure in verse -> warm golden dawn bloom in chorus!
+        lumiereCanopyGlow.visible = lumiereVis > 0.004;
+        if (lumiereCanopyGlow.visible) {
+          lumiereCanopyGlow.position.set(W * 0.46, H * 0.12);
+          lumiereCanopyGlow.width = W * (isLumiereChorus ? 1.35 : 1.08);
+          lumiereCanopyGlow.height = H * (isLumiereChorus ? 0.95 : 0.72);
+          lumiereCanopyGlow.tint = colors.daylight
+            ? colors.lumiereChorusGold
+            : (isLumiereChorus ? colors.lumiereChorusGold : toNumber(parseColor('#7db4ff')));
+          lumiereCanopyGlow.alpha = (colors.daylight ? (isLumiereChorus ? 0.22 : 0.14) : (isLumiereChorus ? 0.21 : 0.095)) * lumiereVis;
+        }
+        // 5 slanted parallel morning Tyndall light blades placed strictly in left & right golden negative-space wings
+        // so the central lyric zone [0.36W..0.68W] remains 100% crisp and unsmudged!
+        const BLADES = [
+          { x0: -0.02, w: 0.195, len: 1.1, ang: -0.02, vAlpha: 0.22, cAlpha: 0.34, dayA: 0.34, chorusOnly: false, gold: true },
+          { x0: 0.085, w: 0.112, len: 1.04, ang: 0.0, vAlpha: 0.25, cAlpha: 0.38, dayA: 0.38, chorusOnly: false, gold: false },
+          { x0: 0.165, w: 0.072, len: 0.94, ang: 0.015, vAlpha: 0.04, cAlpha: 0.31, dayA: 0.3, chorusOnly: true, gold: true },
+          { x0: 0.725, w: 0.185, len: 1.08, ang: 0.01, vAlpha: 0.2, cAlpha: 0.36, dayA: 0.36, chorusOnly: false, gold: false },
+          { x0: 0.84, w: 0.125, len: 1.0, ang: -0.015, vAlpha: 0.03, cAlpha: 0.31, dayA: 0.3, chorusOnly: true, gold: true },
+        ];
         lumiereCones.forEach((cone, idx) => {
-          cone.visible = beamBase > 0.003;
+          const b = BLADES[idx];
+          const baseA = colors.daylight
+            ? (isLumiereChorus ? b.dayA * 1.15 : (b.chorusOnly ? b.dayA * 0.28 : b.dayA * 0.78))
+            : (isLumiereChorus ? b.cAlpha : b.vAlpha);
+          const shimmer = 0.92 + 0.08 * Math.sin(t * 0.85 + idx * 1.4);
+          const a = baseA * shimmer * lumiereVis;
+          cone.visible = a > 0.003;
           if (!cone.visible) return;
-          if (idx === 2) {
-            // Top stage-batten projector source hotspot
-            cone.position.set(W * lumierePivotX, H * 0.04);
-            cone.rotation = 0;
-            cone.width = W * 0.28;
-            cone.height = H * 0.28;
-            cone.alpha = beamBase * 0.95;
-          } else {
-            cone.position.set(W * lumierePivotX, H * 0.08);
-            cone.rotation = lumiereAngle + (idx === 0 ? -0.025 : 0.025);
-            cone.width = W * (idx === 0 ? 0.56 : 0.26);
-            cone.height = diag * 1.18;
-            cone.alpha = beamBase * (idx === 0 ? 0.78 : 1.05);
-          }
+          cone.position.set(W * b.x0, -H * 0.07);
+          cone.rotation = lumiereAngle + b.ang;
+          cone.width = W * b.w;
+          cone.height = diag * b.len;
+          cone.tint = colors.daylight
+            ? (b.gold ? colors.lumiereChorusGold : colors.lumiereVerseTint)
+            : (isLumiereChorus ? (b.gold ? colors.lumiereChorusGold : colors.lumiereChorusIvory) : colors.lumiereVerseTint);
+          cone.alpha = a;
         });
       } else {
+        lumiereCanopyGlow.visible = false;
         for (const cone of lumiereCones) cone.visible = false;
       }
 
@@ -723,41 +829,70 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         dt,
         snap: snapFrame,
       });
-      const spotVis = nebbiaLevel * nebbiaSpot.intensity;
-      if (spotVis > 0.004) {
-        const spotAlpha = (colors.daylight ? 0.078 : 0.185) * spotVis;
-        const origins = [W * 0.14, W * 0.86];
-        nebbiaBeams.forEach((beam, idx) => {
-          const ox = origins[idx];
-          const oy = H * 0.96;
-          const dx = nebbiaSpot.x - ox;
-          const dy = nebbiaSpot.y - oy;
-          const len = Math.hypot(dx, dy);
-          beam.visible = true;
-          beam.position.set(ox, oy);
-          beam.rotation = Math.atan2(dy, dx) + Math.PI / 2;
-          beam.width = Math.max(165, nebbiaSpot.r * 3.8);
-          beam.height = len * 1.48;
-          beam.alpha = spotAlpha;
+      // Nebbia v3: Wong Kar-wai wet rain-glass streetlamp bokeh orbs linger softly even across breath pauses (P2-1)!
+      const glassVis = nebbiaLevel * (0.66 + 0.34 * nebbiaSpot.intensity);
+      if (glassVis > 0.004) {
+        const leanX = ((nebbiaSpot.x || W * 0.5) - W * 0.5) * 0.14;
+        const leanY = ((nebbiaSpot.y || H * 0.46) - H * 0.46) * 0.12;
+        const u = Math.min(W, H);
+        const BOKEH_LAYOUT = [
+          // Left wet rain-cyan refraction wash + 2 overlapping out-of-focus streetlamp bokeh discs
+          { bx: 0.17, by: 0.35, rw: 0.44, rh: 0.4, aDark: 0.15, aDay: 0.09, spd: 0.31, ph: 0.4 },
+          { bx: 0.135, by: 0.31, rw: 0.21, rh: 0.21, aDark: 0.22, aDay: 0.13, spd: 0.42, ph: 1.7 },
+          { bx: 0.225, by: 0.44, rw: 0.13, rh: 0.13, aDark: 0.17, aDay: 0.11, spd: 0.53, ph: 3.1 },
+          // Right warm tungsten-amber streetlamp refraction halo + 2 soft-focus golden bokeh discs
+          { bx: 0.83, by: 0.61, rw: 0.48, rh: 0.42, aDark: 0.17, aDay: 0.1, spd: 0.28, ph: 2.2 },
+          { bx: 0.845, by: 0.57, rw: 0.23, rh: 0.23, aDark: 0.25, aDay: 0.14, spd: 0.39, ph: 4.3 },
+          { bx: 0.755, by: 0.67, rw: 0.145, rh: 0.145, aDark: 0.18, aDay: 0.11, spd: 0.48, ph: 5.4 },
+        ];
+        nebbiaBokehs.forEach((orb, idx) => {
+          const cfg = BOKEH_LAYOUT[idx];
+          const wx = Math.sin(t * cfg.spd + cfg.ph) * 14;
+          const wy = Math.cos(t * (cfg.spd * 0.85) + cfg.ph) * 11;
+          const swell = 0.94 + 0.06 * Math.sin(t * 0.7 + cfg.ph);
+          orb.visible = true;
+          orb.position.set(W * cfg.bx + leanX + wx, H * cfg.by + leanY + wy);
+          orb.width = u * cfg.rw * swell;
+          orb.height = u * cfg.rh * swell;
+          orb.alpha = (colors.daylight ? cfg.aDay : cfg.aDark) * glassVis;
         });
-        nebbiaHalo.visible = true;
-        nebbiaHalo.position.set(nebbiaSpot.x, nebbiaSpot.y);
-        nebbiaHalo.width = Math.max(180, nebbiaSpot.r * 4.8);
-        nebbiaHalo.height = Math.max(130, nebbiaSpot.r * 3.2);
-        nebbiaHalo.alpha = spotAlpha * 0.92;
+        const focalVis = nebbiaLevel * nebbiaSpot.intensity;
+        nebbiaHalo.visible = focalVis > 0.006;
+        if (nebbiaHalo.visible) {
+          nebbiaHalo.position.set(nebbiaSpot.x, nebbiaSpot.y);
+          nebbiaHalo.width = Math.max(190, nebbiaSpot.r * 5.0);
+          nebbiaHalo.height = Math.max(138, nebbiaSpot.r * 3.4);
+          nebbiaHalo.alpha = (colors.daylight ? 0.07 : 0.135) * focalVis;
+        }
       } else {
-        nebbiaBeams[0].visible = false;
-        nebbiaBeams[1].visible = false;
+        for (const orb of nebbiaBokehs) orb.visible = false;
         nebbiaHalo.visible = false;
       }
 
       const hanabiBloom = !colors.transparent ? resolveHanabiBloom({ paragraph, plan, pulse: framePulse }) : 0;
-      hanabiBloomSprite.visible = hanabiBloom > 0.006;
-      if (hanabiBloomSprite.visible) {
-        hanabiBloomSprite.position.set(W * 0.5, H * 0.42);
-        hanabiBloomSprite.width = W * 1.26;
-        hanabiBloomSprite.height = H * 1.22;
-        hanabiBloomSprite.alpha = (colors.daylight ? 0.065 : 0.14) * hanabiBloom;
+      const showHanabiBloom = hanabiBloom > 0.006;
+      hanabiBloomOuter.visible = showHanabiBloom;
+      hanabiBloomSprite.visible = showHanabiBloom;
+      if (showHanabiBloom) {
+        const swell = 1 + 0.045 * framePulse;
+        hanabiBloomOuter.position.set(W * 0.5, H * 0.42);
+        hanabiBloomOuter.width = W * 1.36 * swell;
+        hanabiBloomOuter.height = H * 1.3 * swell;
+        hanabiBloomOuter.alpha = (colors.daylight ? 0.095 : 0.22) * hanabiBloom;
+        hanabiBloomSprite.position.set(W * 0.5, H * 0.4);
+        hanabiBloomSprite.width = W * 0.86 * swell;
+        hanabiBloomSprite.height = H * 0.82 * swell;
+        hanabiBloomSprite.alpha = (colors.daylight ? 0.068 : 0.16) * hanabiBloom;
+      }
+      const showDioramaSky = !colors.transparent && activeFusion === 'diorama';
+      dioramaSkylight.visible = showDioramaSky;
+      if (showDioramaSky) {
+        const isChorus = paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.72;
+        const skyMul = isChorus ? 1.48 : 0.82;
+        dioramaSkylight.position.set(W * 0.5, H * 0.46);
+        dioramaSkylight.width = W * (isChorus ? 0.56 : 0.44);
+        dioramaSkylight.height = H * (isChorus ? 0.6 : 0.48);
+        dioramaSkylight.alpha = (colors.daylight ? 0.085 : 0.175) * skyMul;
       }
 
       post.set({
@@ -766,26 +901,39 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         distort: effects.distort * motion,
         flashColor: colors.daylight ? [colors.accent.r, colors.accent.g, colors.accent.b] : [1, 0.97, 0.92],
       });
-      // Soft optical bloom swell on Silk & Hanabi passages; pure steady palette light on Calm/Slow passages.
+      // Scene-differentiated colour field, Diorama vanishing-point corridor skylight, vignette & film grain.
+      const sceneTone = SCENE_PROFILES[activeFusion]?.stageTone ?? SCENE_PROFILES.lumiere.stageTone;
       const bloom = Math.max(resolvedEngine === 'silk' ? breathState.pulse : 0, hanabiBloom * 0.75);
-      const fieldAlpha = (colors.daylight ? 0.07 : 0.085) + 0.07 * energy + 0.038 * reading.level + 0.042 * bloom;
+      const baseFieldAlpha = (colors.daylight ? 0.07 : 0.085) + 0.07 * energy + 0.038 * reading.level + 0.042 * bloom;
+      const fieldAlpha = baseFieldAlpha * (colors.daylight ? 1 : sceneTone.fieldAlphaMul);
       const fieldSwell = 1 + 0.048 * bloom;
       field.forEach((light, i) => {
+        if (i === 0 && activeFusion === 'diorama') {
+          // Diorama 2.5D corridor vanishing-point skylight at geometric horizon center.
+          light.position.set(W * 0.5, H * 0.48);
+          light.width = W * 0.66 * fieldSwell;
+          light.height = H * 0.7 * fieldSwell;
+          light.alpha = fieldAlpha * 1.18;
+          return;
+        }
         const phase = (seed % 11) + i * 2.1;
         light.position.set(W * (0.5 + 0.34 * Math.sin(t * 0.021 + phase)), H * (0.48 + 0.26 * Math.cos(t * 0.017 + phase * 1.3)));
         light.width = W * (0.9 + 0.1 * i) * fieldSwell;
         light.height = H * (1.05 + 0.1 * i) * fieldSwell;
         light.alpha = fieldAlpha * (i === 0 ? 1 : 0.75);
       });
-      vignette.alpha = (colors.daylight ? 0.14 : (resolvedEngine === 'silk' ? 0.48 : 0.5)) + (colors.daylight ? 0.018 : 0.042) * bloom;
+      const darkVigBase = sceneTone.vignetteDark ?? (resolvedEngine === 'silk' ? 0.48 : 0.5);
+      vignette.alpha = (colors.daylight ? 0.095 : darkVigBase) + (colors.daylight ? 0.012 : 0.042) * bloom;
       const grainOn = settings().grain !== false && autoBudget > 0.45 && !colors.transparent;
       grain.visible = grainOn;
       if (grainOn) {
         const tick = Math.floor(t * 24);
-        grain.alpha = colors.daylight ? 0.03 : 0.045;
+        grain.alpha = colors.daylight ? 0.022 : (sceneTone.grainDark ?? 0.045);
         grain.tilePosition.set(hash01(tick, 1) * 160, hash01(tick, 2) * 160);
       }
 
+      // Only Nebbia rainy/snowy windows draw 40-64px out-of-focus bokeh ring discs in dust particles!
+      particles.setBokehRings(activeFusion === 'nebbia');
       particleCount = particles.update(t, dt, { width: W, height: H, live: { onset, boost: onset * (paragraph?.burst ?? 0) }, snap: ctx.staticMode || seeked || dt === 0 });
       app.render();
       dirty = false;
@@ -817,8 +965,9 @@ export const mountStage = ({ folium, container, ctx, director }) => {
 
     // ------------------------------------------------------------ director overlay (optional)
 
-    const overlay = document.createElement('div');
-    overlay.style.cssText = 'position:absolute;left:14px;bottom:12px;font:11px/1.5 system-ui,sans-serif;color:rgba(255,255,255,.6);text-shadow:0 1px 2px rgba(0,0,0,.6);white-space:pre;';
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'position:absolute;left:16px;bottom:14px;padding:8px 12px;border-radius:10px;background:rgba(9,13,22,.56);border:1px solid rgba(255,255,255,.11);backdrop-filter:blur(6px);font:11.5px/1.55 "SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;color:rgba(244,247,252,.78);text-shadow:0 1px 2px rgba(0,0,0,.65);white-space:pre;pointer-events:none;z-index:12;';
+    computeColors();
     host.appendChild(overlay);
     const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '冲击', collage: '动感' };
     const LAYOUT_NAMES = {
@@ -854,8 +1003,12 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         : '';
       const engineTag = shot?.fastEngine && ENGINE_NAMES[shot.fastEngine] ? `[${ENGINE_NAMES[shot.fastEngine]}] ` : '';
       const recipe = shot ? `${fusionTag}${engineTag}${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${layoutLabel} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
+      const soulBadge = plan.curation ? ` · 灵魂：${formatCurationSoul(plan.curation)}` : '';
+      const statusLabel = entry.status === 'cached' && d.v && d.v < 3
+        ? `AI 导演（记忆 v${d.v} · 智能定调）`
+        : (STATUS_TEXT[entry.status] ?? entry.status);
       overlay.textContent = [
-        `花笺 · ${STATUS_TEXT[entry.status] ?? entry.status}${d.summary ? ` · ${d.summary}` : ''}`,
+        `花笺 · ${statusLabel}${soulBadge}${d.summary ? ` · ${d.summary}` : ''}`,
         audioLine(entry.audio),
         `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}${motif}  ·  ${scene} / ${weather}${accent}`,
         recipe,
@@ -876,7 +1029,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     scenes.endWarmUp?.();
     app.render();
     // The dev harness sets this flag to inspect the stage; Folia never does.
-    if (globalThis.__HUAJIAN_DEBUG__) globalThis.__huajian = { app, camera, post, particles, shots: scenes, PIXI, rhythm, handle };
+    if (globalThis.__HUAJIAN_DEBUG__) globalThis.__huajian = { app, camera, post, particles, shots: scenes, PIXI, rhythm, handle, getPlan: () => plan };
 
     const offUpdate = handle.onUpdate(() => applyPlan());
     const wcCache = new WeakMap();
@@ -915,8 +1068,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     lookKey = keyOfLook();
     const offChange = ctx.onChange(() => {
       handle.updateTheme(ctx.getTheme());
-      if (fastStyleOf() !== planFastStyle || fusionStyleOf() !== planFusionStyle) {
-        note(`style ${fusionStyleOf()}/${fastStyleOf()}`);
+      if (fastStyleOf() !== planFastStyle || fusionStyleOf() !== planFusionStyle || curationDepthOf() !== planCurationDepth) {
+        note(`style ${fusionStyleOf()}/${fastStyleOf()}/${curationDepthOf()}`);
         applyPlan({ rebuildAll: true });
         lookKey = keyOfLook();
         return;
@@ -959,6 +1112,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       washTexture.destroy(true);
       vignetteTexture.destroy(true);
       grainTexture.destroy(true);
+      lightBladeTexture.destroy(true);
+      bokehOrbTexture.destroy(true);
       destroyApp(app);
     };
   };

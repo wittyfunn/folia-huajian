@@ -1,22 +1,21 @@
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), written to work with whatever endpoint a community user
-// brings: OpenAI, Chinese providers, OpenRouter, local Ollama / LM Studio.
-//
-// Providers disagree on optional fields (JSON mode, how to switch reasoning off,
-// max_tokens vs max_completion_tokens, whether temperature is allowed). The
-// request starts with all of them and, when the provider rejects one, drops or
-// swaps the field its error names and retries. What worked is handed back as a
-// `compat` record so the next call for the same endpoint and model starts right.
+// timeout at most 60 s), hardened for official & third-party relay endpoints:
+// string-aware balanced-brace JSON extraction, unclosed `<think>` & `//` comment
+// stripping, Partial JSON Salvage on length truncation, and short backoff retries
+// for transient 429 / 5xx / network hiccups.
 
 import { endpointUrl } from './providers.mjs';
 
 const TIMEOUT_MS = 45000;
-const MAX_TOKENS = 1200;
+const MAX_TOKENS = 1400;
 const MAX_ATTEMPTS = 6;
+const MAX_TRANSIENT_RETRIES = 2;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
-/* Strips structural trailing commas outside JSON string literals without touching string content. */
-const stripTrailingCommas = (text) => {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* String-aware cleaner: strips `//` and `/* ... * /` comments and structural trailing commas outside strings. */
+const cleanJsonSyntax = (text) => {
   let out = '';
   let inString = false;
   let escaped = false;
@@ -34,35 +33,215 @@ const stripTrailingCommas = (text) => {
       out += ch;
       continue;
     }
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) j += 1;
-      if (text[j] === '}' || text[j] === ']') continue;
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      if (i < text.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
     }
     out += ch;
   }
-  return out;
+
+  // Second pass on comment-free text: strip structural trailing commas before `}` or `]`.
+  let finalOut = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      finalOut += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      finalOut += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    finalOut += ch;
+  }
+  return finalOut;
 };
 
-export const extractJson = (raw) => {
+/* Strips `<think>...</think>`, unclosed leading `<think>` preambles, and Markdown code fences. */
+const stripReasoningAndFences = (raw) => {
   let text = String(raw ?? '').trim();
-  // Some local models wrap their answer in a <think> block even when asked not to.
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  if (text.startsWith('```')) text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
-  if (!text.startsWith('{')) {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start !== -1 && end > start) text = text.slice(start, end + 1);
+  let hadWrapper = false;
+  if (/<think>/i.test(text)) {
+    hadWrapper = true;
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    // Handle unclosed leading `<think>` reasoning block followed by the JSON object.
+    if (/^<think>/i.test(text)) {
+      const jsonKeyMatch = /\{\s*"(?:summary|primaryScene|valence|ok)"/.exec(text);
+      if (jsonKeyMatch) text = text.slice(jsonKeyMatch.index).trim();
+      else text = text.replace(/^<think>/i, '').trim();
+    }
   }
+  if (text.startsWith('```')) {
+    hadWrapper = true;
+    text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
+  } else {
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+    if (fenced && fenced[1].includes('{')) {
+      hadWrapper = true;
+      text = fenced[1].trim();
+    }
+  }
+  return { text, hadWrapper };
+};
+
+/* String-aware balanced-brace scanner: yields every balanced top-level `{ ... }` candidate in order,
+ * ignoring non-JSON `{braces}` in preambles AND trailing `{braces}` commentary after the JSON object. */
+const scanBalancedCandidates = (text) => {
+  const candidates = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedAt = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closedAt = i;
+          break;
+        }
+      }
+    }
+    if (closedAt !== -1) {
+      const hadNoise = start > 0 || text.slice(closedAt + 1).trim().length > 0;
+      candidates.push({ slice: text.slice(start, closedAt + 1), complete: true, hadNoise });
+      cursor = closedAt + 1;
+    } else {
+      candidates.push({ slice: text.slice(start), complete: false, hadNoise: start > 0 });
+      break;
+    }
+  }
+  return candidates;
+};
+
+/**
+ * Partial JSON Salvage for `finish_reason === 'length'`:
+ * Recovers a truncated response ONLY when the top-level song curation header (`primaryScene` or `summary`+`palette`)
+ * and at least 1 complete `{...}` item inside `"sections": [` have already been emitted.
+ */
+export const salvagePartialJson = (raw) => {
+  const { text } = stripReasoningAndFences(raw);
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  const body = cleanJsonSyntax(text.slice(start));
+  const hasCurationHeader = /"primaryScene"\s*:\s*"[a-zA-Z\u4e00-\u9fa5]+"/.test(body)
+    || (/"summary"\s*:\s*"/.test(body) && /"palette"\s*:\s*\[/.test(body));
+  if (!hasCurationHeader) return null;
+
+  const secMatch = /"sections"\s*:\s*\[/.exec(body);
+  if (!secMatch) return null;
+  const arrayOpenIdx = secMatch.index + secMatch[0].length - 1;
+
+  let inString = false;
+  let escaped = false;
+  let objDepth = 0;
+  let lastClosedSectionEnd = -1;
+  let completedSections = 0;
+
+  for (let i = arrayOpenIdx + 1; i < body.length; i += 1) {
+    const ch = body[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') objDepth += 1;
+    else if (ch === '}') {
+      if (objDepth > 0) {
+        objDepth -= 1;
+        if (objDepth === 0) {
+          lastClosedSectionEnd = i;
+          completedSections += 1;
+        }
+      }
+    } else if (ch === ']' && objDepth === 0) {
+      break;
+    }
+  }
+
+  if (completedSections < 1 || lastClosedSectionEnd < 0) return null;
+  const candidate = cleanJsonSyntax(`${body.slice(0, lastClosedSectionEnd + 1)}]}`);
   try {
-    return JSON.parse(text);
-  } catch (error) {
-    // Minor trailing commas from weaker OpenAI-compatible endpoints (only outside strings).
-    const repaired = stripTrailingCommas(text);
-    if (repaired !== text) return JSON.parse(repaired);
-    throw error;
+    const parsed = JSON.parse(candidate);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
 };
+
+export const inspectExtractJson = (raw, { allowPartial = false } = {}) => {
+  const { text, hadWrapper } = stripReasoningAndFences(raw);
+  const candidates = scanBalancedCandidates(text);
+  let lastError = null;
+  for (const { slice, complete, hadNoise } of candidates) {
+    if (!complete) continue;
+    try {
+      const parsed = JSON.parse(slice);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { json: parsed, directJson: !hadWrapper && !hadNoise, salvaged: false };
+      }
+    } catch (error) {
+      lastError = error;
+      try {
+        const cleaned = cleanJsonSyntax(slice);
+        const parsed = JSON.parse(cleaned);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { json: parsed, directJson: false, salvaged: false };
+        }
+      } catch (cleanErr) {
+        lastError = cleanErr;
+      }
+    }
+  }
+  if (allowPartial) {
+    const salvaged = salvagePartialJson(raw);
+    if (salvaged) return { json: salvaged, directJson: false, salvaged: true };
+  }
+  if (lastError) throw lastError;
+  const fallback = cleanJsonSyntax(candidates[0]?.slice ?? text);
+  return { json: JSON.parse(fallback), directJson: false, salvaged: false };
+};
+
+export const extractJson = (raw, options = {}) => inspectExtractJson(raw, options).json;
 
 const contentOf = (message) => {
   const content = message?.content;
@@ -130,24 +309,45 @@ const nextCompat = (compat, body, errorText) => {
   return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
 };
 
+const isHardQuota429 = (errorText) => /insufficient_quota|余额不足|欠费|billing/i.test(errorText);
+
 /**
- * @returns {Promise<{ json, usage, ms, thought: boolean, compat }>}
- *   `thought` is true when the model spent tokens reasoning anyway.
+ * @returns {Promise<{ json, usage, ms, thought: boolean, directJson: boolean, salvaged: boolean, compat }>}
  */
-export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFields = {}, system, user, maxTokens, compat: start = {} }) => {
+export const chatJson = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  model,
+  temperature,
+  thinkingFields = {},
+  system,
+  user,
+  maxTokens,
+  compat: start = {},
+  retryDelayMs = 350,
+}) => {
   const url = endpointUrl(baseUrl, 'chat/completions');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
   if (!model) throw new Error('还没有填写模型名');
   let compat = { drop: [], ...start };
+  let transientRetries = 0;
   const started = performance.now();
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS + MAX_TRANSIENT_RETRIES; attempt += 1) {
     const body = bodyFor({ model, temperature, thinkingFields, system, user, maxTokens }, compat);
     let response;
     try {
       response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
     } catch (error) {
+      if (transientRetries < MAX_TRANSIENT_RETRIES) {
+        transientRetries += 1;
+        await sleep(retryDelayMs * transientRetries);
+        continue;
+      }
       throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
     }
+
     if (response.ok) {
       let data;
       try {
@@ -158,23 +358,33 @@ export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thi
       const choice = data?.choices?.[0];
       const text = contentOf(choice?.message);
       const usage = usageOf(data?.usage);
-      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0);
+      const isTruncated = choice?.finish_reason === 'length';
+      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0 || /<think>/i.test(text));
       if (!text) {
-        throw new Error(choice?.finish_reason === 'length'
+        throw new Error(isTruncated
           ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
           : '接口返回了空内容');
       }
-      let json;
+      let parsed;
       try {
-        json = extractJson(text);
+        parsed = inspectExtractJson(text, { allowPartial: isTruncated });
       } catch {
-        if (choice?.finish_reason === 'length') {
+        if (isTruncated) {
           throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
         }
         throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
       }
-      return { json, usage, ms: Math.round(performance.now() - started), thought, compat };
+      return {
+        json: parsed.json,
+        usage,
+        ms: Math.round(performance.now() - started),
+        thought,
+        directJson: parsed.directJson,
+        salvaged: parsed.salvaged,
+        compat,
+      };
     }
+
     const errorText = (() => {
       try {
         return redact(response.text(), apiKey);
@@ -182,6 +392,15 @@ export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thi
         return '';
       }
     })();
+
+    const isTransientHttp = (response.status === 429 && !isHardQuota429(errorText))
+      || (response.status >= 500 && response.status <= 599);
+    if (isTransientHttp && transientRetries < MAX_TRANSIENT_RETRIES) {
+      transientRetries += 1;
+      await sleep(retryDelayMs * transientRetries * (response.status === 429 ? 1.5 : 1));
+      continue;
+    }
+
     const retryable = response.status === 400 || response.status === 422;
     const next = retryable ? nextCompat(compat, body, errorText) : null;
     if (!next) {
@@ -209,9 +428,9 @@ export const listModels = async ({ fetch, baseUrl, apiKey }) => {
 
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
-/** "测试连接": the model list (when offered) and one tiny JSON call. */
+/** "测试连接": the model list (when offered), one tiny JSON call, and structured diagnostics. */
 export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
-  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
+  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null, diagnostics: null };
   try {
     report.models = await listModels({ fetch, baseUrl, apiKey });
     report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
@@ -220,7 +439,14 @@ export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFi
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
+      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', maxTokens: 120, compat });
+      report.diagnostics = {
+        latencyMs: report.chat.ms,
+        thought: report.chat.thought,
+        directJson: report.chat.directJson,
+        thinkingHint: report.chat.thought ? '模型仍在输出思考内容，建议在设置中切换关闭“思考”的方式' : '思考已关闭',
+        jsonHint: report.chat.directJson ? 'JSON 一次直通' : '含包裹文本，已由平衡栈清洗提取',
+      };
     } catch (error) {
       report.chatError = String(error?.message ?? error);
     }

@@ -1240,7 +1240,7 @@ export const computeGlyphOpticalState = ({
   const anticipation = smoothstep(fStart - 0.22, fStart + 0.04, t) * snapSettleGate;
   const inChar = isShutter
     ? smoothstep(fStart - 0.09, fStart + Math.max(0.225, Math.min(0.3, charDur * 0.76)), t)
-    : smoothstep(fStart - 0.12, fStart + Math.max(0.2, Math.min(0.34, charDur * 0.8)), t);
+    : smoothstep(fStart - 0.12, fStart + Math.max(isSilk ? 0.235 : 0.2, Math.min(0.34, charDur * 0.8)), t);
   const tailChar = Math.max(isShutter ? 0.24 : 0.3, (isShutter ? Math.min(0.28, baseTailChar * 0.62) : baseTailChar)) + holdExtra;
   const afterChar = t > fEnd
     ? (isShutter ? smoothstep(fEnd, fEnd + tailChar, t) : easeOutCubic(clamp((t - fEnd) / tailChar, 0, 1)))

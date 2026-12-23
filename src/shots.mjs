@@ -16,11 +16,12 @@ import { MOVING_KINDS, PAGES, layoutShot } from './layouts.mjs';
 import { ENTER, EXIT, SING, blank, computeGlyphOpticalState, computePieceMotion, computeShotCameraPose, fitStagger, glowDensityScaleFor, isShutterShot, isSilkShot, poolsFor, ranks, resetTransform, revealDurationFor, worldEdgeMask } from './kinetic.mjs';
 import { hash01, hashString } from './random.mjs';
 import { bump, clamp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeSeptic, easeShutter, easeSwing, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } from './motion.mjs';
-import { CONTAINER_OWNED_OUTS, OUT_DURATION_BY_KIND, resolveMetaphorFigureAnchor, sampleFloodWaveAlpha } from './fusion.mjs';
+import { CONTAINER_OWNED_OUTS, DIORAMA_FOCAL, OUT_DURATION_BY_KIND, projectDiorama25D, resolveMetaphorFigureAnchor, sampleFloodCrestAlpha, sampleFloodWaveAlpha } from './fusion.mjs';
+import { SCENE_PROFILES } from './curator.mjs';
 
 // Shots are built this far ahead, one per frame, so a frame never pays for two builds and the
 // texture uploads happen in a quiet frame instead of the one where the line appears.
-const BUILD_AHEAD = 2.2;
+const BUILD_AHEAD = 2.8;
 const ATLAS_CACHE = 10;
 
 const whiteSprite = (container) => {
@@ -62,8 +63,8 @@ export const createShots = (env) => {
   let song = null;
   const tmp = blank();
 
-  const fonts = () => env.fonts();
-  const fontAt = (weight) => (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${fonts().family}`;
+  const fonts = (fusionScene = null) => env.fonts(fusionScene);
+  const fontAt = (weight, fusionScene = null) => (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${fonts(fusionScene).family}`;
   const safeOf = () => {
     const m = env.metrics();
     return m.safe ?? {
@@ -126,7 +127,8 @@ export const createShots = (env) => {
       const turn0 = hash01(seed, 52) * Math.PI * 2;
       const spin = (hash01(seed, 51) - 0.5) * (s.shot.calm ? 0.1 : 0.28);
       const swing = s.shot.calm ? 0 : 0.24;
-      const base = (colors.daylight ? 0.12 : (s.shot.calm ? 0.11 : 0.15)) * (s.shot.layout === 'couplet' ? 0.52 : 1);
+      const sceneMul = SCENE_PROFILES[s.shot.fusionScene]?.emblemAlphaMul ?? 1;
+      const base = (colors.daylight ? 0.12 : (s.shot.calm ? 0.11 : 0.15)) * (s.shot.layout === 'couplet' ? 0.52 : 1) * sceneMul;
       const breathBar = s.shot.layout === 'couplet' ? whiteSprite(s.back) : null;
       const isWorld = s.shot.layout === 'world';
       return (t, _s, frame) => {
@@ -268,16 +270,40 @@ export const createShots = (env) => {
       };
     },
 
-    /* 云阶's hair lines: a thin rule beside each block, drawn out as the block is sung. */
-    guides(s, { colors }) {
-      const marks = s.pieces.map((piece) => ({ piece, bar: whiteSprite(s.back), left: (piece.order ?? piece.index) % 2 === 0 }));
-      const baseAlpha = colors.daylight ? 0.26 : 0.34;
+    /* 云阶's hair lines: strictly placed in outer row margins with >= 82px clearance from EVERY glyph piece (zero piercing!). */
+    guides(s, { colors, W }) {
+      const safe = safeOf();
+      const sLeft = safe.left - W / 2 + 10;
+      const sRight = safe.right - W / 2 - 10;
+      const rows = [];
+      for (const piece of s.pieces) {
+        const row = rows.find((r) => Math.abs(r.y - piece.y) < Math.max(r.h, piece.h) * 0.58);
+        if (row) row.list.push(piece);
+        else rows.push({ y: piece.y, h: piece.h, list: [piece] });
+      }
+      const marks = [];
+      rows.forEach((row, rIdx) => {
+        const sorted = [...row.list].sort((a, b) => a.x - b.x);
+        const leftSide = rIdx % 2 === 0;
+        const anchorPiece = leftSide ? sorted[0] : sorted[sorted.length - 1];
+        const gap = Math.max(84, anchorPiece.size * 0.9);
+        const x = leftSide ? anchorPiece.x - anchorPiece.w / 2 - gap : anchorPiece.x + anchorPiece.w / 2 + gap;
+        if (x < sLeft || x > sRight) return;
+        const barH = anchorPiece.h * 0.82;
+        const clear = s.pieces.every((other) => {
+          if (Math.abs(anchorPiece.y - other.y) > (barH * 0.5 + other.h * 0.5 + 28)) return true;
+          return x <= other.x - other.w * 0.5 - 82 || x >= other.x + other.w * 0.5 + 82;
+        });
+        if (!clear) return;
+        marks.push({ piece: anchorPiece, x, barH, bar: whiteSprite(s.back) });
+      });
+      if (!marks.length) return null;
+      const baseAlpha = colors.daylight ? 0.24 : 0.32;
       return (t, _s, frame) => {
         const bp = beatPulseOf(s, t, frame);
-        for (const { piece, bar, left } of marks) {
+        for (const { piece, x, barH, bar } of marks) {
           const grow = easeOutCubic(progress(t, piece.first - 0.2, 0.4));
-          const x = piece.x + (left ? -1 : 1) * (piece.w / 2 + piece.size * 0.36);
-          poseBar(bar, x, piece.y, 1, piece.h * 0.84 * grow * (1 + 0.22 * bp), baseAlpha * (1 + 0.45 * bp) * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
+          poseBar(bar, x, piece.y, 1, barH * grow * (1 + 0.22 * bp), baseAlpha * (1 + 0.45 * bp) * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
         }
       };
     },
@@ -480,20 +506,27 @@ export const createShots = (env) => {
       };
     },
 
-    rule(s, { colors, H }) {
+    rule(s, { colors, W, H }) {
+      const safe = safeOf();
       const piece = s.mainPiece;
+      const b = s.bounds ?? { left: piece.x - piece.w / 2, right: piece.x + piece.w / 2 };
       const right = s.shot.mirror;
-      const x = right ? piece.x + piece.w / 2 + piece.size * 0.7 : piece.x - piece.w / 2 - piece.size * 0.7;
+      const gap = Math.max(88, piece.size * 0.9);
+      const x = right ? b.right + gap : b.left - gap;
+      if (x < safe.left - W / 2 + 10 || x > safe.right - W / 2 - 10) return null;
+      const clear = s.pieces.every((p) => x <= p.x - p.w * 0.5 - 82 || x >= p.x + p.w * 0.5 + 82);
+      if (!clear) return null;
       const bar = whiteSprite(s.front);
       return (t, _s, frame) => {
         const bp = beatPulseOf(s, t, frame);
         const draw = easeOutExpo(progress(t, s.shot.show, 1.2));
-        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.46 * draw * (1 + 0.14 * bp), 0.35 * (1 + 0.45 * bp) * s.presence(t), colors.ink, 0.5, 1);
+        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.42 * draw * (1 + 0.14 * bp), 0.32 * (1 + 0.45 * bp) * s.presence(t), colors.ink, 0.5, 1);
       };
     },
 
-    /* Montage Shutter (Engine B v2) peripheral 1px champagne-gold beat caliper rails: strictly in outer safe margins. */
+    /* Montage Shutter (Engine B v2) peripheral 1px vernier beat caliper rails: strictly exclusive to Metaphor! */
     shutterRail(s, { colors, W, H }) {
+      if (s.shot.fusionScene !== 'metaphor') return null;
       const safe = safeOf();
       const b = s.bounds ?? { top: -80, bottom: 80 };
       const isWorld = s.shot.layout === 'world';
@@ -567,46 +600,72 @@ export const createShots = (env) => {
       };
     },
 
-    /* Gene 1 (Hanabi): restrained editorial 35mm film-perforation & pastel collage rule in outer safe margin. */
-    hanabiStrip(s, { colors, W, H }) {
+    /* Gene 1 (Hanabi v3): tactile 35mm cinema film strip (9 crisp 5.4x9.2px KS rounded perforations + dual guide rails) + opposite 3.8px Morandi dual color-card strip. */
+    hanabiStrip(s, { colors, W }) {
       const safe = safeOf();
       const side = s.shot.mirror ? 1 : -1;
-      const stripX = side < 0 ? (safe.left - W / 2 + 10) : (safe.right - W / 2 - 10);
-      const spanH = Math.min(safe.h * 0.54, 260);
+      const stripX = side < 0 ? (safe.left - W / 2 + 16) : (safe.right - W / 2 - 16);
+      const oppX = -stripX;
+      const spanH = Math.min(safe.h * 0.64, 342);
+      const cardH = Math.min(safe.h * 0.28, 168);
       const rail = whiteSprite(s.back);
-      const accentBar = whiteSprite(s.back);
-      const holes = Array.from({ length: 7 }, () => whiteSprite(s.back));
+      const outerRail = whiteSprite(s.back);
+      const cardTop = whiteSprite(s.back);
+      const cardBot = whiteSprite(s.back);
+      const sprockets = new PIXI.Graphics();
+      for (let idx = 0; idx < 9; idx += 1) {
+        const hy = ((idx - 4) / 4.25) * (spanH * 0.45);
+        sprockets.roundRect(-2.7, hy - 4.6, 5.4, 9.2, 1.75);
+      }
+      sprockets.fill({ color: 0xffffff, alpha: 1 });
+      sprockets.tint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffe4b8, 0.35);
+      s.back.addChild(sprockets);
       const tintA = colors.particle(s.shot.paragraph);
       const tintB = colors.particle(s.shot.paragraph + 1);
-      const baseA = colors.daylight ? 0.22 : 0.28;
-      return (t) => {
+      const baseA = colors.daylight ? 0.42 : 0.58;
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.68);
+      return (t, _s, frame) => {
         const pres = s.presence(t);
         const grow = easeOutExpo(progress(t, s.shot.show + 0.05, 0.55));
-        poseBar(rail, stripX, 0, 1.2, spanH * grow, baseA * pres, tintA);
-        poseBar(accentBar, stripX + side * -5, -spanH * 0.18, 1.8, spanH * 0.36 * grow, baseA * 1.15 * pres, tintB);
-        holes.forEach((hole, idx) => {
-          const hy = ((idx - 3) / 3.4) * (spanH * 0.44);
-          const appear = smoothstep(s.shot.show + 0.06 + idx * 0.035, s.shot.show + 0.28 + idx * 0.035, t);
-          poseBar(hole, stripX + side * 4.5, hy, 3.6, 2.2, baseA * 0.92 * pres * appear, colors.accentNumber);
-        });
+        const pulseBreath = isChorus ? clamp(frame?.pulse ?? 0, 0, 1) * 0.14 : 0;
+        poseBar(outerRail, stripX - side * 5.2, 0, 1.5, spanH * grow, baseA * 0.72 * pres, tintA);
+        poseBar(rail, stripX + side * 6.4, 0, 1.15, spanH * 0.94 * grow, baseA * 0.56 * pres, tintB);
+        sprockets.alpha = Math.min(1, (baseA + pulseBreath * 0.5) * pres * grow);
+        sprockets.visible = sprockets.alpha > 0.004;
+        if (sprockets.visible) {
+          sprockets.position.set(stripX + side * 0.6, 0);
+          sprockets.scale.set(1, 0.85 + 0.15 * grow);
+        }
+        // Opposite echoing dual-tone Morandi color-card strip (3.8px tactile width, 0.000px zero displacement, pure alpha breath on chorus).
+        const cardAlpha = Math.min(0.95, (baseA * 0.88 + pulseBreath) * pres * grow);
+        poseBar(cardTop, oppX, -cardH * 0.25, 3.8, cardH * 0.5 * grow, cardAlpha, tintA);
+        poseBar(cardBot, oppX, cardH * 0.28, 3.8, cardH * 0.42 * grow, cardAlpha * 0.9, tintB);
       };
     },
 
-    /* Gene 2 (Lumiere): delicate 4-ray cross-star flare + outward-curving geometric arc strictly outside text bounds. */
+    /* Gene 2 (Lumiere v3): crystalline 4-ray cross-star flare + outward geometric arc + diagonal twin star, with dramatic 1.52x chorus bloom escalation. */
     lumiereStar(s, { colors, W, H }) {
       const safe = safeOf();
       const b = s.bounds ?? { left: -120, right: 120, top: -60, bottom: 60 };
       const side = s.shot.mirror ? -1 : 1;
-      const sx = clamp(
-        side > 0 ? Math.min(b.right + 68, safe.right - W / 2 - 22) : Math.max(b.left - 68, safe.left - W / 2 + 22),
-        safe.left - W / 2 + 22,
-        safe.right - W / 2 - 22,
-      );
-      const sy = clamp(b.top - 34, safe.top - H / 2 + 22, safe.bottom - H / 2 - 24);
-      const arcR = clamp(Math.min(safe.w, safe.h) * 0.095, 28, 52);
+      const sL = safe.left - W / 2 + 26;
+      const sR = safe.right - W / 2 - 26;
+      const sT = safe.top - H / 2 + 26;
+      const sB = safe.bottom - H / 2 - 28;
+      const sx = clamp(side > 0 ? Math.max(b.right + 86, Math.min(b.right + 124, sR)) : Math.min(b.left - 86, Math.max(b.left - 124, sL)), sL, sR);
+      const sy = clamp(b.top - 52, sT, sB);
+      const subX = clamp(side > 0 ? Math.min(b.left - 76, Math.max(b.left - 108, sL)) : Math.max(b.right + 76, Math.min(b.right + 108, sR)), sL, sR);
+      const subY = clamp(b.bottom + 46, sT, sB);
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.54);
+      const chorusExpand = isChorus ? 1.54 : 0.96;
+      const arcR = clamp(Math.min(safe.w, safe.h) * (isChorus ? 0.125 : 0.088), 28, 72);
       const arc = new PIXI.Graphics();
-      arc.arc(0, 0, arcR, side > 0 ? -Math.PI * 0.68 : Math.PI * 0.92, side > 0 ? Math.PI * 0.08 : Math.PI * 1.68)
-        .stroke({ color: 0xffffff, width: 1, alpha: 0.42 });
+      arc.arc(0, 0, arcR, side > 0 ? -Math.PI * 0.72 : Math.PI * 0.88, side > 0 ? Math.PI * 0.12 : Math.PI * 1.72)
+        .stroke({ color: 0xffffff, width: isChorus ? 1.25 : 0.95, alpha: isChorus ? 0.62 : 0.4 });
+      if (isChorus) {
+        arc.arc(0, 0, arcR * 0.74, side > 0 ? -Math.PI * 0.52 : Math.PI * 1.08, side > 0 ? -Math.PI * 0.04 : Math.PI * 1.54)
+          .stroke({ color: 0xffffff, width: 0.85, alpha: 0.36 });
+      }
       arc.tint = colors.accentNumber;
       arc.position.set(sx, sy);
       s.back.addChild(arc);
@@ -614,40 +673,54 @@ export const createShots = (env) => {
       const vRay = whiteSprite(s.front);
       const d1 = whiteSprite(s.front);
       const d2 = whiteSprite(s.front);
+      const coreDiamond = whiteSprite(s.front);
+      const subHRay = whiteSprite(s.front);
+      const subVRay = whiteSprite(s.front);
       const halo = centered(s.back, env.radial);
       halo.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
-      halo.tint = colors.glow ?? colors.accentNumber;
-      const starTint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffffff, 0.55);
+      halo.tint = colors.daylight ? mixNumber(colors.accentNumber, 0xfff5dc, 0.45) : (colors.glow ?? colors.accentNumber);
+      const starTint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffffff, isChorus ? 0.7 : 0.55);
       return (t) => {
         const pres = s.presence(t);
-        const grow = smootherstep(progress(t, s.shot.show + 0.08, 0.85));
-        const twinkle = 0.78 + 0.22 * Math.sin(t * 2.6 + s.shot.paragraph * 1.7);
-        const a = (colors.daylight ? 0.34 : 0.56) * pres * grow * twinkle;
-        arc.alpha = pres * grow * (colors.daylight ? 0.38 : 0.52);
+        const grow = smootherstep(progress(t, s.shot.show + 0.08, 0.8));
+        const phase = t * 2.6 + s.shot.paragraph * 1.7;
+        const twinkle = 0.8 + 0.2 * Math.sin(phase);
+        const twinkleOpp = 0.76 + 0.24 * Math.sin(phase + Math.PI);
+        const baseStarA = colors.daylight ? (isChorus ? 0.56 : 0.36) : (isChorus ? 0.86 : 0.52);
+        const a = baseStarA * pres * grow * twinkle;
+        arc.alpha = pres * grow * (colors.daylight ? (isChorus ? 0.5 : 0.32) : (isChorus ? 0.68 : 0.42));
         arc.visible = arc.alpha > 0.003;
         arc.scale.set(0.86 + 0.14 * grow);
-        const span = (28 + 14 * grow) * twinkle;
-        poseBar(hRay, sx, sy, span, 1.15, a, starTint, 0.5, 0.5, 0);
-        poseBar(vRay, sx, sy, 1.15, span * 0.92, a, starTint, 0.5, 0.5, 0);
-        poseBar(d1, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, Math.PI / 4);
-        poseBar(d2, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, -Math.PI / 4);
-        halo.visible = a > 0.01;
+        const span = (28 + 16 * grow) * chorusExpand * twinkle;
+        const rayW = isChorus ? 1.55 : 1.15;
+        poseBar(hRay, sx, sy, span, rayW, a, starTint, 0.5, 0.5, 0);
+        poseBar(vRay, sx, sy, rayW, span * 0.94, a, starTint, 0.5, 0.5, 0);
+        poseBar(d1, sx, sy, span * (isChorus ? 0.52 : 0.4), 1.0, a * (isChorus ? 0.74 : 0.56), starTint, 0.5, 0.5, Math.PI / 4);
+        poseBar(d2, sx, sy, span * (isChorus ? 0.52 : 0.4), 1.0, a * (isChorus ? 0.74 : 0.56), starTint, 0.5, 0.5, -Math.PI / 4);
+        poseBar(coreDiamond, sx, sy, isChorus ? 4.4 : 2.8, isChorus ? 4.4 : 2.8, Math.min(1, a * 1.15), colors.daylight ? colors.accentNumber : 0xffffff, 0.5, 0.5, Math.PI / 4);
+        // Diagonal echoing secondary star (expanded in chorus, π phase offset).
+        const subMul = isChorus ? 0.56 : 0.4;
+        const subSpan = span * subMul * (twinkleOpp / Math.max(0.5, twinkle));
+        const subA = baseStarA * (isChorus ? 0.8 : 0.68) * pres * grow * twinkleOpp;
+        poseBar(subHRay, subX, subY, subSpan, isChorus ? 1.2 : 0.95, subA, starTint, 0.5, 0.5, 0);
+        poseBar(subVRay, subX, subY, isChorus ? 1.2 : 0.95, subSpan * 0.94, subA, starTint, 0.5, 0.5, 0);
+        halo.visible = a > 0.01 && !colors.daylight;
         if (halo.visible) {
           halo.position.set(sx, sy);
-          halo.width = span * 2.1;
-          halo.height = span * 2.1;
-          halo.alpha = a * (colors.daylight ? 0.18 : 0.3);
+          halo.width = span * (isChorus ? 2.8 : 2.0);
+          halo.height = span * (isChorus ? 2.8 : 2.0);
+          halo.alpha = a * (isChorus ? 0.42 : 0.24);
         }
       };
     },
 
-    /* Gene 3 (Metaphor): minimalist scientific/celestial/lattice draft figures anchored in open negative space (>= 44px gap). */
+    /* Gene 3 (Metaphor v2): enlarged 78–128px precision scientific/celestial/lattice/Feynman draft figures + 1px vernier ticks (>= 44px gap). */
     metaphorFigure(s, { colors, W, H }) {
       const safe = safeOf();
       const isWorld = s.shot.layout === 'world';
       const b = s.bounds ?? { left: -140, right: 140, top: -70, bottom: 70 };
       const kind = s.shot.metaphor?.figure ?? 'orbit';
-      const baseRadius = clamp(Math.min(safe.w, safe.h) * 0.175, 62, 102);
+      const baseRadius = clamp(Math.min(safe.w, safe.h) * 0.215, 78, 128);
       const placedAnchor = resolveMetaphorFigureAnchor({
         bounds: b,
         safe,
@@ -656,7 +729,7 @@ export const createShots = (env) => {
         isWorld,
         W,
         H,
-        minGap: 44,
+        minGap: 56,
       });
       const { anchorX, anchorY, radius } = placedAnchor;
       const strokeTint = colors.daylight
@@ -668,7 +741,7 @@ export const createShots = (env) => {
         drawFn(g);
         g.tint = accent ? mixNumber(strokeTint, colors.accentNumber, 0.42) : strokeTint;
         s.back.addChild(g);
-        const born = s.shot.show + 0.06 + Math.floor(strokes.length / 2) * 0.15;
+        const born = s.shot.show + 0.02 + Math.floor(strokes.length / 2) * 0.055;
         strokes.push({ g, born });
         return g;
       };
@@ -733,7 +806,21 @@ export const createShots = (env) => {
           g.circle(radius * 0.46, 0, 2.4).fill({ color: 0xffffff, alpha: 0.82 });
         });
       }
-      const baseA = colors.daylight ? 0.56 : 0.64;
+      // Precision 1px scientific vernier & crosshair micro-marks on the outer periphery (pure geometry, zero fake text).
+      addStroke((g) => {
+        const vx = radius * 0.92;
+        const vy = -radius * 0.64;
+        g.moveTo(vx - 8, vy).lineTo(vx + 2, vy).lineTo(vx + 2, vy + 10);
+        for (let k = 0; k < 4; k += 1) {
+          const ty = vy + 16 + k * 4.5;
+          g.moveTo(vx + 2, ty).lineTo(vx - (k % 2 === 0 ? 5.5 : 3), ty);
+        }
+        const cx2 = -radius * 0.9;
+        const cy2 = radius * 0.62;
+        g.moveTo(cx2 - 5, cy2).lineTo(cx2 + 5, cy2).moveTo(cx2, cy2 - 5).lineTo(cx2, cy2 + 5);
+        g.stroke({ color: 0xffffff, width: 1, alpha: 0.48 });
+      }, true);
+      const baseA = colors.daylight ? 0.58 : 0.68;
       return (t) => {
         const pres = s.presence(t);
         const inv = isWorld ? 1 / Math.max(0.45, s.root.scale.x) : 1;
@@ -757,47 +844,156 @@ export const createShots = (env) => {
       };
     },
 
-    /* Gene 4 (Diorama 2.5D): perspective architectural depth portal with inverse Z-parallax against camera movement. */
-    dioramaPortal(s, { colors, W, H }) {
+    /* Gene 4 (Diorama 2.5D v3): Villeneuve monumental dark-stone architectural colonnade slabs (near z=-120, mid z=+160, far z=+420)
+     * with single-side cold skylight grazing rims, Z-axis atmospheric fog attenuation, zero CAD wireframes/T-feet,
+     * and a strict screen-projected `text bbox + 132px` hard exclusion zone so ZERO pixels ever touch or cross glyphs! */
+    dioramaPortal(s, { colors, H }) {
       const safe = safeOf();
-      const move = s.shot.diorama?.move ?? 'orbit';
-      const pw = Math.min(safe.w * 0.86, (s.bounds?.w ?? safe.w * 0.5) + 216);
-      const ph = Math.min(safe.h * 0.78, (s.bounds?.h ?? safe.h * 0.36) + 174);
-      const g = new PIXI.Graphics();
-      if (move === 'orbit' || move === 'spiral') {
-        const r = Math.min(pw, ph) * 0.54;
-        g.ellipse(0, 0, r * 1.28, r * 0.62).stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
-        g.ellipse(0, 0, r * 1.04, r * 0.48).stroke({ color: 0xffffff, width: 0.85, alpha: 0.16 });
-      } else {
-        // Architectural corridor portal pillars & lintel arch with generous 3% corner clearance
-        g.moveTo(-pw / 2, ph * 0.48).lineTo(-pw / 2, -ph * 0.42).lineTo(-pw * 0.4, -ph * 0.5)
-          .moveTo(pw / 2, ph * 0.48).lineTo(pw / 2, -ph * 0.42).lineTo(pw * 0.4, -ph * 0.5)
-          .stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
-        g.moveTo(-pw * 0.62, ph * 0.52).lineTo(-pw * 0.62, -ph * 0.46)
-          .moveTo(pw * 0.62, ph * 0.52).lineTo(pw * 0.62, -ph * 0.46)
-          .stroke({ color: 0xffffff, width: 0.85, alpha: 0.15 });
-      }
-      g.tint = mixNumber(colors.ink, colors.accentNumber, 0.32);
-      s.back.addChild(g);
+      const b = s.bounds ?? { left: -140, right: 140, top: -60, bottom: 60, w: 280, h: 120 };
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.6 || s.shot.transIn === 'corridorCraneIn');
+
+      // Hard safety exclusion zone around text bounding box (>= 132px horizontal, >= 118px vertical).
+      const exclHalfW = Math.max(Math.abs(b.left ?? -150), Math.abs(b.right ?? 150), (b.w ?? 300) * 0.5) + 132;
+      const exclHalfH = Math.max(Math.abs(b.top ?? -70), Math.abs(b.bottom ?? 70), (b.h ?? 140) * 0.5) + 118;
+      const safeHalfW = Math.max(260, safe.w * 0.5 - 6);
+      const safeHalfH = Math.max(170, safe.h * 0.5 - 8);
+
+      const stoneDarkTint = colors.daylight
+        ? mixNumber(0xc9c0b2, colors.accentNumber, 0.14)
+        : mixNumber(0x111a2b, colors.secondaryNumber ?? 0x7c98be, 0.22);
+      const stoneMidTint = colors.daylight
+        ? mixNumber(0xd5ccbe, colors.accentNumber, 0.18)
+        : mixNumber(0x1a2840, colors.secondaryNumber ?? 0x8eb1d9, 0.3);
+      const stoneFarTint = colors.daylight
+        ? mixNumber(0xe0d7c8, colors.accentNumber, 0.24)
+        : mixNumber(0x243652, colors.accentNumber, 0.28);
+      const rimTint = colors.daylight
+        ? mixNumber(colors.accentNumber, colors.ink, 0.25)
+        : mixNumber(0xdbeaff, colors.accentNumber, 0.38);
+
+      // Builds one symmetric Left/Right pair of Villeneuve monumental stone piers at target inner screen half-width.
+      const makeMonolithTier = ({ zLayer, slabW, slabH, stoneTint, massAlpha, rimAlpha, hasEntablature, yParallax }) => {
+        const tierRoot = new PIXI.Container();
+        s.back.addChild(tierRoot);
+        const leftPier = new PIXI.Graphics();
+        const rightPier = new PIXI.Graphics();
+        const drawPier = (g, dir) => {
+          // dir = -1 (left pier: inner skylight-lit face at x=0, outer mass extending to -slabW)
+          // dir = +1 (right pier: inner skylight-lit face at x=0, outer mass extending to +slabW)
+          const xOuter = dir * slabW;
+          const xMid = dir * (slabW * 0.42);
+          // 1. Primary vertical monumental stone slab mass
+          g.rect(Math.min(0, xOuter), -slabH * 0.5, slabW, slabH)
+            .fill({ color: 0xffffff, alpha: massAlpha });
+          // 2. Inner depth bevel plane catching soft ambient skylight gradient
+          g.rect(Math.min(0, xMid), -slabH * 0.47, Math.abs(xMid), slabH * 0.94)
+            .fill({ color: 0xffffff, alpha: massAlpha * 0.65 });
+          // 3. Upper stepped entablature shoulder extending strictly OUTWARD away from text (never crossing center!)
+          if (hasEntablature && -slabH * 0.5 <= -exclHalfH) {
+            const capH = Math.min(22, slabH * 0.055);
+            g.rect(Math.min(0, dir * (slabW * 1.45)), -slabH * 0.5, slabW * 1.45, capH)
+              .fill({ color: 0xffffff, alpha: massAlpha * 0.85 });
+          }
+          g.tint = stoneTint;
+        };
+        drawPier(leftPier, -1);
+        drawPier(rightPier, 1);
+
+        // Tapered inner grazing skylight rim highlights (3 overlapping soft vertical segments for smooth top/bottom falloff, zero CAD hard corners)
+        const leftRimCore = whiteSprite(tierRoot);
+        const leftRimSoft = whiteSprite(tierRoot);
+        const rightRimCore = whiteSprite(tierRoot);
+        const rightRimSoft = whiteSprite(tierRoot);
+        tierRoot.addChild(leftPier, rightPier, leftRimSoft, leftRimCore, rightRimSoft, rightRimCore);
+        return { zLayer, slabW, slabH, rimAlpha, yParallax, tierRoot, leftPier, rightPier, leftRimCore, leftRimSoft, rightRimCore, rightRimSoft };
+      };
+
+      const tiers = [
+        // Far horizon monolith piers (z = +420): closest to central skylight while strictly >= exclHalfW
+        makeMonolithTier({
+          zLayer: 420,
+          slabW: 26,
+          slabH: safeHalfH * 1.24,
+          stoneTint: stoneFarTint,
+          massAlpha: colors.daylight ? 0.14 : (isChorus ? 0.24 : 0.13),
+          rimAlpha: colors.daylight ? 0.24 : (isChorus ? 0.44 : 0.22),
+          hasEntablature: false,
+          yParallax: 0.42,
+        }),
+        // Mid primary architectural piers (z = +160): stately mid-corridor stone columns
+        makeMonolithTier({
+          zLayer: 160,
+          slabW: 38,
+          slabH: safeHalfH * 1.54,
+          stoneTint: stoneMidTint,
+          massAlpha: colors.daylight ? 0.18 : (isChorus ? 0.3 : 0.2),
+          rimAlpha: colors.daylight ? 0.3 : (isChorus ? 0.52 : 0.34),
+          hasEntablature: true,
+          yParallax: 0.28,
+        }),
+        // Near foreground monolith piers (z = -120): deep dark framing silhouette at outer cinema wings
+        makeMonolithTier({
+          zLayer: -120,
+          slabW: 54,
+          slabH: safeHalfH * 1.84,
+          stoneTint: stoneDarkTint,
+          massAlpha: colors.daylight ? 0.2 : (isChorus ? 0.36 : 0.22),
+          rimAlpha: colors.daylight ? 0.16 : (isChorus ? 0.26 : 0.14),
+          hasEntablature: true,
+          yParallax: 0.12,
+        }),
+      ];
+
+      // Base reference inner half-widths in corridor space (guaranteed >= exclHalfW after projection!)
+      const refFractions = [0.69, 0.81, 0.93];
+
       return (t) => {
         const pres = s.presence(t);
-        const grow = smootherstep(progress(t, s.shot.show, 0.72));
-        g.alpha = pres * grow * (colors.daylight ? 0.55 : 0.72);
-        g.visible = g.alpha > 0.004;
-        if (!g.visible) return;
-        // True 2.5D inverse depth parallax: background portal sits deeper in Z than text plane!
-        const camDx = s.root.position.x - W / 2;
+        const grow = smootherstep(progress(t, s.shot.show, 0.78));
+        if (pres * grow <= 0.004) {
+          for (const tr of tiers) tr.tierRoot.visible = false;
+          return;
+        }
+        const rootScale = Math.max(0.45, s.root.scale.x);
         const camDy = s.root.position.y - H / 2;
-        const invScale = 1 / Math.max(0.45, s.root.scale.x);
-        g.position.set(-camDx * 0.34 * invScale, -camDy * 0.28 * invScale);
-        g.scale.set(0.84 + 0.16 * grow * clamp(0.88 + (s.root.scale.x - 1) * -0.22, 0.68, 1.24));
+        const zCam = DIORAMA_FOCAL * (1 / rootScale - 1);
+
+        tiers.forEach((tr, idx) => {
+          const proj = projectDiorama25D({ y3: 0, z3: zCam + tr.zLayer });
+          const depthScale = clamp((proj.scale / rootScale) * (0.95 + 0.05 * grow), 0.45, 1.85);
+          // Desired inner face X in root coordinates: strictly outside `exclHalfW` (+ staggered colonnade step per tier)!
+          const minSafeInner = exclHalfW + idx * 46;
+          const nominalInner = Math.max(minSafeInner, safeHalfW * refFractions[idx]);
+          // Smoothly attenuate if a wide line pushes this tier beyond the outer viewport edge.
+          const edgeFade = 1 - smoothstep(safeHalfW - 26, safeHalfW + 8, nominalInner);
+          const visA = pres * grow * edgeFade;
+          tr.tierRoot.visible = visA > 0.004;
+          if (!tr.tierRoot.visible) return;
+
+          const yOff = (-camDy * tr.yParallax) / rootScale;
+          tr.tierRoot.position.set(0, yOff);
+          tr.tierRoot.alpha = Math.min(1, visA);
+
+          const scaleW = clamp(0.85 + 0.15 * depthScale, 0.75, 1.35);
+          const scaleH = clamp(0.88 + 0.12 * depthScale, 0.78, 1.28);
+          tr.leftPier.position.set(-nominalInner, 0);
+          tr.leftPier.scale.set(scaleW, scaleH);
+          tr.rightPier.position.set(nominalInner, 0);
+          tr.rightPier.scale.set(scaleW, scaleH);
+
+          const rimH = tr.slabH * scaleH;
+          poseBar(tr.leftRimSoft, -nominalInner - 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
+          poseBar(tr.leftRimCore, -nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimSoft, nominalInner + 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimCore, nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
+        });
       };
     },
 
-    /* Gene 5 (Nebbia): in-place physical rain-window warm breath condensation cloud blooming over the outgoing line's original center. */
+    /* Gene 5 (Nebbia v2): in-place physical rain-window warm breath condensation cloud (full 1.0x on paragraph handoff + 0.55x light breath on intra-paragraph >=0.85s vocal pause). */
     nebbiaBreath(s, { colors, W, H }) {
-      if (s.shot.transOut !== 'warmBreathOut') return null;
-      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78 };
+      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78, breathScale: 1 };
+      if (s.shot.transOut !== 'warmBreathOut' && !nb.lightBreath) return null;
       const b = s.bounds ?? { left: -140, right: 140, top: -48, bottom: 48, w: 280, h: 96 };
       const cx = ((b.left ?? -120) + (b.right ?? 120)) * 0.5;
       const cy = ((b.top ?? -45) + (b.bottom ?? 45)) * 0.5;
@@ -832,6 +1028,7 @@ export const createShots = (env) => {
       const spreadDur = nb.spreadDur ?? 0.5;
       const holdDur = nb.holdDur ?? 0.18;
       const clearDur = nb.clearDur ?? 0.78;
+      const breathScale = nb.breathScale ?? 1;
       const totalSpan = spreadDur + holdDur + clearDur;
       return (t) => {
         const since = t - (t0 - leadSec);
@@ -841,7 +1038,7 @@ export const createShots = (env) => {
         }
         const spread = smootherstep(clamp(since / spreadDur));
         const fade = 1 - smootherstep(clamp((since - spreadDur - holdDur) / clearDur));
-        const peak = (colors.daylight ? 0.41 : 0.34) * spread * fade;
+        const peak = (colors.daylight ? 0.42 : 0.36) * breathScale * spread * fade;
         if (peak <= 0.004) {
           breathRoot.visible = false;
           return;
@@ -877,6 +1074,7 @@ export const createShots = (env) => {
   const endOf = (shot) => {
     const t0 = shot.outAt ?? shot.exitStart;
     if (shot.transOut === 'warmBreathOut') return t0 + 1.55;
+    if (shot.nebbia?.lightBreath) return t0 + 1.35;
     if (CONTAINER_OWNED_OUTS.has(shot.transOut)) return t0 + (OUT_DURATION_BY_KIND[shot.transOut] ?? 0.56) + 0.25;
     return shot.exitStart + (EXIT[shot.exit]?.dur ?? 1) + 0.45;
   };
@@ -899,6 +1097,7 @@ export const createShots = (env) => {
         yield;
         let glowSource;
         while (!(glowSource = atlas.buildGlow(perStep))) yield;
+        yield;
         env.upload(glowSource);
         yield;
         entry = atlases.get(key) ?? { atlas, refs: 0, key };
@@ -958,16 +1157,19 @@ export const createShots = (env) => {
       mark?.push([name, performance.now()]);
       job.label = `after ${name}`;
     };
-    // Calm songs keep airy regular weight; dramatic/punchy lift to semi-bold/bold.
-    const weight = shot.calm
-      ? fonts().weight
-      : shot.temperament === 'punchy'
-        ? Math.max(fonts().weight, 700)
-        : shot.temperament === 'dramatic' && shot.layout !== 'vertical'
-          ? Math.max(fonts().weight, 600)
-          : fonts().weight;
-    const family = shot.layout === 'vertical' ? fonts().display : fonts().family;
-    const font = (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${family}`;
+    // Five-Scene typography personality: respect user/theme font lock, otherwise apply scene SERIF/SANS,
+    // verse->chorus weight hierarchy, hero/support contrast, letter-spacing `tracking` & `heroScaleMul`.
+    const profile = SCENE_PROFILES[shot.fusionScene] ?? SCENE_PROFILES.lumiere;
+    const fontInfo = fonts(shot.fusionScene);
+    const chorusLike = Boolean(shot.climax || shot.temperament === 'punchy' || shot.temperament === 'dramatic' || (shot.energy ?? 0.5) >= 0.62);
+    const supportWeight = shot.calm
+      ? profile.verseWeight
+      : (chorusLike ? profile.chorusWeight : profile.verseWeight);
+    const heroWeight = shot.layout === 'vertical'
+      ? supportWeight
+      : Math.max(supportWeight, profile.heroWeight ?? supportWeight);
+    const family = shot.layout === 'vertical' ? fontInfo.display : fontInfo.family;
+    const font = (size, role = 'support') => `${role === 'hero' ? heroWeight : supportWeight} ${Math.max(1, size).toFixed(2)}px ${family}`;
     const { glyphs: placed, pieces, rubies: placedRubies = [], bounds } = layoutShot({
       lines,
       layout: shot.layout,
@@ -977,6 +1179,9 @@ export const createShots = (env) => {
       variant: shot.variant,
       mirror: shot.mirror,
       calm: shot.calm,
+      heroScaleMul: profile.heroScaleMul,
+      tracking: profile.tracking,
+      heroTracking: profile.heroTracking,
     });
 
     lap('layout');
@@ -998,18 +1203,25 @@ export const createShots = (env) => {
     root.addChild(backlightLayer, back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
     const shadowed = shot.layout === 'type' || colors.transparent || (isSilk && !colors.daylight);
 
-    // Two glyph sheets: large hero glyphs at full size, smaller support glyphs on a compact sheet.
+    // Two glyph sheets: when heroWeight !== supportWeight (e.g. Metaphor 800 vs 500), split strictly by `role === 'hero'`
+    // so atlas raster weight matches `layoutShot` measurement 1:1 with zero extra atlas allocation!
+    const dualWeightSplit = heroWeight !== supportWeight && placed.some((g) => g.role === 'hero');
     const largest = Math.max(fs, ...placed.map((g) => g.size));
     const bigCut = largest * 0.6;
-    const bigSize = Math.min(340, largest);
-    const smallSize = Math.min(200, Math.max(fs * 0.5, ...placed.filter((g) => g.size <= bigCut).map((g) => g.size)));
-    const bigChars = placed.filter((g) => g.size > bigCut).map((g) => g.char);
-    const smallChars = placed.filter((g) => g.size <= bigCut).map((g) => g.char);
+    const isBigGlyph = (g) => (dualWeightSplit ? g.role === 'hero' : g.size > bigCut);
+    const bigGroup = placed.filter(isBigGlyph);
+    const smallGroup = placed.filter((g) => !isBigGlyph(g));
+    const bigSize = Math.min(340, bigGroup.length ? Math.max(fs, ...bigGroup.map((g) => g.size)) : largest);
+    const smallSize = Math.min(200, smallGroup.length ? Math.max(fs * 0.5, ...smallGroup.map((g) => g.size)) : fs);
+    const bigChars = bigGroup.map((g) => g.char);
+    const smallChars = smallGroup.map((g) => g.char);
+    const bigFont = (sz) => font(sz, 'hero');
+    const smallFont = (sz) => font(sz, dualWeightSplit ? 'support' : 'support');
     const disposables = [];
     job.disposables = disposables;
-    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars, font, bigSize, dpr) : null;
+    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars, bigFont, bigSize, dpr) : null;
     if (bigAtlas) disposables.push({ destroy: () => releaseAtlas(bigAtlas) });
-    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars, font, smallSize, dpr) : null;
+    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars, smallFont, smallSize, dpr) : null;
     if (smallAtlas) disposables.push({ destroy: () => releaseAtlas(smallAtlas) });
     lap('atlas');
 
@@ -1143,7 +1355,7 @@ export const createShots = (env) => {
 
     const glyphs = placed.map((g, i) => {
       const line = lines[g.line];
-      const big = g.size > bigCut;
+      const big = isBigGlyph(g);
       const atlas = big ? bigAtlas : smallAtlas;
       const entry = atlas.get(g.char);
       const glow = centered(glowLayer, entry.glow);
@@ -1192,11 +1404,19 @@ export const createShots = (env) => {
       const effectiveRank = isHeroGlyph && lineStagger > 0
         ? Math.min(rawRank, maxHeroDelaySec / lineStagger)
         : rawRank;
+      const sceneGlowTone = shot.fusionScene === 'nebbia'
+        ? 0xf4e1c4
+        : shot.fusionScene === 'metaphor'
+          ? 0xdce8ff
+          : shot.fusionScene === 'hanabi'
+            ? (colors.warm ?? colors.glow)
+            : 0xf4f7ff;
       const starlightGlowTint = colors.daylight
         ? colors.glow
-        : mixNumber(colors.glow, 0xf4f7ff, shot.calm ? 0.42 : 0.24);
+        : mixNumber(colors.glow, sceneGlowTone, shot.fusionScene === 'nebbia' ? 0.38 : (shot.calm ? 0.42 : 0.28));
       const activeGlowTint = isKeyword && !colors.daylight ? mixNumber(colors.glow, baseTint, 0.35) : starlightGlowTint;
       const mistGlowTint = colors.daylight ? colors.glow : mixNumber(colors.ink, 0xf6f8ff, 0.36);
+      const sceneGlowMul = profile.glowScaleMul ?? 1;
       const glyph = {
         g,
         sharp,
@@ -1219,7 +1439,7 @@ export const createShots = (env) => {
         pastTint,
         glowTint: activeGlowTint,
         mistGlowTint,
-        glowScale: isSilk ? (isKeyword ? 1.06 : 0.82) : (isKeyword ? 1.12 : 0.84),
+        glowScale: (isSilk ? (isKeyword ? 1.06 : 0.82) : (isKeyword ? 1.12 : 0.84)) * sceneGlowMul,
         densityDamp: glowDensityScaleFor({ layout: shot.layout, lineChars: byLine[g.line].length, pieceChars: piece.glyphs.length }),
         scaleBase: g.size / (big ? bigSize : smallSize),
         pastAt: pastAt[g.line],
@@ -1342,9 +1562,15 @@ export const createShots = (env) => {
     };
     if (env.settings().ornaments && heroPiece) {
       const ctx = { colors, fs, dpr, W, H };
+      // P1-5 & P0-1 & P2-3: Strict mutual exclusion of background watermark rings & closed 90° mesh boxes across all 5 scenes!
+      const RING_AND_BOX_DECOR = new Set(['emblem', 'crosshair', 'diamondFrame', 'arches', 'mesh']);
       const kinds = shot.fusionScene === 'diorama'
-        ? shot.decor.filter((d) => d !== 'mesh' && d !== 'guides' && d !== 'squares' && d !== 'frame')
-        : [...shot.decor];
+        ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'guides' && d !== 'squares' && d !== 'frame')
+        : shot.fusionScene === 'nebbia'
+          ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'squares' && d !== 'frame')
+          : shot.fusionScene === 'metaphor'
+            ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'frame')
+            : shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d));
       if (shot.transIn === 'leak') kinds.push('leak');
       // Strict engine boundary: shutterRail mounts ONLY in Engine B (`shutter`), never in Silk or Calm/Slow.
       if (isShutter) kinds.push('shutterRail');
@@ -1353,7 +1579,7 @@ export const createShots = (env) => {
       else if (shot.fusionScene === 'lumiere') kinds.push('lumiereStar');
       else if (shot.fusionScene === 'metaphor') kinds.push('metaphorFigure');
       else if (shot.fusionScene === 'diorama') kinds.push('dioramaPortal');
-      if (shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') kinds.push('nebbiaBreath');
+      if (shot.fusionScene === 'nebbia' && (shot.transOut === 'warmBreathOut' || shot.nebbia?.lightBreath)) kinds.push('nebbiaBreath');
       for (const kind of kinds) {
         const update = DECOR[kind]?.(s, ctx);
         if (update) s.decor.push(update);
@@ -1361,7 +1587,7 @@ export const createShots = (env) => {
       }
     }
     // Physical Nebbia breath-mist yielding mounts even if ornaments are toggled off, since it's a lyric transition.
-    if (!env.settings().ornaments && shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') {
+    if (!env.settings().ornaments && shot.fusionScene === 'nebbia' && (shot.transOut === 'warmBreathOut' || shot.nebbia?.lightBreath)) {
       const update = DECOR.nebbiaBreath(s, { colors, fs, dpr, W, H });
       if (update) s.decor.push(update);
     }
@@ -1457,11 +1683,12 @@ export const createShots = (env) => {
    * and 4 interleaved overscanned wave layers render deep obsidian midnight sumi-ink (0x060b16 / 0x0a1324)
    * without any 90° rectangular cut edge or bright center radial blob! */
   let floodTexture = null;
+  let floodCrestTexture = null;
   let floodWave = null;
   let warmDummies = null;
   const FLOOD_IN_SEC = 0.44;
   const FLOOD_OUT_SEC = 0.56;
-  const createOrganicWaveTexture = () => {
+  const createOrganicMaskTexture = (samplerFn) => {
     const cw = 384;
     const ch = 320;
     const canvas = document.createElement('canvas');
@@ -1474,7 +1701,7 @@ export const createShots = (env) => {
       const v = py / (ch - 1);
       for (let px = 0; px < cw; px += 1) {
         const u = px / (cw - 1);
-        const a = Math.round(sampleFloodWaveAlpha(u, v) * 255);
+        const a = Math.round(samplerFn(u, v) * 255);
         const idx = (py * cw + px) * 4;
         data[idx] = 255;
         data[idx + 1] = 255;
@@ -1487,8 +1714,12 @@ export const createShots = (env) => {
   };
   const ensureFloodTexture = () => {
     if (!floodTexture) {
-      floodTexture = createOrganicWaveTexture();
+      floodTexture = createOrganicMaskTexture(sampleFloodWaveAlpha);
       env.upload(floodTexture.source);
+    }
+    if (!floodCrestTexture) {
+      floodCrestTexture = createOrganicMaskTexture(sampleFloodCrestAlpha);
+      env.upload(floodCrestTexture.source);
     }
     return floodTexture;
   };
@@ -1504,22 +1735,23 @@ export const createShots = (env) => {
     if (!floodWave) {
       const tex = ensureFloodTexture();
       const root = new PIXI.Container();
-      // Child order strictly places leading/trailing mist washes UNDER the dense obsidian ink core (`body`),
-      // eliminating any pale/white spot in the middle of the ink tide!
+      // Child order places leading/trailing mist washes under the dense obsidian ink core (`body`),
+      // topped by undulating silver-indigo wave-ridge contour ribbons (`crestLead` / `crestTrail`) so the sumi tide
+      // has organic luminous wave crests instead of a flat dead-black curtain!
       const fringeLead = centered(root, tex);
       const fringeTrail = centered(root, tex);
       const undertow = centered(root, tex);
       const body = centered(root, tex);
+      const crestLead = centered(root, floodCrestTexture);
+      const crestTrail = centered(root, floodCrestTexture);
       env.layers.overlay.addChild(root);
-      floodWave = { root, fringeLead, fringeTrail, undertow, body };
+      floodWave = { root, fringeLead, fringeTrail, undertow, body, crestLead, crestTrail };
     }
-    const { root, fringeLead, fringeTrail, undertow, body } = floodWave;
+    const { root, fringeLead, fringeTrail, undertow, body, crestLead, crestTrail } = floodWave;
     const isIn = t <= flood.t;
     const u = isIn
       ? ((t - (flood.t - FLOOD_IN_SEC)) / FLOOD_IN_SEC) ** 2
       : 1 + easeOutCubic((t - flood.t) / FLOOD_OUT_SEC);
-    // Calibrated overscan travel: undulating wave front visibly surges across the frame in rush-in,
-    // opaque 0x060b16 interior core covers 100% of stage at u = 1, and trailing ink tendrils recede cleanly by u = 2.
     const travel = (u - 1) * diag * 1.54;
     const [dx, dy] = along(flood.angle);
     const coreTint = colors.daylight
@@ -1530,10 +1762,13 @@ export const createShots = (env) => {
       : 0x0a1324;
     const leadEdgeTint = colors.daylight
       ? mixNumber(0xd8c3a2, colors.accentNumber, 0.34)
-      : 0x264268;
+      : 0x355f99;
     const trailEdgeTint = colors.daylight
       ? mixNumber(0xdfd0b6, colors.accentNumber, 0.24)
-      : 0x1b3150;
+      : 0x284978;
+    const crestTint = colors.daylight
+      ? mixNumber(0xc99c62, colors.accentNumber, 0.34)
+      : mixNumber(0x5a84ba, colors.accentNumber, 0.2);
 
     const spanW = diag * 2.38;
     const spanH = diag * 2.48;
@@ -1542,17 +1777,17 @@ export const createShots = (env) => {
     root.position.set(W / 2 + dx * travel, H / 2 + dy * travel);
     root.rotation = flood.angle;
 
-    fringeLead.position.set(diag * 0.135, drift);
+    fringeLead.position.set(diag * 0.14, drift);
     fringeLead.width = spanW;
     fringeLead.height = spanH;
     fringeLead.tint = leadEdgeTint;
-    fringeLead.alpha = colors.daylight ? 0.56 : 0.46;
+    fringeLead.alpha = colors.daylight ? 0.56 : 0.58;
 
-    fringeTrail.position.set(-diag * 0.115, -drift * 0.85);
+    fringeTrail.position.set(-diag * 0.12, -drift * 0.85);
     fringeTrail.width = spanW;
     fringeTrail.height = spanH;
     fringeTrail.tint = trailEdgeTint;
-    fringeTrail.alpha = colors.daylight ? 0.48 : 0.38;
+    fringeTrail.alpha = colors.daylight ? 0.48 : 0.48;
 
     undertow.position.set(diag * 0.055, diag * 0.085 - drift * 0.5);
     undertow.width = spanW * 1.03;
@@ -1565,6 +1800,21 @@ export const createShots = (env) => {
     body.height = spanH;
     body.tint = coreTint;
     body.alpha = 0.996;
+
+    const crestBlend = colors.daylight || colors.transparent ? 'normal' : 'add';
+    crestLead.blendMode = crestBlend;
+    crestLead.position.set(diag * 0.05, drift * 0.6);
+    crestLead.width = spanW;
+    crestLead.height = spanH;
+    crestLead.tint = crestTint;
+    crestLead.alpha = colors.daylight ? 0.22 : 0.24;
+
+    crestTrail.blendMode = crestBlend;
+    crestTrail.position.set(-diag * 0.05, -drift * 0.6);
+    crestTrail.width = spanW;
+    crestTrail.height = spanH;
+    crestTrail.tint = crestTint;
+    crestTrail.alpha = colors.daylight ? 0.18 : 0.2;
   };
 
   /* The light leaving a line's characters, registered with its exact time and places. */
@@ -2197,10 +2447,10 @@ export const createShots = (env) => {
 
   return {
     setPlan(nextPlan, nextAnalysis, nextSong, now = -Infinity) {
-      // Shots already on screen keep their recipe; the ones not yet shown are rebuilt.
+      // Shots already on screen or imminent within 1.2s keep their recipe (zero mid-playback flash); unshown future ones rebuild.
       for (const [key, s] of live) {
         if (key === 'title') continue;
-        if (now < (s.shot?.show ?? s.show)) {
+        if (now + 1.2 < (s.shot?.show ?? s.show)) {
           destroy(s);
           live.delete(key);
         }
@@ -2227,10 +2477,11 @@ export const createShots = (env) => {
 
     beginWarmUp() {
       ensureFloodTexture();
+      const { W, H } = env.metrics();
       warmDummies = blurPool.map((filter, idx) => {
         const sp = new PIXI.Sprite(PIXI.Texture.WHITE);
-        sp.width = 4;
-        sp.height = 4;
+        sp.width = Math.max(64, Math.round(W * (idx === 0 ? 0.74 : 0.48)));
+        sp.height = Math.max(64, Math.round(H * (idx === 0 ? 0.56 : 0.36)));
         sp.position.set(idx * 8, 0);
         sp.alpha = 0.004;
         filter.strength = 2;

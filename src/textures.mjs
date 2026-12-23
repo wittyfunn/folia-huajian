@@ -148,6 +148,74 @@ export const createGrainTexture = () => {
   return new PIXI.Texture({ source });
 };
 
+/**
+ * Pre-baked 128x256 trapezoidal volumetric Tyndall light-blade texture (dithered):
+ * expands cleanly from projector batten (v=0) toward stage floor (v=1) with crisp-yet-feathered
+ * lateral optical falloff and zero radial sausage waist.
+ */
+export const createLightBladeTexture = () => {
+  const w = 128;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const c = canvas.getContext('2d');
+  const image = c.createImageData(w, h);
+  const data = image.data;
+  let seed = 246813579;
+  for (let py = 0; py < h; py += 1) {
+    const v = py / (h - 1);
+    const fanHalf = 0.24 + 0.68 * v;
+    const topIn = v < 0.07 ? (v / 0.07) * (v / 0.07) * (3 - 2 * (v / 0.07)) : 1;
+    const longFade = Math.pow(Math.max(0, 1 - v), 1.18) * topIn;
+    for (let px = 0; px < w; px += 1) {
+      const u = (px / (w - 1)) * 2 - 1;
+      const nu = Math.abs(u) / fanHalf;
+      let lat = 0;
+      if (nu < 1) {
+        const edge = 1 - nu * nu;
+        lat = (Math.exp(-Math.pow(nu / 0.56, 1.48)) * 0.72 + Math.exp(-Math.pow(nu / 0.88, 2.0)) * 0.28) * edge * edge;
+      }
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const dither = ((seed >>> 24) % 5) - 2;
+      const a = Math.max(0, Math.min(255, Math.round(lat * longFade * 255) + (lat * longFade > 0.006 ? dither : 0)));
+      const idx = (py * w + px) * 4;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = a;
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+
+/**
+ * Pre-baked 192x192 cinema 85mm f/1.4 wet rain-window streetlamp out-of-focus bokeh orb texture:
+ * translucent wet interior, gentle optical aberration rim at r~0.74, and wide smooth C2 outer halo.
+ */
+export const createBokehOrbTexture = () => {
+  const size = 192;
+  const canvas = makeCanvas(size, size);
+  const c = canvas.getContext('2d');
+  const g = c.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(255,255,255,0.42)');
+  g.addColorStop(0.54, 'rgba(255,255,255,0.48)');
+  g.addColorStop(0.74, 'rgba(255,255,255,0.74)');
+  g.addColorStop(0.87, 'rgba(255,255,255,0.24)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  c.fillStyle = g;
+  c.fillRect(0, 0, size, size);
+  const image = c.getImageData(0, 0, size, size);
+  let seed = 135792468;
+  for (let i = 3; i < image.data.length; i += 4) {
+    if (image.data[i] > 2) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      image.data[i] = Math.max(0, Math.min(255, image.data[i] + ((seed >>> 24) % 5) - 2));
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+
 /* Packs cells of the given widths into rows no wider than maxRow; returns positions and the sheet size. */
 const pack = (widths, cellH, maxRow) => {
   const spots = [];

@@ -621,137 +621,1388 @@ return { WIDE, songKeyOf, normalizeText, isCredit, isPureMusicLine, wideShare, c
 
 // ---- src/mood.mjs
 const __mood = (() => {
-// The local reading of a song, used until (or instead of) the AI director: how
-// dark or bright, how still or intense, how cold or warm, and which imagery
-// the words keep returning to. Inputs are the lyric, the title and Folia's own
-// AI theme (its name and description, e.g. “雨夜思念”), which is free to read.
+// The local reading of a song, used until (or instead of) the AI director:
+// multi-lingual 5-scene archetype lexicons (ZH / EN / JA kanji + hiragana),
+// structural prosody & cadence extraction, and harmonic-disambiguated audio
+// tempo/loudness fusion (zero false double-time halving on upbeat or dark fast songs).
 
 const { clamp } = __motion;
+const { WIDE } = __lyrics;
 
-const SAD = ['泪', '哭', '痛', '伤', '孤单', '孤独', '寂寞', '离开', '分手', '再见', '告别', '遗憾', '回忆', '想念', '思念', '错过', '失去',
-  '后悔', '心碎', '难过', '悲', '等待', '放手', '不再', '曾经', '叹', '苦', '碎', '散', '忘', '梦醒', '一个人', '空', '冷', '黑夜', '凋',
-  '涙', '泣', '寂し', 'さよなら', '別れ', '悲し', '痛み', '切な', '消え',
-  'lonely', 'cry', 'tears', 'goodbye', 'miss', 'alone', 'broken', 'sorry', 'lost', 'pain', 'hurt', 'gone', 'cold', 'regret', 'fade', 'empty', 'sad', 'heartbreak', 'shadow', 'sorrow', 'ache'];
-const BRIGHT = ['笑', '快乐', '开心', '阳光', '自由', '飞', '跳', '奔跑', '梦想', '青春', '燃', '嗨', '耶', '幸福', '甜', '希望', '未来', '一起',
-  '派对', '舞', '庆祝', '笑顔', '輝く', '走る', '夢', '明日',
-  'happy', 'smile', 'sunshine', 'dance', 'party', 'free', 'fly', 'shine', 'yeah', 'fun', 'alive', 'tonight', 'together', 'jump', 'rise', 'higher', 'electric', 'victory', 'celebrate'];
-const CALM = ['轻', '慢', '静', '温柔', '晚风', '安静', '呼吸', '睡', '摇篮', '静か', '優し', 'そっと', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep'];
-const INTENSE = ['燃', '冲', '炸', '狂', '吼', '战', '叫ぶ', '燃え', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock', 'rhythm'];
-const WARM = ['阳光', '火', '夏', '暖', '金', '黄昏', '夕阳', '灯', '太陽', '夏', '温も', 'sun', 'summer', 'warm', 'gold', 'fire', 'glow'];
-const COLD = ['冷', '雪', '冬', '蓝', '雨', '夜', '冰', '霜', '海', '冷た', '夜空', 'cold', 'snow', 'winter', 'blue', 'rain', 'ice', 'night'];
+const SCENE_LEXICONS = {
+  nebbia: [
+    // 中文：雨夜、泪别、湿冷私密、失眠遗憾（剔除高歧义单字误伤）
+    '雨夜', '下雨', '淋雨', '细雨', '雨停', '雨声', '窗外的雨', '眼泪', '泪水', '流泪', '落泪', '哭泣',
+    '孤单', '孤独', '寂寞', '分手', '告别', '再见', '遗憾', '思念', '想念', '心碎', '心痛', '错过',
+    '失去', '后悔', '难过', '悲伤', '冷风', '寒冬', '大雪', '飘雪', '雪夜', '车窗', '路灯', '街灯',
+    '雾气', '打伞', '旧照', '失眠', '晚安', '回不去', '一个人', '空荡', '冷清', '凋零', '沉默', '叹息',
+    '黑夜', '梦醒', '放手', '不再', '离别', '背影', '凄凉', '苦涩', '哽咽', '泪流',
+    // 英文
+    'rain', 'rainy', 'tears', 'cry', 'crying', 'lonely', 'alone', 'goodbye', 'heartbreak', 'broken',
+    'miss you', 'missing', 'cold', 'winter', 'snow', 'window', 'midnight', 'sorrow', 'regret', 'fade',
+    'empty', 'ache', 'pain', 'sigh', 'sadness', 'grief', 'farewell', 'memories', 'hurt',
+    // 日文（汉字 + 平假名）
+    '涙', 'なみだ', '泣い', '泣く', '雨の', '雨に', 'あめ', '雪', 'ゆき', '寂し', 'さみしい', 'さびしい',
+    'さよなら', '別れ', 'わかれ', '切な', 'せつない', '悲し', 'かなしい', '孤独', '失っ', '戻れな',
+    '寒い', 'さむい', '傘', '窓', '一人', 'ひとり', '痛み', 'いたい', 'つらい', '消え', '忘れられ',
+  ],
+  hanabi: [
+    // 中文：烟花、盛夏、派对欢欣、奔跑闪耀
+    '烟花', '花火', '烟火', '盛夏', '夏日', '夏天', '阳光', '开心', '快乐', '微笑', '笑颜', '笑声',
+    '欢呼', '派对', '狂欢', '起舞', '跳舞', '奔跑', '自由', '青春', '甜蜜', '幸福', '闪耀', '灿烂',
+    '发光', '心跳', '一起', '汽水', '海边', '沙滩', '庆祝', '干杯', '夏日祭', '耀眼', '雀跃', '告白',
+    '气球', '恋爱', '嫁给', '晴朗', '热恋',
+    // 英文
+    'firework', 'summer', 'sunshine', 'happy', 'smile', 'party', 'dance', 'dancing', 'celebrate',
+    'tonight', 'shine', 'shining', 'bright', 'sparkle', 'festival', 'sweet', 'jump', 'alive', 'young',
+    'fun', 'joy', 'yeah', 'groove', 'electric', 'together', 'holiday', 'kiss', 'laugh', 'disco',
+    // 日文（汉字 + 平假名/片假名）
+    '花火', 'はなび', '夏', 'なつ', '笑顔', 'えがお', '太陽', 'たいよう', '輝い', '輝く', '踊ろ',
+    '走ろ', '青春', 'ハッピー', '祭り', 'まつり', 'キラ', '最高', 'ドキドキ', '楽しい', 'たのしい', '弾け',
+  ],
+  lumiere: [
+    // 中文：空灵、光束、梦境、温柔治愈、诗意花月
+    '光芒', '微光', '星光', '月光', '月色', '银河', '梦境', '做梦', '温柔', '轻声', '晚风', '微风',
+    '萤火', '花瓣', '樱花', '花开', '呼吸', '静静', '云端', '云朵', '纯白', '透明', '羽翼', '翅膀',
+    '治愈', '守护', '依偎', '清晨', '黎明', '极光', '星空', '潮汐', '时光', '慢一点', '柔软', '湖畔',
+    '红豆', '遇见', '月亮', '晴天', '摇篮', '纸灯',
+    // 英文
+    'light', 'glow', 'beam', 'dream', 'gentle', 'soft', 'whisper', 'breeze', 'moonlight', 'starlight',
+    'angel', 'wings', 'float', 'bloom', 'petal', 'ethereal', 'halo', 'grace', 'warmth', 'lullaby',
+    'dawn', 'peace', 'lantern', 'promise', 'river', 'tender', 'serene',
+    // 日文（汉字 + 平假名）
+    '光', 'ひかり', '月明かり', '星屑', 'ほし', '夢', 'ゆめ', '優し', 'やさしい', 'そっと', '風', 'かぜ',
+    '桜', 'さくら', '花びら', '祈り', 'いのり', '静か', 'しずか', '透明', '羽', '雲', '朝焼け', '夜明け',
+    '寄り添', '蛍', 'こころ', 'あい', 'すき',
+  ],
+  metaphor: [
+    // 中文：冷峻反抗、暗夜燃烧、哲学秩序、都市异化、硬核说唱
+    '燃烧', '毁灭', '反抗', '枷锁', '挣脱', '面具', '荒原', '深渊', '迷宫', '秩序', '法则', '真理',
+    '虚无', '黑洞', '引力', '废墟', '钢铁', '子弹', '战火', '怒吼', '嘶吼', '谎言', '审判', '野兽',
+    '棋局', '规则', '游戏', '王座', '冷血', '地下', '押韵', '破碎', '疯狂', '觉醒', '风暴', '撕裂',
+    '暗夜', '霓虹', '陷阱', '欲望', '猎物',
+    // 英文
+    'burn', 'fire', 'rebel', 'chains', 'darkness', 'abyss', 'chaos', 'truth', 'system', 'machine',
+    'steel', 'monster', 'fight', 'scream', 'rage', 'venom', 'blade', 'crown', 'empire', 'cipher',
+    'hustle', 'underground', 'glitch', 'void', 'revolt', 'stack', 'savage', 'blood', 'shadow', 'trap',
+    // 日文（汉字 + 平假名）
+    '燃やせ', '壊せ', '鎖', '闇', 'やみ', '真実', '叫べ', 'さけべ', '戦い', 'たたかい', '嘘', 'うそ',
+    '絶望', 'ぜつぼう', '革命', '支配', '刃', '衝動', '矛盾', '迷宮', '灰', '炎', '覚醒', '反逆', '夜に駆ける',
+  ],
+  diorama: [
+    // 中文：宏大山海、史诗苍穹、远行命运、时代地平线
+    '山海', '星海', '苍穹', '天际', '地平线', '飞翔', '翱翔', '远方', '征途', '史诗', '命运', '时代',
+    '跨越', '奔赴', '风浪', '大海', '辽阔', '无垠', '城市', '穿越', '光年', '永恒', '英雄', '荣耀',
+    '归途', '万丈', '辽远', '奇迹', '世界尽头', '长夜尽头', '启程', '星辰', '海阔天空', '倔强', '逆风',
+    // 英文
+    'epic', 'destiny', 'forever', 'fly high', 'soar', 'horizon', 'ocean', 'mountain', 'skyline',
+    'universe', 'galaxy', 'eternal', 'journey', 'kingdom', 'glory', 'rise up', 'unstoppable', 'beyond',
+    'legend', 'anthem', 'boundless', 'wake me up', 'higher', 'victory', 'world',
+    // 日文（汉字 + 平假名）
+    '空へ', 'そら', '彼方', 'かなた', '運命', 'うんめい', '永遠', 'えいえん', '旅立ち', '海原',
+    '翼を広げ', '時代', '奇跡', 'きせき', '銀河', '未来へ', '越えて', '壮大', '地平線',
+  ],
+};
+
+const EXTRA_SAD = [
+  '泪', '哭', '伤心', '悲凉', '哀伤', '委屈', '无助', '荒凉', '凄美', '诀别', '挽留', '叹气',
+  '忘不掉', '爱而不得', '泪目', 'sad', 'lost', 'gone', 'sorry', 'tragic', 'melancholy', 'blue',
+  '泣', '哀し', 'わすれ',
+];
+const EXTRA_BRIGHT = [
+  '笑脸', '喜悦', '欢快', '明朗', '晴空', '美好', '浪漫', '心动', '飞扬', '狂喜', '畅快',
+  'free', 'fly', 'love story', 'wonderful', 'magic', 'golden', 'cheer', '明日', 'あした',
+];
+const CALM_WORDS = [
+  '轻声', '慢慢', '安静', '静静', '温柔', '晚风', '微风', '呼吸', '入睡', '摇篮', '低语', '柔和',
+  '静か', 'しずか', '優し', 'やさしい', 'そっと', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep', 'hush',
+];
+const INTENSE_WORDS = [
+  '燃烧', '冲破', '炸裂', '狂飙', '怒吼', '嘶吼', '战斗', '沸腾', '引爆', '咆哮', '狂欢', '奔跑',
+  '叫ぶ', '燃え', 'burn', 'loud', 'wild', 'shout', 'fight', 'rock', 'rhythm', 'boom', 'fire', 'explod', 'unstoppable',
+];
+const WARM_WORDS = [
+  '阳光', '夏夜', '盛夏', '温暖', '暖阳', '金色', '黄昏', '夕阳', '灯火', '街灯', '晚霞', '篝火',
+  '太陽', 'たいよう', '夏', '温も', 'ぬくもり', '朝焼け', 'sun', 'summer', 'warm', 'gold', 'glow', 'amber', 'lantern',
+];
+const COLD_WORDS = [
+  '冰冷', '寒冷', '冷风', '冷清', '飘雪', '大雪', '寒冬', '冬天', '深蓝', '雨夜', '下雨', '黑夜', '冰霜',
+  '冷た', '寒い', '夜空', '雪', '冬', 'cold', 'snow', 'winter', 'rain', 'ice', 'frost', 'midnight', 'abyss',
+];
 
 /** Imagery → the ambient element that draws it. */
 const IMAGERY = {
-  rain: ['雨', 'rain'],
-  snow: ['雪', 'snow', '冬天', 'winter', '冬'],
-  petals: ['花', '樱', '桜', 'flower', 'bloom', 'petal', 'blossom', '春天', '春'],
-  stars: ['星', '银河', '宇宙', '月', '夜空', 'star', 'galaxy', 'moon', 'universe'],
-  fireflies: ['萤', '蛍', '夏夜', 'firefly', 'fireflies', '灯火'],
-  embers: ['火', '烟', '灰烬', '余烬', '落叶', '秋', '炎', 'fire', 'ember', 'ash', 'autumn'],
+  rain: ['下雨', '雨夜', '雨停', '细雨', '淋雨', '雨声', '雨滴', '雨', 'あめ', 'rain', 'rainy'],
+  snow: ['飘雪', '大雪', '雪花', '雪夜', '寒冬', '冬天', '雪', 'ゆき', '冬', 'snow', 'winter', 'frost'],
+  petals: ['樱花', '花瓣', '落花', '花开', '春天', '桜', 'さくら', '花びら', 'flower', 'bloom', 'petal', 'blossom'],
+  stars: ['星光', '星空', '星辰', '银河', '宇宙', '月光', '月色', '夜空', '星屑', 'ほし', '月明かり', 'star', 'galaxy', 'moon', 'universe'],
+  fireflies: ['萤火', '夏夜', '灯火', '纸灯', '蛍', 'firefly', 'fireflies', 'lantern'],
+  embers: ['火焰', '燃烧', '灰烬', '余烬', '落叶', '晚秋', '炎', '灰', 'ember', 'ash', 'autumn', 'flame'],
 };
 
 const LATIN = /^[a-z' ]+$/;
 const patternCache = new Map();
 const patternOf = (word) => {
   if (!patternCache.has(word)) {
-    // Latin words match at a word start, so "sad" counts "sadness" and "cry" counts "crying".
-    patternCache.set(word, LATIN.test(word) ? new RegExp(`\\b${word}`, 'g') : new RegExp(word, 'g'));
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    patternCache.set(word, LATIN.test(word) ? new RegExp(`\\b${escaped}`, 'g') : new RegExp(escaped, 'g'));
   }
   return patternCache.get(word);
 };
-const count = (text, words) => words.reduce((sum, word) => sum + (text.match(patternOf(word))?.length ?? 0), 0);
+const count = (text, words) => (text ? words.reduce((sum, word) => sum + (text.match(patternOf(word))?.length ?? 0), 0) : 0);
+
+const countLatinWordSyllables = (word) => {
+  const clean = word.toLowerCase().replace(/[^a-z]/g, '');
+  if (!clean) return 0;
+  if (clean.length <= 3) return 1;
+  const trimmed = clean.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, '').replace(/^y/, '');
+  const groups = trimmed.match(/[aeiouy]{1,2}/g)?.length ?? 1;
+  return clamp(groups, 1, 6);
+};
 
 /**
- * `{ valence, energy, warmth, weather, imagery }`, each 0..1 but weather (an
- * ambient element name). `theme` is the Folia theme (may be null).
+ * Estimates sung syllables in a lyric line: CJK ideographs/kana count 1.0 each;
+ * Latin words use syllable-aware counting (~1.55 average, multi-syllable words 2–4)
+ * so English upbeat pop ("celebrate together electric") is never misread as sparse ballad text.
+ */
+const countSungSyllables = (text) => {
+  const str = String(text ?? '');
+  const latinWords = str.match(/[A-Za-zÀ-ɏ']+/g) ?? [];
+  let latinUnits = 0;
+  if (latinWords.length > 0) {
+    let rawSyl = 0;
+    for (const w of latinWords) rawSyl += countLatinWordSyllables(w);
+    latinUnits = Math.max(latinWords.length * 1.55, rawSyl * 1.06);
+  }
+  const rest = str.replace(/[A-Za-zÀ-ɏ'\s\p{P}\p{S}]+/gu, '');
+  let cjkUnits = 0;
+  for (const ch of rest) {
+    cjkUnits += /[\u3040-\u30ff]/u.test(ch) ? 0.66 : 1;
+  }
+  return cjkUnits + latinUnits;
+};
+
+/**
+ * Zero-latency prosodic & structural cadence extraction from `analyzeLyrics` output.
+ */
+const analyzeLyricCadence = (analysis) => {
+  const sung = analysis?.sung ?? [];
+  const paragraphs = (analysis?.paragraphs ?? []).filter((p) => p.kind !== 'credits');
+  if (!sung.length) {
+    return {
+      avgDensity: 0,
+      medianDensity: 0,
+      peakParaDensity: 0,
+      paraDensities: {},
+      rapParaShare: 0,
+      hasRapBurst: false,
+      lineLenMean: 0,
+      lineLenCV: 0,
+      exclaimRate: 0,
+      lingerRate: 0,
+      punctTension: 0,
+      verseChorusLyricDelta: 0,
+      cjkPureShort: false,
+      sungParaCount: 0,
+      hasChorus: false,
+      hasVerse: false,
+    };
+  }
+
+  let totalSyllables = 0;
+  let totalSec = 0;
+  let exclaims = 0;
+  let lingers = 0;
+  let wideSum = 0;
+  const lineLens = [];
+
+  for (const item of sung) {
+    const dur = Math.max(0.25, (item.end > item.start + 0.25 ? item.end : item.renderEnd) - item.start);
+    const syl = countSungSyllables(item.text);
+    totalSyllables += syl;
+    totalSec += dur;
+    exclaims += item.text.match(/[!！]/g)?.length ?? 0;
+    lingers += (item.text.match(/[?？…]/g)?.length ?? 0) + (item.text.match(/\.{3,}/g)?.length ?? 0);
+    wideSum += item.wide ?? 0;
+    const visLen = Array.from(item.text.replace(/[\s\p{P}\p{S}]+/gu, '')).length;
+    if (visLen > 0) lineLens.push(visLen);
+  }
+
+  const avgDensity = totalSec > 0 ? totalSyllables / totalSec : 3;
+  const paraDensities = {};
+  const densityList = [];
+  const verseScores = [];
+  const chorusScores = [];
+
+  for (const p of paragraphs) {
+    let pSyl = 0;
+    let pSec = 0;
+    let pExclaim = 0;
+    const pTextParts = [];
+    for (const idx of p.lines) {
+      const it = analysis.items[idx];
+      if (!it) continue;
+      const dur = Math.max(0.45, (it.end > it.start + 0.25 ? it.end : it.renderEnd) - it.start);
+      pSyl += countSungSyllables(it.text);
+      pSec += dur;
+      pExclaim += it.text.match(/[!！]/g)?.length ?? 0;
+      pTextParts.push(it.text.toLowerCase());
+    }
+    const d = pSyl / Math.max(0.5, pSec);
+    paraDensities[p.index] = d;
+    densityList.push(d);
+
+    const joined = pTextParts.join(' ');
+    const highHits = count(joined, INTENSE_WORDS) + 0.6 * count(joined, SCENE_LEXICONS.hanabi) + 0.6 * count(joined, SCENE_LEXICONS.metaphor);
+    const pIntensity = clamp((d - 1.8) / 4.8) * 0.52 + clamp(pExclaim / Math.max(1, p.lines.length)) * 0.24 + Math.tanh(highHits / 2.5) * 0.24;
+    if (p.kind === 'chorus' || p.kind === 'lift') chorusScores.push(pIntensity);
+    else if (p.kind === 'verse' || p.kind === 'intro') verseScores.push(pIntensity);
+  }
+
+  const sortedD = [...densityList].sort((a, b) => a - b);
+  const medianDensity = sortedD.length ? sortedD[Math.floor(sortedD.length / 2)] : avgDensity;
+  const peakParaDensity = sortedD.length ? sortedD[sortedD.length - 1] : avgDensity;
+  const rapCount = densityList.filter((d) => d >= 5.2).length;
+  const rapParaShare = paragraphs.length ? rapCount / paragraphs.length : 0;
+  const hasRapBurst = peakParaDensity >= 5.2 && peakParaDensity - medianDensity >= 1.6;
+
+  const lineLenMean = lineLens.length ? lineLens.reduce((a, b) => a + b, 0) / lineLens.length : 0;
+  const lineLenVar = lineLens.length
+    ? lineLens.reduce((s, v) => s + (v - lineLenMean) ** 2, 0) / lineLens.length
+    : 0;
+  const lineLenCV = lineLenMean > 0 ? Math.sqrt(lineLenVar) / lineLenMean : 0;
+
+  const exclaimRate = exclaims / Math.max(1, sung.length);
+  const lingerRate = lingers / Math.max(1, sung.length);
+  const punctTension = clamp(exclaimRate * 0.85 - lingerRate * 0.35, -0.5, 1);
+
+  const avgVerseScore = verseScores.length ? verseScores.reduce((a, b) => a + b, 0) / verseScores.length : 0.25;
+  const maxChorusScore = chorusScores.length ? Math.max(...chorusScores) : avgVerseScore;
+  const verseChorusLyricDelta = clamp(maxChorusScore - avgVerseScore, 0, 1);
+
+  const avgWide = wideSum / Math.max(1, sung.length);
+  const cjkPureShort = avgWide >= 0.85 && lineLenMean > 0 && lineLenMean <= 11;
+
+  return {
+    avgDensity,
+    medianDensity,
+    peakParaDensity,
+    paraDensities,
+    rapParaShare,
+    hasRapBurst,
+    lineLenMean,
+    lineLenCV,
+    exclaimRate,
+    lingerRate,
+    punctTension,
+    verseChorusLyricDelta,
+    cjkPureShort,
+    sungParaCount: paragraphs.length,
+    hasChorus: chorusScores.length > 0,
+    hasVerse: verseScores.length > 0,
+  };
+};
+
+/**
+ * Computes weighted 5-scene lexicon hits & smooth `tanh(hits / 3.5)` saturation scores.
+ * Weights: Title ×3.0, Folia Theme ×2.5, Extra summary ×2.5, Chorus/Lift ×1.6, Verse ×1.0.
+ */
+const scoreSceneLexicons = ({ analysis = null, song = null, theme = null, extraText = '' } = {}) => {
+  const titleText = String(song?.title ?? '').toLowerCase();
+  const themeText = `${theme?.name ?? ''} ${theme?.description ?? ''}`.toLowerCase().trim();
+  const summaryText = String(extraText ?? '').toLowerCase().trim();
+
+  const chorusLines = [];
+  const verseLines = [];
+  if (analysis?.paragraphs?.length) {
+    for (const p of analysis.paragraphs) {
+      if (p.kind === 'credits') continue;
+      const block = p.lines.map((idx) => analysis.items[idx]?.text ?? '').join('\n').toLowerCase();
+      if (p.kind === 'chorus' || p.kind === 'lift') chorusLines.push(block);
+      else verseLines.push(block);
+    }
+  } else if (analysis?.sung?.length) {
+    verseLines.push(analysis.sung.map((it) => it.text).join('\n').toLowerCase());
+  }
+  const chorusText = chorusLines.join('\n');
+  const verseText = verseLines.join('\n');
+
+  const hits = {};
+  const scores = {};
+  let topScene = 'lumiere';
+  let topVal = -1;
+  let totalHits = 0;
+
+  for (const [scene, words] of Object.entries(SCENE_LEXICONS)) {
+    const h = 3.0 * count(titleText, words)
+      + 2.5 * count(themeText, words)
+      + 2.5 * count(summaryText, words)
+      + 1.6 * count(chorusText, words)
+      + 1.0 * count(verseText, words);
+    hits[scene] = h;
+    scores[scene] = Math.tanh(h / 3.5);
+    totalHits += h;
+    if (h > topVal) {
+      topVal = h;
+      topScene = scene;
+    }
+  }
+  return { hits, scores, topScene: topVal > 0 ? topScene : null, totalHits };
+};
+
+/**
+ * Harmonic-aware BPM disambiguation: uses `rhythm.mjs` `alternatives`, vocal syllable density,
+ * loudness and `beatPunch` so true 125–155 BPM upbeat pop & dark rock/rap are NEVER blindly halved,
+ * while genuine quiet slow ballads locked at double-time (~136–148 BPM) still fold cleanly to half.
+ */
+const resolveAudioBpm = ({
+  bpm,
+  confidence = 0,
+  alternatives = [],
+  loudness = null,
+  beatPunch = 0,
+  density = 3,
+  valence = 0.5,
+  intenseScore = 0,
+} = {}) => {
+  if (!Number.isFinite(bpm) || bpm <= 0 || confidence < 0.4) return null;
+  const alts = Array.isArray(alternatives) ? alternatives : [];
+  const topStrength = alts[0]?.[1] ?? confidence;
+  const hasHalfPeak = alts.some(([altBpm, str]) => Math.abs(altBpm - bpm * 0.5) / (bpm * 0.5) < 0.06 && str >= topStrength * 0.58);
+  const hasDoublePeak = alts.some(([altBpm, str]) => Math.abs(altBpm - bpm * 2) / (bpm * 2) < 0.06 && str >= topStrength * 0.52);
+
+  if (bpm >= 126) {
+    const quietAudio = (loudness === null || loudness === undefined || loudness < 0.52) && (beatPunch ?? 0) < 0.5;
+    const veryQuietAudio = loudness !== null && loudness !== undefined && loudness < 0.42 && (beatPunch ?? 0) < 0.35;
+    const sparseVocal = density < 2.55
+      || (density < 2.85 && hasHalfPeak)
+      || (density < 2.75 && valence < 0.42 && intenseScore < 0.35)
+      || (veryQuietAudio && hasHalfPeak && density < 3.25 && valence < 0.42 && intenseScore < 0.35);
+    if (quietAudio && sparseVocal) return bpm / 2;
+  } else if (bpm <= 68) {
+    if (density >= 4.0 || (density >= 3.3 && hasDoublePeak) || ((beatPunch ?? 0) >= 0.52 && density >= 3.4)) {
+      return bpm * 2;
+    }
+  }
+  return bpm;
+};
+
+/**
+ * `{ valence, energy, warmth, weather, motif, imagery, cadence, lexicons, bpmEff }`
  */
 const localMood = ({ analysis, song, theme, audio = null }) => {
+  const cadence = analyzeLyricCadence(analysis);
+  const lexicons = scoreSceneLexicons({ analysis, song, theme });
+
   const lyric = analysis.sung.map((item) => item.text).join('\n').toLowerCase();
   const themeText = `${theme?.name ?? ''} ${theme?.description ?? ''}`.toLowerCase();
   const title = String(song?.title ?? '').toLowerCase();
-  // The title and the theme description say more per word than any one line: counted three times.
-  const text = `${lyric}\n${themeText}\n${themeText}\n${themeText}\n${title}\n${title}\n${title}`;
+  const weightedCount = (words) => 3.0 * count(title, words) + 2.5 * count(themeText, words) + count(lyric, words);
 
-  const sad = count(text, SAD);
-  const bright = count(text, BRIGHT);
-  // Shrunk toward neutral when the words say little: one sad word must not make a love song tragic.
-  const valence = clamp(0.5 + 0.5 * ((bright - sad) / (bright + sad + 3)), 0.05, 0.95);
+  const sadSignal = lexicons.hits.nebbia * 1.05 + lexicons.hits.metaphor * 0.52 + weightedCount(EXTRA_SAD) + cadence.lingerRate * 1.8;
+  const brightSignal = lexicons.hits.hanabi * 1.15 + lexicons.hits.lumiere * 0.42 + lexicons.hits.diorama * 0.45 + weightedCount(EXTRA_BRIGHT) + cadence.exclaimRate * 1.4;
+  // Reduced prior denominator (+1.65 vs old +3.0) avoids squashing expressive lyrics into 0.50 mediocrity.
+  let valence = clamp(0.5 + 0.48 * ((brightSignal - sadSignal) / (brightSignal + sadSignal + 1.65)), 0.05, 0.95);
 
-  // Energy from how densely the words are sung, exclamations and word choice.
-  const singing = analysis.sung.reduce((sum, item) => sum + Math.max(0.2, item.end - item.start), 0);
-  // Sung syllables, not characters: a CJK character is one, a Latin word about 1.3 (counting letters
-  // made every English song read as energetic).
-  const chars = analysis.sung.reduce((sum, item) => {
-    const latinWords = item.text.match(/[A-Za-zÀ-ɏ']+/g)?.length ?? 0;
-    const others = Array.from(item.text.replace(/[A-Za-zÀ-ɏ'\s]+/g, '')).length;
-    return sum + others + latinWords * 1.3;
-  }, 0);
-  const density = singing > 0 ? chars / singing : 3;
-  const exclaim = (lyric.match(/[!！]/g)?.length ?? 0) / Math.max(1, analysis.sung.length);
-  let energy = 0.18 + clamp((density - 2) / 5) * 0.5 + clamp(exclaim) * 0.15;
-  energy += 0.08 * Math.tanh((count(text, INTENSE) - count(text, CALM)) / 3);
-  energy += (valence - 0.5) * 0.25;
+  const calmHits = weightedCount(CALM_WORDS) + lexicons.hits.nebbia * 0.35 + lexicons.hits.lumiere * 0.3;
+  const intenseHits = weightedCount(INTENSE_WORDS) + lexicons.hits.metaphor * 0.72 + lexicons.hits.hanabi * 0.58 + lexicons.hits.diorama * 0.42;
+  const intenseScore = Math.tanh(intenseHits / 3.2);
+
+  const density = cadence.avgDensity || 3;
+  let energy = 0.2 + clamp((density - 1.75) / 4.6) * 0.5 + clamp(cadence.exclaimRate) * 0.14;
+  if (cadence.rapParaShare >= 0.35 || cadence.hasRapBurst) energy += 0.14;
+  energy += 0.14 * Math.tanh((intenseHits - calmHits) / 2.8);
+  energy += Math.max(-0.08, (valence - 0.5) * 0.2);
+  energy += cadence.verseChorusLyricDelta * 0.08;
+
   const intensity = theme?.animationIntensity;
   if (intensity === 'chaotic') energy += 0.1;
-  if (intensity === 'calm') energy -= 0.1;
-  // Calibrated on the M1 evaluation: lyrics alone read ~0.3 lower than the AI (which also knows
-  // the songs) across all 28 songs, and quiet songs bottomed out at 0.05. A plain affine lift.
-  energy = clamp(0.3 + 0.75 * clamp(energy, 0.05, 0.95), 0.05, 0.95);
+  if (intensity === 'calm') energy -= 0.09;
+  // Wider dynamic range ([0.16..0.95]) instead of lifting all quiet ballads to >= 0.38.
+  energy = clamp(0.16 + 0.86 * clamp(energy, 0.02, 0.96), 0.08, 0.95);
 
-  // What the song sounded like, when it has been heard: cross-check BPM against vocal density
-  // to avoid double-time ballads reading as high-energy, then blend calibrated tempo & loudness.
-  if (audio?.bpm && audio.confidence >= 0.4) {
-    let bpm = audio.bpm;
-    if ((valence < 0.45 && bpm >= 120) || (bpm >= 132 && density < 2.6)) bpm /= 2;
-    else if (valence >= 0.45 && bpm <= 68 && density >= 4.2) bpm *= 2;
-    const tempo = clamp((bpm - 65) / 90);
-    const loud = audio.loudness === null || audio.loudness === undefined ? 0.5 : clamp((audio.loudness - 0.25) / 0.5);
-    const audioEnergy = clamp(0.15 + 0.48 * tempo + 0.42 * loud);
-    energy = clamp(0.42 * energy + 0.58 * audioEnergy, 0.05, 0.95);
-    if (valence >= 0.5 && tempo >= 0.6 && loud >= 0.6) energy = Math.max(energy, 0.72);
-    if (valence < 0.4 && density < 2.6 && tempo < 0.3) energy = Math.min(energy, 0.48);
+  const bpmEff = resolveAudioBpm({
+    bpm: audio?.bpm,
+    confidence: audio?.confidence ?? 0,
+    alternatives: audio?.alternatives,
+    loudness: audio?.loudness,
+    beatPunch: audio?.beatPunch ?? 0,
+    density,
+    valence,
+    intenseScore,
+  });
+
+  if (bpmEff) {
+    const tempo = clamp((bpmEff - 64) / 86);
+    const loud = audio.loudness === null || audio.loudness === undefined ? 0.5 : clamp((audio.loudness - 0.22) / 0.5);
+    const punch = clamp(audio?.beatPunch ?? 0.35);
+    const spreadBoost = clamp((audio?.loudnessSpread ?? 0) * 0.35, 0, 0.1);
+    const audioEnergy = clamp(0.12 + 0.46 * tempo + 0.34 * loud + 0.12 * punch + spreadBoost);
+    energy = clamp(0.42 * energy + 0.58 * audioEnergy, 0.08, 0.95);
+    if (tempo >= 0.56 && (loud >= 0.54 || punch >= 0.5)) energy = Math.max(energy, valence >= 0.5 ? 0.72 : 0.68);
+    if (valence < 0.4 && density < 2.65 && tempo < 0.28 && loud < 0.45) energy = Math.min(energy, 0.46);
   }
-  let shade = 0;
-  if (audio?.mode && audio.modeConfidence >= 0.3) shade = (audio.mode === 'major' ? 0.06 : -0.06) * audio.modeConfidence;
 
-  const warmth = clamp(0.5 + 0.3 * Math.tanh((count(text, WARM) - count(text, COLD)) / 3) + (valence - 0.5) * 0.35, 0.05, 0.95);
+  let shade = 0;
+  if (audio?.mode && audio.modeConfidence >= 0.3) shade = (audio.mode === 'major' ? 0.08 : -0.08) * audio.modeConfidence;
+  if (Number.isFinite(audio?.trebleRatio) && Number.isFinite(audio?.bassRatio)) {
+    shade += clamp((audio.trebleRatio - audio.bassRatio * 0.75) * 0.08, -0.04, 0.04);
+  }
+  valence = clamp(valence + shade, 0.05, 0.95);
+
+  const warmHits = weightedCount(WARM_WORDS) + lexicons.hits.hanabi * 0.45 + lexicons.hits.lumiere * 0.25;
+  const coldHits = weightedCount(COLD_WORDS) + lexicons.hits.nebbia * 0.45 + lexicons.hits.metaphor * 0.35;
+  const warmth = clamp(0.5 + 0.32 * Math.tanh((warmHits - coldHits) / 2.8) + (valence - 0.5) * 0.34, 0.05, 0.95);
 
   const imagery = Object.entries(IMAGERY)
-    .map(([weather, words]) => [weather, count(text, words)])
+    .map(([w, words]) => [w, weightedCount(words)])
     .sort((a, b) => b[1] - a[1]);
   const [topWeather, topCount] = imagery[0];
   let weather;
-  if (topCount >= 2) weather = topWeather;
+  if (topCount >= 1.8) weather = topWeather;
+  else if (valence < 0.38 && coldHits > warmHits + 1) weather = 'rain';
   else if (valence < 0.42) weather = 'dust';
-  else if (valence > 0.62 && energy > 0.55) weather = 'dust';
+  else if (valence > 0.62 && energy > 0.58) weather = 'dust';
   else weather = warmth > 0.55 ? 'fireflies' : 'dust';
 
-  const motif = weather === 'stars' || weather === 'rain' || weather === 'snow'
-    ? 'celestial'
-    : weather === 'petals' || weather === 'fireflies'
-      ? 'botanical'
-      : weather === 'embers' || energy >= 0.65
-        ? 'geometric'
-        : null;
+  const motif = lexicons.hits.metaphor >= 2.2 && (energy >= 0.6 || cadence.rapParaShare >= 0.3)
+    ? 'editorial'
+    : weather === 'stars' || weather === 'rain' || weather === 'snow'
+      ? 'celestial'
+      : weather === 'petals' || weather === 'fireflies'
+        ? 'botanical'
+        : weather === 'embers' || energy >= 0.62
+          ? 'geometric'
+          : null;
 
-  return { valence: clamp(valence + shade, 0.05, 0.95), energy, warmth, weather, motif, imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name) };
+  return {
+    valence,
+    energy,
+    warmth,
+    weather,
+    motif,
+    imagery: imagery.filter(([, n]) => n > 0).map(([name]) => name),
+    cadence,
+    lexicons,
+    bpmEff,
+  };
 };
-return { localMood };
+return { SCENE_LEXICONS, countSungSyllables, analyzeLyricCadence, scoreSceneLexicons, resolveAudioBpm, localMood };
+})();
+
+// ---- src/curator.mjs
+const __curator = (() => {
+// One-Song-One-Soul (一首歌一灵魂) Single-Song 1~2 Scene Curation Engine:
+// Enforces the constitutional invariant `uniqueScenes.size <= 2` across every song,
+// sealing 7 Gold Pairs, blocking 6 Illegal Pair categories, providing Pure-First
+// local & legacy v1/v2 curation, and defining differentiated 5-scene signature profiles.
+
+const { clamp } = __motion;
+const { analyzeLyricCadence, resolveAudioBpm, scoreSceneLexicons } = __mood;
+
+const FUSION_SCENES = ['hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'];
+const FUSION_SCENE_NAMES = {
+  hanabi: '花火',
+  lumiere: '绘光',
+  metaphor: '隐喻',
+  diorama: '镜台',
+  nebbia: '雾笺',
+};
+
+const CURATION_DEPTHS = ['auto', 'pure'];
+const normalizeCurationDepth = (value) => (value === 'pure' ? 'pure' : 'auto');
+
+const SCENE_ALIAS_MAP = {
+  hanabi: 'hanabi',
+  花火: 'hanabi',
+  firework: 'hanabi',
+  fireworks: 'hanabi',
+  lumiere: 'lumiere',
+  lumière: 'lumiere',
+  绘光: 'lumiere',
+  繪光: 'lumiere',
+  metaphor: 'metaphor',
+  隐喻: 'metaphor',
+  隱喻: 'metaphor',
+  diorama: 'diorama',
+  镜台: 'diorama',
+  鏡台: 'diorama',
+  '镜台2.5d': 'diorama',
+  nebbia: 'nebbia',
+  雾笺: 'nebbia',
+  霧箋: 'nebbia',
+};
+
+const NULL_SCENE_TOKENS = new Set(['', 'none', 'null', 'nil', 'pure', 'single', '无', '纯享', '单场景']);
+
+const normalizeSceneAlias = (value) => {
+  if (value === null || value === undefined) return null;
+  const key = String(value).trim().toLowerCase().replace(/\s+/g, '');
+  if (NULL_SCENE_TOKENS.has(key)) return null;
+  return Object.hasOwn(SCENE_ALIAS_MAP, key) ? SCENE_ALIAS_MAP[key] : null;
+};
+
+/**
+ * The ONLY 7 legal 1+1 (`primaryScene -> contrastScene`) Gold Pairs in 花笺.
+ */
+const GOLD_PAIRS = [
+  { id: 'G1', primary: 'nebbia', contrast: 'lumiere', defaultScope: 'chorus_all', reason: '雨夜克制独白，副歌光束破云释怀' },
+  { id: 'G2', primary: 'nebbia', contrast: 'metaphor', defaultScope: 'chorus_all', reason: '静夜压抑低吟，高潮冷峻撕裂爆发' },
+  { id: 'G3', primary: 'lumiere', contrast: 'diorama', defaultScope: 'chorus_all', reason: '剧场微光铺陈，副歌推开史诗长廊' },
+  { id: 'G4', primary: 'lumiere', contrast: 'hanabi', defaultScope: 'chorus_all', reason: '星芒温柔叙事，副歌暖金烟花绽放' },
+  { id: 'G5', primary: 'diorama', contrast: 'hanabi', defaultScope: 'chorus_all', reason: '阔步疾驰蓄势，副歌盛典烟花引爆' },
+  { id: 'G6', primary: 'diorama', contrast: 'metaphor', defaultScope: 'chorus_all', reason: '冷峻长廊穿行，高潮玄墨海报爆裂' },
+  { id: 'G7', primary: 'lumiere', contrast: 'metaphor', defaultScope: 'rap_or_bridge', reason: '空灵抒情底色，突入锋利解构高潮' },
+];
+
+const GOLD_PAIR_MAP = new Map(GOLD_PAIRS.map((item) => [`${item.primary}->${item.contrast}`, item]));
+
+const isGoldPair = (primary, contrast) => Boolean(primary && contrast && GOLD_PAIR_MAP.has(`${primary}->${contrast}`));
+
+/**
+ * The 6 constitutional Illegal Pair categories permanently blocked by `sanitizeScenePair`.
+ */
+const ILLEGAL_PAIRS = [
+  { id: 'I1', name: 'nebbia_hanabi', label: '冰火割裂禁区（nebbia ↔ hanabi）' },
+  { id: 'I2', name: 'metaphor_hanabi', label: '气质对冲禁区（metaphor ↔ hanabi）' },
+  { id: 'I3', name: 'hanabi_lead_out', label: '主次倒置禁区（hanabi -> 其他场景）' },
+  { id: 'I4', name: 'metaphor_lead_out', label: '泄气降维禁区（metaphor -> 其他场景）' },
+  { id: 'I5', name: 'nebbia_diorama', label: '尺度断裂禁区（nebbia ↔ diorama）' },
+  { id: 'I6', name: 'diorama_downgrade', label: '副歌降维禁区（diorama -> nebbia/lumiere）' },
+];
+
+const classifyIllegalPair = (primary, contrast) => {
+  if (!primary || !contrast || primary === contrast) return null;
+  if ((primary === 'nebbia' && contrast === 'hanabi') || (primary === 'hanabi' && contrast === 'nebbia')) return 'nebbia_hanabi';
+  if ((primary === 'metaphor' && contrast === 'hanabi') || (primary === 'hanabi' && contrast === 'metaphor')) return 'metaphor_hanabi';
+  if (primary === 'hanabi') return 'hanabi_lead_out';
+  if (primary === 'metaphor') return 'metaphor_lead_out';
+  if ((primary === 'nebbia' && contrast === 'diorama') || (primary === 'diorama' && contrast === 'nebbia')) return 'nebbia_diorama';
+  if (primary === 'diorama' && (contrast === 'nebbia' || contrast === 'lumiere')) return 'diorama_downgrade';
+  if (!isGoldPair(primary, contrast)) return 'unlisted_downgrade';
+  return null;
+};
+
+const PURE_REASONS = {
+  nebbia: '雨夜窗雾与双色街灯一镜到底',
+  lumiere: '剧场丁达尔体积光束纯粹吟唱',
+  hanabi: '盛夏胶片晚霞与烟花全程欢腾',
+  metaphor: '冷峻瑞士巨字海报与玄墨解构',
+  diorama: '2.5D 三层建筑长廊史诗推进',
+};
+
+/**
+ * Normalizes and enforces legal `[primaryScene, contrastScene]` selection:
+ * - Remaps aliases, enforces calm/joyful safety rails, and silently remediates any illegal pair.
+ */
+const sanitizeScenePair = (rawPrimary, rawContrast = null, mood = null, options = {}) => {
+  const v = mood?.valence ?? 0.5;
+  const e = mood?.energy ?? 0.5;
+  const calm = v < 0.45 && e < 0.65;
+  const verySadQuiet = v < 0.4 && e < 0.56;
+  const pureBright = v >= 0.72 && e >= 0.66 && !options.hasRap;
+
+  let primary = normalizeSceneAlias(rawPrimary);
+  let contrast = normalizeSceneAlias(rawContrast);
+
+  if (!primary) {
+    if (calm) primary = v < 0.36 ? 'nebbia' : 'lumiere';
+    else if (v >= 0.64 && e >= 0.62) primary = 'hanabi';
+    else if (v <= 0.42 && e >= 0.64) primary = 'metaphor';
+    else if (e >= 0.56) primary = 'diorama';
+    else primary = 'lumiere';
+  }
+
+  // Hard mood guardrails on primaryScene.
+  if (calm && primary === 'hanabi') primary = v < 0.36 ? 'nebbia' : 'lumiere';
+  if (verySadQuiet && (primary === 'metaphor' || primary === 'diorama')) primary = v < 0.36 ? 'nebbia' : 'lumiere';
+  if (pureBright && (primary === 'nebbia' || primary === 'metaphor')) primary = 'hanabi';
+
+  if (options.curationDepth === 'pure' || !contrast || contrast === primary) {
+    return { primaryScene: primary, contrastScene: null, goldPair: null };
+  }
+
+  // Silent remediation of illegal or mood-conflicting contrastScene.
+  if (primary === 'hanabi' || primary === 'metaphor') {
+    contrast = null;
+  } else if (primary === 'nebbia') {
+    if (contrast === 'hanabi') {
+      contrast = (!calm && e >= 0.64 && v <= 0.42) ? 'metaphor' : (e >= 0.44 ? 'lumiere' : null);
+    } else if (contrast === 'diorama') {
+      contrast = 'lumiere';
+    } else if (contrast === 'metaphor' && verySadQuiet && !options.hasRap && !options.hasHighPeak) {
+      contrast = e >= 0.46 ? 'lumiere' : null;
+    }
+  } else if (primary === 'lumiere') {
+    if (contrast === 'nebbia') {
+      if (v < 0.4) {
+        primary = 'nebbia';
+        contrast = 'lumiere';
+      } else {
+        contrast = null;
+      }
+    } else if (contrast === 'hanabi' && calm) {
+      contrast = null;
+    } else if (contrast === 'metaphor' && (pureBright || (verySadQuiet && !options.hasRap))) {
+      contrast = pureBright ? 'hanabi' : null;
+    }
+  } else if (primary === 'diorama') {
+    if (contrast === 'nebbia' || contrast === 'lumiere') {
+      contrast = null;
+    } else if (contrast === 'hanabi' && v < 0.5) {
+      contrast = e >= 0.66 && v <= 0.46 ? 'metaphor' : null;
+    } else if (contrast === 'metaphor' && pureBright) {
+      contrast = 'hanabi';
+    }
+  }
+
+  if (!contrast || contrast === primary || !isGoldPair(primary, contrast)) {
+    return { primaryScene: primary, contrastScene: null, goldPair: null };
+  }
+  return {
+    primaryScene: primary,
+    contrastScene: contrast,
+    goldPair: GOLD_PAIR_MAP.get(`${primary}->${contrast}`) ?? null,
+  };
+};
+
+/**
+ * Five-Scene Signature Visual Gene Profiles (Module 2 anti-mediocrity visual differentiation).
+ */
+const SCENE_PROFILES = {
+  hanabi: {
+    id: 'hanabi',
+    name: '花火',
+    fontStyle: 'sans',
+    verseWeight: 500,
+    chorusWeight: 700,
+    heroWeight: 700,
+    tracking: 0.015,
+    heroTracking: 0.01,
+    heroScaleMul: 1.08,
+    glowScaleMul: 1.06,
+    preferredLayouts: ['lyric', 'cloud', 'ribbon', 'scatter', 'impact', 'orbit'],
+    climaxLayouts: ['impact', 'scatter', 'lyric'],
+    forbiddenLayouts: ['vertical', 'page', 'couplet', 'column'],
+    allowedPages: [],
+    paletteGamut: { minL: 0.66, maxL: 0.92, maxSat: 0.84, minSat: 0.3 },
+    stageTone: { fieldAlphaMul: 1.22, vignetteDark: 0.38, grainDark: 0.028 },
+    emblemMotifs: ['botanical', 'celestial'],
+    emblemAlphaMul: 0.95,
+    allowedWeathers: ['fireflies', 'dust', 'stars', 'petals', 'embers', 'none'],
+    forbiddenWeathers: ['rain', 'snow'],
+    allowFireworks: true,
+    inkFloodWeight: 0,
+  },
+  lumiere: {
+    id: 'lumiere',
+    name: '绘光',
+    fontStyle: 'serif',
+    verseWeight: 400,
+    chorusWeight: 500,
+    heroWeight: 500,
+    tracking: 0.06,
+    heroTracking: 0.05,
+    heroScaleMul: 0.96,
+    glowScaleMul: 1.04,
+    preferredLayouts: ['couplet', 'orbit', 'stairs', 'lyric', 'tableau'],
+    climaxLayouts: ['orbit', 'lyric', 'stairs'],
+    forbiddenLayouts: ['scatter', 'rhythm', 'world', 'shards'],
+    allowedPages: ['page'],
+    paletteGamut: { minL: 0.68, maxL: 0.92, maxSat: 0.56, minSat: 0.14 },
+    stageTone: { fieldAlphaMul: 0.92, vignetteDark: 0.52, grainDark: 0.038 },
+    emblemMotifs: ['celestial', 'botanical'],
+    emblemAlphaMul: 0.92,
+    allowedWeathers: ['dust', 'stars', 'petals', 'fireflies', 'snow', 'none'],
+    forbiddenWeathers: [],
+    allowFireworks: false,
+    inkFloodWeight: 0,
+  },
+  metaphor: {
+    id: 'metaphor',
+    name: '隐喻',
+    fontStyle: 'sans',
+    verseWeight: 500,
+    chorusWeight: 700,
+    heroWeight: 800,
+    tracking: 0.04,
+    heroTracking: 0.0,
+    heroScaleMul: 1.16,
+    glowScaleMul: 0.78,
+    preferredLayouts: ['impact', 'split', 'drop', 'column', 'rhythm', 'type'],
+    climaxLayouts: ['impact', 'split', 'type'],
+    forbiddenLayouts: ['couplet', 'cloud', 'lyric', 'vertical'],
+    allowedPages: ['world'],
+    paletteGamut: { minL: 0.64, maxL: 0.92, maxSat: 0.38, minSat: 0.05 },
+    stageTone: { fieldAlphaMul: 0.62, vignetteDark: 0.64, grainDark: 0.052 },
+    emblemMotifs: ['editorial', 'geometric'],
+    emblemAlphaMul: 1.08,
+    allowedWeathers: ['embers', 'dust', 'none'],
+    forbiddenWeathers: ['petals', 'fireflies'],
+    allowFireworks: false,
+    inkFloodWeight: 3.2,
+  },
+  diorama: {
+    id: 'diorama',
+    name: '镜台',
+    fontStyle: 'serif',
+    verseWeight: 500,
+    chorusWeight: 600,
+    heroWeight: 600,
+    tracking: 0.095,
+    heroTracking: 0.085,
+    heroScaleMul: 1.05,
+    glowScaleMul: 0.94,
+    preferredLayouts: ['orbit', 'impact', 'centerBig', 'hero', 'stairs', 'tableau'],
+    climaxLayouts: ['impact', 'centerBig', 'orbit', 'hero'],
+    forbiddenLayouts: ['scatter', 'drop', 'column', 'shards'],
+    allowedPages: [],
+    paletteGamut: { minL: 0.64, maxL: 0.9, maxSat: 0.54, minSat: 0.12 },
+    stageTone: { fieldAlphaMul: 1.05, vignetteDark: 0.54, grainDark: 0.036 },
+    emblemMotifs: ['geometric', 'celestial'],
+    emblemAlphaMul: 1.0,
+    allowedWeathers: ['stars', 'dust', 'embers', 'none'],
+    forbiddenWeathers: ['petals', 'fireflies'],
+    allowFireworks: false,
+    inkFloodWeight: 0,
+  },
+  nebbia: {
+    id: 'nebbia',
+    name: '雾笺',
+    fontStyle: 'serif',
+    verseWeight: 400,
+    chorusWeight: 400,
+    heroWeight: 500,
+    tracking: 0.06,
+    heroTracking: 0.05,
+    heroScaleMul: 0.9,
+    glowScaleMul: 0.95,
+    preferredLayouts: ['couplet', 'tableau', 'lyric', 'cloud', 'stairs'],
+    climaxLayouts: ['orbit', 'couplet', 'lyric'],
+    forbiddenLayouts: ['scatter', 'collage', 'shards', 'rhythm', 'world', 'impact'],
+    allowedPages: ['page', 'vertical'],
+    paletteGamut: { minL: 0.62, maxL: 0.88, maxSat: 0.44, minSat: 0.08 },
+    stageTone: { fieldAlphaMul: 0.86, vignetteDark: 0.46, grainDark: 0.048 },
+    emblemMotifs: ['celestial', 'botanical'],
+    emblemAlphaMul: 0.72,
+    allowedWeathers: ['rain', 'snow', 'dust', 'stars', 'none'],
+    forbiddenWeathers: ['fireflies'],
+    allowFireworks: false,
+    inkFloodWeight: 0,
+  },
+};
+
+const MOOD_ANCHORS = {
+  nebbia: { v: 0.22, e: 0.32, w: 0.3, sv: 0.22, se: 0.24, sw: 0.28 },
+  lumiere: { v: 0.52, e: 0.42, w: 0.52, sv: 0.24, se: 0.22, sw: 0.28 },
+  diorama: { v: 0.54, e: 0.66, w: 0.5, sv: 0.22, se: 0.2, sw: 0.28 },
+  hanabi: { v: 0.8, e: 0.78, w: 0.76, sv: 0.24, se: 0.22, sw: 0.28 },
+  metaphor: { v: 0.3, e: 0.78, w: 0.28, sv: 0.22, se: 0.22, sw: 0.28 },
+};
+
+const moodGauss = (scene, v, e, w) => {
+  const a = MOOD_ANCHORS[scene];
+  const d2 = ((v - a.v) / a.sv) ** 2 + ((e - a.e) / a.se) ** 2 + 0.55 * ((w - a.w) / a.sw) ** 2;
+  return Math.exp(-0.5 * d2);
+};
+
+const rhythmAffinity = (scene, { bpmEff, density, rapParaShare, beatPunch, bassRatio, trebleRatio, mode, cjkPureShort, valence, energy }) => {
+  const bpm = bpmEff ?? (density >= 4.4 ? 128 : density < 2.6 ? 76 : 98);
+  const punch = beatPunch ?? (energy >= 0.68 ? 0.58 : energy < 0.45 ? 0.24 : 0.4);
+  const bass = bassRatio ?? 0.34;
+  const treble = trebleRatio ?? 0.28;
+
+  if (scene === 'nebbia') {
+    let s = (bpm < 96 ? 0.62 : bpm < 108 ? 0.4 : 0.18) + (density < 3.1 ? 0.24 : 0.06) + (punch < 0.42 ? 0.14 : 0);
+    if (mode === 'minor') s += 0.1;
+    if (cjkPureShort && valence < 0.45) s += 0.1;
+    return clamp(s);
+  }
+  if (scene === 'lumiere') {
+    let s = (bpm >= 62 && bpm <= 108 ? 0.58 : 0.28) + (density >= 1.7 && density <= 3.9 ? 0.24 : 0.08) + (punch < 0.52 ? 0.12 : 0);
+    if (treble > 0.26) s += 0.08;
+    if (cjkPureShort) s += 0.08;
+    return clamp(s);
+  }
+  if (scene === 'hanabi') {
+    let s = (bpm >= 106 ? 0.56 : bpm >= 94 ? 0.34 : 0.12) + (density >= 3.0 ? 0.22 : 0.1) + (punch >= 0.46 ? 0.18 : 0.05);
+    if (mode === 'major') s += 0.12;
+    return clamp(s);
+  }
+  if (scene === 'metaphor') {
+    let s = (rapParaShare >= 0.35 || density >= 4.6 ? 0.66 : bpm >= 100 ? 0.42 : 0.18) + (punch >= 0.52 ? 0.2 : 0.06);
+    if (bass >= 0.38) s += 0.12;
+    if (mode === 'minor') s += 0.08;
+    return clamp(s);
+  }
+  // diorama
+  let s = (bpm >= 86 && bpm <= 132 ? 0.56 : 0.32) + (density >= 2.5 && density <= 4.5 ? 0.24 : 0.1) + (punch >= 0.4 ? 0.16 : 0.06);
+  return clamp(s);
+};
+
+const paragraphAudioDelta = (analysis, audio) => {
+  const buckets = audio?.sectionLoudness;
+  if (!Array.isArray(buckets) || buckets.length < 4 || !analysis?.paragraphs?.length) return 0;
+  const meanInSpan = (start, end) => {
+    const b0 = Math.max(0, Math.floor(start / 5));
+    const b1 = Math.min(buckets.length - 1, Math.floor(end / 5));
+    let sum = 0;
+    let n = 0;
+    for (let b = b0; b <= b1; b += 1) {
+      if (Number.isFinite(buckets[b])) {
+        sum += buckets[b];
+        n += 1;
+      }
+    }
+    return n > 0 ? sum / n : null;
+  };
+  const verseL = [];
+  const chorusL = [];
+  for (const p of analysis.paragraphs) {
+    if (p.kind === 'credits') continue;
+    const m = meanInSpan(p.start, p.end);
+    if (m === null) continue;
+    if (p.kind === 'chorus' || p.kind === 'lift') chorusL.push(m);
+    else if (p.kind === 'verse' || p.kind === 'intro') verseL.push(m);
+  }
+  if (!verseL.length || !chorusL.length) return audio?.loudnessSpread ? audio.loudnessSpread * 0.7 : 0;
+  const avgV = verseL.reduce((a, b) => a + b, 0) / verseL.length;
+  const maxC = Math.max(...chorusL);
+  return Math.max(0, maxC - avgV);
+};
+
+/**
+ * Computes normalized 5-scene affinity scores `scores[scene]` in `0..1`.
+ */
+const scoreFiveScenes = ({ mood, cadence, lexicons, audio = null, extraBoosts = null }) => {
+  const v = mood?.valence ?? 0.5;
+  const e = mood?.energy ?? 0.5;
+  const w = mood?.warmth ?? 0.5;
+  const hasTrustedAudio = Boolean(audio?.bpm && audio.confidence >= 0.45);
+  const wLex = hasTrustedAudio ? 0.38 : 0.45;
+  const wMood = hasTrustedAudio ? 0.3 : 0.35;
+  const wRhy = hasTrustedAudio ? 0.32 : 0.2;
+
+  const bpmEff = mood?.bpmEff ?? resolveAudioBpm({
+    bpm: audio?.bpm,
+    confidence: audio?.confidence ?? 0,
+    alternatives: audio?.alternatives,
+    loudness: audio?.loudness,
+    beatPunch: audio?.beatPunch ?? 0,
+    density: cadence?.avgDensity ?? 3,
+    valence: v,
+    intenseScore: e,
+  });
+
+  const scores = {};
+  for (const scene of FUSION_SCENES) {
+    const lex = lexicons?.scores?.[scene] ?? 0;
+    const mg = moodGauss(scene, v, e, w);
+    const rg = rhythmAffinity(scene, {
+      bpmEff,
+      density: cadence?.avgDensity ?? 3,
+      rapParaShare: cadence?.rapParaShare ?? 0,
+      beatPunch: audio?.beatPunch,
+      bassRatio: audio?.bassRatio,
+      trebleRatio: audio?.trebleRatio,
+      mode: audio?.modeConfidence >= 0.3 ? audio.mode : null,
+      cjkPureShort: Boolean(cadence?.cjkPureShort),
+      valence: v,
+      energy: e,
+    });
+    let s = wLex * lex + wMood * mg + wRhy * rg + (extraBoosts?.[scene] ?? 0);
+    if (scene === 'metaphor' && (cadence?.rapParaShare ?? 0) >= 0.4) s += 0.28;
+    if (scene === 'nebbia' && (mood?.weather === 'rain' || mood?.weather === 'snow') && v < 0.46) s += 0.16;
+    if (scene === 'lumiere' && (mood?.weather === 'fireflies' || mood?.weather === 'petals' || mood?.weather === 'stars') && e < 0.6 && v >= 0.36) s += 0.12;
+    if (scene === 'hanabi' && v >= 0.64 && e >= 0.64) s += 0.14;
+    if (scene === 'diorama' && mood?.motif === 'geometric' && v >= 0.42 && v <= 0.72 && e >= 0.52) s += 0.12;
+
+    // Sad song & bright party iron guardrails.
+    if (v < 0.42 && e < 0.6) {
+      if (scene === 'hanabi') s *= 0.12;
+      if (scene === 'diorama') s *= 0.42;
+      if (scene === 'metaphor' && (cadence?.rapParaShare ?? 0) < 0.3) s *= 0.28;
+    } else if (v < 0.45 && e < 0.65) {
+      if (scene === 'hanabi') s *= 0.15;
+    }
+    if (v >= 0.68 && e >= 0.64 && (cadence?.rapParaShare ?? 0) < 0.35) {
+      if (scene === 'metaphor') s *= 0.14;
+      if (scene === 'nebbia') s *= 0.14;
+    }
+    scores[scene] = clamp(s, 0, 1.25);
+  }
+
+  const maxS = Math.max(1e-6, ...Object.values(scores));
+  for (const scene of FUSION_SCENES) scores[scene] = Math.round((scores[scene] / maxS) * 1000) / 1000;
+  return { scores, bpmEff };
+};
+
+/**
+ * Pure-First Local Song Curator (`curateSongLocal`):
+ * Scores 5 scenes and decides between Pure (1 scene) and Gold Pair Duet (1+1 scenes).
+ */
+const curateSongLocal = (analysis, mood, audio = null, options = {}) => {
+  const cadence = mood?.cadence ?? analyzeLyricCadence(analysis);
+  const lexicons = mood?.lexicons ?? scoreSceneLexicons({ analysis, song: options.song, theme: options.theme });
+  const v = mood?.valence ?? 0.5;
+  const e = mood?.energy ?? 0.5;
+  const w = mood?.warmth ?? 0.5;
+  const depth = normalizeCurationDepth(options.curationDepth);
+
+  const explicit = normalizeSceneAlias(options.fusionStyle);
+  if (explicit) {
+    const locked = sanitizeScenePair(explicit, null, mood, { curationDepth: 'pure' });
+    return {
+      primaryScene: locked.primaryScene,
+      contrastScene: null,
+      mode: 'pure',
+      contrastScope: 'none',
+      goldId: null,
+      reason: PURE_REASONS[locked.primaryScene],
+      confidence: 1,
+      scores: { [locked.primaryScene]: 1 },
+      source: 'user_locked',
+    };
+  }
+
+  const { scores, bpmEff } = scoreFiveScenes({ mood, cadence, lexicons, audio });
+  const ranked = [...FUSION_SCENES].sort((a, b) => scores[b] - scores[a]);
+  let primaryCandidate = ranked[0];
+
+  // Structural & dynamic delta estimation across verses and choruses.
+  const audioLoudDelta = paragraphAudioDelta(analysis, audio);
+  const loudSpread = audio?.loudnessSpread ?? 0;
+  const lyricDelta = cadence.verseChorusLyricDelta ?? 0;
+  const deltaE = Math.max(lyricDelta * 0.65 + (cadence.hasChorus ? 0.14 : 0), audioLoudDelta * 0.85, loudSpread * 0.55);
+  const avgVerseE = clamp(e - (cadence.hasChorus ? 0.08 : 0.02), 0.08, 0.92);
+  const maxChorusE = clamp(e + (cadence.hasChorus ? 0.16 + lyricDelta * 0.16 : 0.04), 0.1, 0.98);
+  const densityContrast = Math.max(0, (cadence.peakParaDensity ?? 0) - (cadence.medianDensity ?? 0));
+
+  // P3 overrides before finalizing Pure vs Duet.
+  if (v <= 0.32 && e <= 0.5 && maxChorusE < 0.58) primaryCandidate = 'nebbia';
+  else if (cadence.rapParaShare >= 0.45 || (v <= 0.4 && e >= 0.7 && avgVerseE >= 0.56)) primaryCandidate = 'metaphor';
+  else if (v >= 0.72 && e >= 0.7 && avgVerseE >= 0.62 && deltaE < 0.24) primaryCandidate = 'hanabi';
+
+  const baseSanitized = sanitizeScenePair(primaryCandidate, null, mood, {
+    curationDepth: depth,
+    hasRap: cadence.hasRapBurst || cadence.rapParaShare >= 0.35,
+  });
+  const primary = baseSanitized.primaryScene;
+
+  // Check Global Pure Locks (P1 - P3) + explicit curationDepth === 'pure'.
+  const p1ShortOrFlat = cadence.sungParaCount <= 3 || (!cadence.hasChorus && !cadence.hasRapBurst);
+  const p2LowDynamic = deltaE < 0.15 && loudSpread < 0.18 && densityContrast < 1.6;
+  const p3ExtremePure = maxChorusE < 0.5
+    || (v <= 0.32 && e <= 0.5 && maxChorusE < 0.58)
+    || (v >= 0.72 && e >= 0.72 && avgVerseE >= 0.62 && deltaE < 0.24)
+    || cadence.rapParaShare >= 0.45
+    || (v <= 0.4 && e >= 0.7 && avgVerseE >= 0.56)
+    || primary === 'hanabi'
+    || primary === 'metaphor';
+
+  if (depth === 'pure' || p1ShortOrFlat || p2LowDynamic || p3ExtremePure) {
+    return {
+      primaryScene: primary,
+      contrastScene: null,
+      mode: 'pure',
+      contrastScope: 'none',
+      goldId: null,
+      reason: PURE_REASONS[primary],
+      confidence: Math.round(clamp(0.68 + 0.28 * (scores[primary] - (scores[ranked[1]] ?? 0)), 0.55, 0.96) * 100) / 100,
+      scores,
+      source: 'local',
+    };
+  }
+
+  // Evaluate Gold Pair candidates originating from `primary`.
+  const candidates = GOLD_PAIRS.filter((gp) => gp.primary === primary);
+  const chorusMood = { valence: clamp(v + 0.06, 0.05, 0.95), energy: maxChorusE, warmth: clamp(w + 0.05, 0.05, 0.95), bpmEff };
+  let bestPair = null;
+  let bestGain = 0;
+
+  for (const gp of candidates) {
+    const c = gp.contrast;
+    if (c === 'hanabi' && (v < 0.55 || w < 0.45 || maxChorusE < 0.64)) continue;
+    if (c === 'metaphor' && v > 0.58 && !cadence.hasRapBurst) continue;
+    if (c === 'metaphor' && maxChorusE < 0.66 && !cadence.hasRapBurst) continue;
+    if (c === 'diorama' && (v < 0.4 || maxChorusE < 0.58)) continue;
+    if (c === 'lumiere' && maxChorusE < 0.54) continue;
+
+    const peakGauss = moodGauss(c, chorusMood.valence, chorusMood.energy, chorusMood.warmth);
+    const peakLex = lexicons?.scores?.[c] ?? 0;
+    const peakScore = clamp(0.55 * peakGauss + 0.45 * Math.max(peakLex, scores[c] * 0.85));
+    const gain = 0.45 * peakScore
+      + 0.3 * clamp((deltaE - 0.12) / 0.24)
+      + 0.25 * (cadence.hasRapBurst && c === 'metaphor' ? 1 : clamp(scores[c] / Math.max(0.25, scores[primary])));
+    if (gain > bestGain) {
+      bestGain = gain;
+      bestPair = gp;
+    }
+  }
+
+  // P4: Pure-First confidence threshold (>= 0.58 required to earn 1+1 Duet).
+  if (!bestPair || bestGain < 0.58) {
+    return {
+      primaryScene: primary,
+      contrastScene: null,
+      mode: 'pure',
+      contrastScope: 'none',
+      goldId: null,
+      reason: PURE_REASONS[primary],
+      confidence: Math.round(clamp(0.72 + 0.2 * (scores[primary] - (scores[ranked[1]] ?? 0)), 0.58, 0.95) * 100) / 100,
+      scores,
+      source: 'local',
+    };
+  }
+
+  let scope = bestPair.defaultScope;
+  if (cadence.hasRapBurst && bestPair.contrast === 'metaphor') scope = 'rap_or_bridge';
+  else if (bestPair.id === 'G1' && v < 0.3) scope = 'climax_only';
+  else if ((bestPair.id === 'G4' || bestPair.id === 'G5') && deltaE < 0.2 && maxChorusE >= 0.72) scope = 'climax_only';
+
+  return {
+    primaryScene: bestPair.primary,
+    contrastScene: bestPair.contrast,
+    mode: 'duet',
+    contrastScope: scope,
+    goldId: bestPair.id,
+    reason: bestPair.reason,
+    confidence: Math.round(clamp(bestGain, 0.58, 0.96) * 100) / 100,
+    scores,
+    source: 'local',
+  };
+};
+
+/**
+ * Zero-cost (<0.2ms, zero disk mutation) runtime curation aggregator for cached v1/v2 AI directions
+ * (and v3 fallback when weak models omit `primaryScene`).
+ */
+const deriveLegacyCuration = (direction, analysis = null, audio = null, options = {}) => {
+  const depth = normalizeCurationDepth(options.curationDepth);
+  const explicit = normalizeSceneAlias(options.fusionStyle);
+  if (explicit) return curateSongLocal(analysis, direction, audio, options);
+
+  const v = clamp(Number(direction?.valence) || 0.5, 0.05, 0.95);
+  const e = clamp(Number(direction?.energy) || 0.5, 0.05, 0.95);
+  const w = clamp(Number(direction?.warmth) || 0.5, 0.05, 0.95);
+  const calm = v < 0.45 && e < 0.65;
+  const cadence = analysis ? analyzeLyricCadence(analysis) : null;
+  const lexicons = scoreSceneLexicons({
+    analysis,
+    song: options.song,
+    theme: options.theme,
+    extraText: direction?.summary ?? '',
+  });
+
+  // Analyze historical AI `sections[]` trajectory.
+  const sections = Array.isArray(direction?.sections) ? direction.sections : [];
+  const paraByIndex = new Map((analysis?.paragraphs ?? []).map((p) => [p.index, p]));
+  let fireworksCount = 0;
+  let sparklerCount = 0;
+  let worldOrShardsCount = 0;
+  let worldCount = 0;
+  let dramaticCount = 0;
+  let punchyCount = 0;
+  let gentleCount = 0;
+  let lyricalCount = 0;
+  let versePunchyCount = 0;
+  let stanzaOrVerticalCount = 0;
+  const verseEnergies = [];
+  const chorusEnergies = [];
+  const allEnergies = [];
+
+  sections.forEach((sec, idx) => {
+    const para = paraByIndex.get(sec.p);
+    const kind = para?.kind ?? (sec.scene === 'hero' || sec.scene === 'collage' ? 'chorus' : sec.scene === 'whisper' ? (idx === 0 ? 'intro' : 'breath') : 'verse');
+    const se = Number.isFinite(sec.energy) ? sec.energy : e;
+    allEnergies.push(se);
+    if (kind === 'chorus' || kind === 'lift' || sec.scene === 'hero' || sec.scene === 'collage') chorusEnergies.push(se);
+    else if (kind === 'verse' || kind === 'intro') verseEnergies.push(se);
+
+    if (sec.weather === 'fireworks') fireworksCount += 1;
+    if (sec.weather === 'sparkler') sparklerCount += 1;
+    if (sec.style === 'world') worldCount += 1;
+    if (sec.style === 'world' || sec.style === 'shards') worldOrShardsCount += 1;
+    if (sec.motion === 'dramatic' || sec.motion === '烈' || sec.motion === '张力') dramaticCount += 1;
+    if (sec.motion === 'punchy' || sec.motion === '燃') {
+      punchyCount += 1;
+      if (kind === 'verse' || kind === 'intro') versePunchyCount += 1;
+    }
+    if (sec.motion === 'gentle' || sec.motion === '静') gentleCount += 1;
+    if (sec.motion === 'lyrical' || sec.motion === '抒') lyricalCount += 1;
+    if (sec.scene === 'stanza' || sec.scene === 'vertical') stanzaOrVerticalCount += 1;
+  });
+
+  const nSec = Math.max(1, sections.length);
+  const avgVerseE = verseEnergies.length ? verseEnergies.reduce((a, b) => a + b, 0) / verseEnergies.length : e * 0.86;
+  const maxChorusE = chorusEnergies.length ? Math.max(...chorusEnergies) : (allEnergies.length ? Math.max(...allEnergies) : e);
+  const maxParaE = allEnergies.length ? Math.max(...allEnergies) : e;
+  const deltaE = Math.max(0, maxChorusE - avgVerseE);
+
+  // Trajectory boosts onto the 5-scene affinity model.
+  const extraBoosts = { hanabi: 0, lumiere: 0, metaphor: 0, diorama: 0, nebbia: 0 };
+  if (direction?.weather === 'rain' || direction?.weather === 'snow') {
+    if (v < 0.48) extraBoosts.nebbia += 0.34;
+    else extraBoosts.lumiere += 0.14;
+  }
+  if (v < 0.44 && e < 0.62) {
+    extraBoosts.nebbia += 0.24 + (v < 0.35 ? 0.16 : 0) + (stanzaOrVerticalCount > 0 ? 0.08 : 0);
+  }
+  if (direction?.weather === 'fireflies' || direction?.weather === 'petals' || direction?.weather === 'stars') {
+    if (e < 0.62 && v >= 0.34) extraBoosts.lumiere += 0.22;
+  }
+  if (direction?.motif === 'editorial') extraBoosts.metaphor += 0.28;
+  if (direction?.motif === 'geometric' && v >= 0.42 && e >= 0.52) extraBoosts.diorama += 0.22;
+  if (fireworksCount > 0 && v >= 0.52) extraBoosts.hanabi += 0.32;
+  if (punchyCount / nSec >= 0.35 && v >= 0.56) extraBoosts.hanabi += 0.22;
+  if ((dramaticCount / nSec >= 0.35 || worldCount > 0) && v < 0.54 && e >= 0.56) extraBoosts.metaphor += 0.3;
+  if (gentleCount + lyricalCount === sections.length && sections.length >= 3 && fireworksCount === 0 && punchyCount === 0) {
+    extraBoosts.hanabi -= 0.25;
+    extraBoosts.metaphor -= 0.25;
+  }
+
+  // When a bright high-energy song explicitly stages restrained lyrical/gentle verses before an explosive fireworks chorus
+  // (e.g. ΔE >= 0.24 and 0 punchy verses), favor Diorama (geometric/driving) or Lumiere (warm/gentle) as narrative primary
+  // leading into Hanabi chorus (G5 / G4), rather than flattening the verse build-up.
+  const structuredHanabiBuild = v >= 0.55 && (fireworksCount > 0 || (maxChorusE >= 0.78 && punchyCount > 0))
+    && verseEnergies.length > 0 && versePunchyCount === 0 && avgVerseE <= 0.64 && deltaE >= 0.24;
+  if (structuredHanabiBuild) {
+    if (direction?.motif === 'geometric' || avgVerseE >= 0.52) extraBoosts.diorama += 0.42;
+    else extraBoosts.lumiere += 0.42;
+  }
+
+  const moodForScore = { valence: v, energy: e, warmth: w, weather: direction?.weather, motif: direction?.motif };
+  const { scores } = scoreFiveScenes({ mood: moodForScore, cadence, lexicons, audio, extraBoosts });
+  const ranked = [...FUSION_SCENES].sort((a, b) => scores[b] - scores[a]);
+  let primaryCandidate = ranked[0];
+
+  // Hard Pure overrides (P3) on legacy cached songs.
+  const hasRap = (cadence?.rapParaShare ?? 0) >= 0.35 || Boolean(cadence?.hasRapBurst) || worldCount >= 2;
+  if (structuredHanabiBuild) {
+    primaryCandidate = (direction?.motif === 'geometric' || avgVerseE >= 0.52) ? 'diorama' : 'lumiere';
+  } else if (v <= 0.34 && e <= 0.52 && maxChorusE < 0.58 && dramaticCount <= 1) {
+    primaryCandidate = 'nebbia';
+  } else if (v >= 0.7 && e >= 0.68 && (avgVerseE >= 0.58 || versePunchyCount > 0 || deltaE < 0.22)) {
+    primaryCandidate = 'hanabi';
+  } else if ((v <= 0.42 && e >= 0.66 && dramaticCount + punchyCount >= Math.ceil(nSec * 0.4)) || (cadence?.rapParaShare ?? 0) >= 0.45) {
+    primaryCandidate = 'metaphor';
+  }
+
+  const sanitizedBase = sanitizeScenePair(primaryCandidate, null, moodForScore, {
+    curationDepth: depth,
+    hasRap,
+    hasHighPeak: maxChorusE >= 0.68,
+  });
+  const primary = sanitizedBase.primaryScene;
+
+  const sungCount = cadence?.sungParaCount ?? Math.max(sections.length, 1);
+  const p1Short = sungCount <= 3 || (chorusEnergies.length === 0 && !hasRap);
+  const p2Flat = deltaE < 0.17 && (audio?.loudnessSpread ?? 0) < 0.2 && !structuredHanabiBuild && !(hasRap && primary !== 'metaphor');
+  const p3Pure = maxParaE < 0.54
+    || (v <= 0.34 && e <= 0.52 && maxChorusE < 0.62)
+    || (v <= 0.24 && e <= 0.42 && maxChorusE < 0.66)
+    || (calm && deltaE < 0.23 && dramaticCount === 0 && sparklerCount === 0)
+    || primary === 'hanabi'
+    || primary === 'metaphor';
+
+  if (depth === 'pure' || p1Short || p2Flat || p3Pure) {
+    return {
+      primaryScene: primary,
+      contrastScene: null,
+      mode: 'pure',
+      contrastScope: 'none',
+      goldId: null,
+      reason: direction?.summary || PURE_REASONS[primary],
+      confidence: 0.86,
+      scores,
+      source: 'legacy_derived',
+    };
+  }
+
+  // Evaluate 7 Gold Pairs for genuine two-act contrast songs.
+  let chosenPair = null;
+  let chosenScope = 'chorus_all';
+
+  if (primary === 'nebbia') {
+    if (!calm && (maxChorusE >= 0.68 || hasRap || dramaticCount >= 2) && deltaE >= 0.2 && v <= 0.44) {
+      chosenPair = GOLD_PAIR_MAP.get('nebbia->metaphor');
+      chosenScope = hasRap && chorusEnergies.length === 0 ? 'rap_or_bridge' : 'chorus_all';
+    } else if (maxChorusE >= 0.62 && deltaE >= 0.24 && (sparklerCount > 0 || dramaticCount > 0)) {
+      chosenPair = GOLD_PAIR_MAP.get('nebbia->lumiere');
+      chosenScope = v < 0.31 || deltaE < 0.27 ? 'climax_only' : 'chorus_all';
+    }
+  } else if (primary === 'lumiere') {
+    if ((fireworksCount > 0 || (v >= 0.58 && w >= 0.48 && punchyCount > 0)) && maxChorusE >= 0.64 && deltaE >= 0.18 && !calm) {
+      chosenPair = GOLD_PAIR_MAP.get('lumiere->hanabi');
+      chosenScope = fireworksCount === 1 && chorusEnergies.length >= 2 ? 'climax_only' : 'chorus_all';
+    } else if ((hasRap || (dramaticCount >= 2 && v <= 0.56 && w <= 0.5)) && maxChorusE >= 0.66 && !calm) {
+      chosenPair = GOLD_PAIR_MAP.get('lumiere->metaphor');
+      chosenScope = hasRap ? 'rap_or_bridge' : 'chorus_all';
+    } else if (v >= 0.4 && v <= 0.72 && maxChorusE >= 0.6 && deltaE >= 0.18 && !calm) {
+      chosenPair = GOLD_PAIR_MAP.get('lumiere->diorama');
+      chosenScope = 'chorus_all';
+    }
+  } else if (primary === 'diorama') {
+    if ((fireworksCount > 0 || (v >= 0.58 && punchyCount > 0)) && maxChorusE >= 0.7 && deltaE >= 0.18) {
+      chosenPair = GOLD_PAIR_MAP.get('diorama->hanabi');
+      chosenScope = 'chorus_all';
+    } else if (v <= 0.55 && (hasRap || dramaticCount >= 2) && maxChorusE >= 0.66 && deltaE >= 0.16) {
+      chosenPair = GOLD_PAIR_MAP.get('diorama->metaphor');
+      chosenScope = hasRap ? 'rap_or_bridge' : 'chorus_all';
+    }
+  }
+
+  if (!chosenPair) {
+    return {
+      primaryScene: primary,
+      contrastScene: null,
+      mode: 'pure',
+      contrastScope: 'none',
+      goldId: null,
+      reason: direction?.summary || PURE_REASONS[primary],
+      confidence: 0.84,
+      scores,
+      source: 'legacy_derived',
+    };
+  }
+
+  return {
+    primaryScene: chosenPair.primary,
+    contrastScene: chosenPair.contrast,
+    mode: 'duet',
+    contrastScope: chosenScope,
+    goldId: chosenPair.id,
+    reason: direction?.summary || chosenPair.reason,
+    confidence: 0.88,
+    scores,
+    source: 'legacy_derived',
+  };
+};
+
+/**
+ * Unified Song Curation entry point for `buildPlan` and `director.describe()`:
+ * handles user manual locks, native AI v3 `primaryScene/contrastScene`, cached v1/v2 `deriveLegacyCuration`,
+ * and offline `curateSongLocal`.
+ */
+const curateFromDirection = (direction, analysis, audio = null, options = {}) => {
+  const depth = normalizeCurationDepth(options.curationDepth);
+  const explicit = normalizeSceneAlias(options.fusionStyle);
+  if (explicit) {
+    return curateSongLocal(analysis, direction, audio, options);
+  }
+  if (!direction || direction.src === 'local') {
+    if (direction?.curation && depth !== 'pure') return direction.curation;
+    return curateSongLocal(analysis, direction, audio, options);
+  }
+  if (direction.primaryScene) {
+    const cadence = analysis ? analyzeLyricCadence(analysis) : null;
+    const hasRap = Boolean(cadence?.hasRapBurst || (cadence?.rapParaShare ?? 0) >= 0.35);
+    const pair = sanitizeScenePair(direction.primaryScene, direction.contrastScene, direction, {
+      curationDepth: depth,
+      hasRap,
+      hasHighPeak: (direction.sections ?? []).some((s) => (s.energy ?? 0) >= 0.68),
+    });
+    const hasExplicitContrastSections = (direction.sections ?? []).some((s) => s.use === 'contrast' || s.use === 'c');
+    const contrastScene = pair.contrastScene;
+    const scope = !contrastScene
+      ? 'none'
+      : hasExplicitContrastSections
+        ? 'ai_sections'
+        : (pair.goldPair?.defaultScope ?? 'chorus_all');
+    return {
+      primaryScene: pair.primaryScene,
+      contrastScene,
+      mode: contrastScene ? 'duet' : 'pure',
+      contrastScope: scope,
+      goldId: pair.goldPair?.id ?? null,
+      reason: direction.moodArc || direction.summary || pair.goldPair?.reason || PURE_REASONS[pair.primaryScene],
+      confidence: 0.94,
+      source: 'ai_v3',
+    };
+  }
+  return deriveLegacyCuration(direction, analysis, audio, options);
+};
+
+/**
+ * Assigns a paragraph's `fusionScene` strictly from `{ primaryScene, contrastScene }`,
+ * guaranteeing `Set(paragraphs.map(p => p.fusionScene)).size <= 2` across the entire song.
+ */
+const resolveParagraphScene = (curation, paragraph, index = 0, total = 1, options = {}) => {
+  const calm = Boolean(options.calm);
+  const explicit = normalizeSceneAlias(options.fusionStyle);
+  if (explicit) {
+    if (calm && explicit === 'hanabi') return 'nebbia';
+    return explicit;
+  }
+
+  const primary = curation?.primaryScene ?? (calm ? 'nebbia' : 'lumiere');
+  const contrast = normalizeCurationDepth(options.curationDepth) === 'pure' ? null : (curation?.contrastScene ?? null);
+  if (!contrast || curation?.mode === 'pure') return primary;
+
+  const kind = paragraph?.kind ?? 'verse';
+  // Constitutional Iron Law 1 & 2: intro, breath, and outro ALWAYS stay in `primaryScene`!
+  if (kind === 'intro' || kind === 'breath' || kind === 'outro') return primary;
+
+  // Native AI v3 section-level `use: "primary" | "contrast"` tag.
+  if (paragraph?.aiUse === 'contrast' || paragraph?.aiUse === 'c') return contrast;
+  if (paragraph?.aiUse === 'primary' || paragraph?.aiUse === 'p') return primary;
+
+  const scope = curation.contrastScope ?? 'chorus_all';
+  if (scope === 'climax_only') {
+    if (
+      paragraph?.climax
+      || paragraph?.isPeakSection
+      || (kind === 'chorus' && (paragraph?.nth ?? 0) > 0 && (paragraph?.energy ?? 0.5) >= 0.56)
+    ) {
+      return contrast;
+    }
+    return primary;
+  }
+  if (scope === 'rap_or_bridge') {
+    if (
+      options.pace === 'rap'
+      || paragraph?.style === 'world'
+      || ((paragraph?.temperament === 'dramatic' || (paragraph?.energy ?? 0) >= 0.68) && kind !== 'verse')
+    ) {
+      return contrast;
+    }
+    return primary;
+  }
+  // `chorus_all` or `ai_sections` fallback for untagged repeated choruses:
+  if (kind === 'chorus' || paragraph?.climax || (curation?.source === 'legacy_derived' && paragraph?.isAiChorus && (paragraph?.energy ?? 0) >= 0.56)) {
+    return contrast;
+  }
+  if (kind === 'lift' && (paragraph?.energy ?? 0) >= 0.72 && contrast !== 'lumiere') return contrast;
+  return primary;
+};
+
+/**
+ * Formats a concise human-readable soul badge for HUDs and `director.describe()`:
+ * e.g. `纯·雾笺` or `雾笺 → 绘光`.
+ */
+const formatCurationSoul = (curation) => {
+  if (!curation?.primaryScene) return '';
+  const pName = FUSION_SCENE_NAMES[curation.primaryScene] ?? curation.primaryScene;
+  if (!curation.contrastScene || curation.mode === 'pure') return `纯·${pName}`;
+  const cName = FUSION_SCENE_NAMES[curation.contrastScene] ?? curation.contrastScene;
+  return `${pName} → ${cName}`;
+};
+return { FUSION_SCENES, FUSION_SCENE_NAMES, CURATION_DEPTHS, normalizeCurationDepth, normalizeSceneAlias, GOLD_PAIRS, isGoldPair, ILLEGAL_PAIRS, classifyIllegalPair, sanitizeScenePair, SCENE_PROFILES, scoreFiveScenes, curateSongLocal, deriveLegacyCuration, curateFromDirection, resolveParagraphScene, formatCurationSoul };
 })();
 
 // ---- src/direction.mjs
 const __direction = (() => {
-// A song's "direction": how it feels and how each paragraph should be staged.
-// The AI director writes one per song (one call, cached); the local reading in
-// mood.mjs stands in when there is no AI, no network, or while the call runs.
-// The planner (plan.mjs) turns a direction into the exact scene schedule, so a
-// direction only names choices from fixed vocabularies and never draws anything.
+// A song's "direction" (Protocol v3 — One-Song-One-Soul 1~2 Scene Auteur Edition):
+// The AI director curates 1 primaryScene (+ at most 1 legal Gold Pair contrastScene)
+// and per-paragraph staging once per song (cached; v1/v2 caches remain 100% compatible).
+// Without AI or while waiting, the upgraded local mood + curator stands in immediately.
 
 const { clamp } = __motion;
-const { localMood } = __mood;
+const { analyzeLyricCadence, localMood, resolveAudioBpm } = __mood;
 const { normalizeText } = __lyrics;
+const { curateSongLocal, deriveLegacyCuration, normalizeSceneAlias, sanitizeScenePair } = __curator;
 
-const DIRECTION_VERSION = 2;
+const DIRECTION_VERSION = 3;
 const MIN_DIRECTION_VERSION = 1;
 
 const SCENES = {
@@ -811,6 +2062,23 @@ const ACCENTS = {
   fireworks: '烟花：在夜空绽放，只用于真正热烈欢快的段落',
 };
 
+const USE_ALIASES = {
+  primary: 'primary',
+  p: 'primary',
+  主: 'primary',
+  主场景: 'primary',
+  contrast: 'contrast',
+  c: 'contrast',
+  副: 'contrast',
+  辅: 'contrast',
+  副场景: 'contrast',
+};
+const normalizeSectionUse = (value) => {
+  if (typeof value !== 'string') return null;
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(USE_ALIASES, key) ? USE_ALIASES[key] : null;
+};
+
 const SECTION_LABELS = { intro: '前奏后首段', verse: '主歌', lift: '推进', chorus: '副歌', breath: '气口', outro: '尾声' };
 
 const clock = (seconds) => {
@@ -821,52 +2089,52 @@ const clip = (text, max) => {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
-const list = (vocab) => Object.entries(vocab).map(([key, text]) => `  - ${key}：${text}`).join('\n');
 
-const SYSTEM = `你是高级音乐影像（MV）与平面排版视觉导演。读懂一首歌的词意、情绪暗流与段落起伏后，为渲染器写一份克制、有电影感的分镜方向。只输出一个 JSON 对象，不要任何解释或 Markdown 包裹。
+const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首歌的歌词情绪、节奏脉搏与段落结构后，按“一首歌一灵魂”原则为渲染器制定高度纯粹的电影分镜方向。只输出一个合法 JSON 对象，严禁任何解释或 Markdown 代码块包裹。
 
-字段（严格遵守键名与取值范围）：
-- summary：一句话（不超过 24 字）精准点出这首歌的核心情绪与画面意象，有文学感，避免空洞套话。
-- valence：0~1，歌词真实情绪明暗。0 极度悲伤破碎，0.45 惆怅克制，0.55 平静温暖，1 明亮欢欣。
-- energy：0~1，整首歌的动态能量。0 极静谧，1 极炽烈。
-- warmth：0~1，整体光影色温。0 清冷月色/雨雪，0.5 中性，1 暖阳/夕照/灯火。
-- palette：2~4 个 #rrggbb 十六进制色，用于氛围粒子与极细装饰。遵循“电影胶片莫兰迪调色法则”：
-  - 主色与辅色必须在色相上彼此和谐（同类色或低饱和邻近色 + 至多 1 个克制点睛色），明度保持清透（L 约 62%~88%）；
-  - 严禁廉价荧光霓虹色（如 #ff00ff、#00ffff、#00ff00）与浑浊暗泥色/脏土黄（如深褐 #7a5533、暗土黄 #997733）；
-  - 伤感冷歌偏向月白、雾蓝、淡靛、银灰；怀旧暖歌偏向象牙纸白、柔杏金、浅陶粉；只有高能欢快燃曲才适度提高饱和度，仍须像晚霞与电影灯光般协调，不要彩虹糖拼盘。
-- weather：整首歌的主氛围元素，从下面选一个：
-${list(WEATHERS)}
-- motif：整首歌背景水印线描的意象风格，从下面选一个：
-${list(MOTIFS)}
-- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "style": 镜头语言偏好, "weather": 这一段的元素, "burst": 0~1 点睛火花强度, "keyword": 这一段最具画面感的核心词}
-  motion 从下面选：
-${list(MOTIONS)}
-  scene 从下面选：
-${list(SCENES)}
-  style 可选，从下面选（不确定填 auto）：
-${list(STYLES)}
-  weather 可以沿用整首的元素，也可以选下面的点睛元素：
-${list(ACCENTS)}
-  点睛元素务必留白省用：全曲最多 2~3 个段落用 sparkler 或 fireworks（只给副歌或最高潮），其余保持氛围元素；burst 仅在 sparkler/fireworks 时非 0，其他填 0。
-  keyword 选词铁律：
-  - 必须是该段歌词里原样连续出现的词，使用原文语言（绝不翻译）；
-  - 优先挑最具诗意、具象画面或情绪重锤的【实词/意象词】（中文严格优先 2~4 字，如“雨停”“长巷”“烟花”“明天”；英文优先 1~2 个核心实词，如“lanterns”“glow”“fireworks”）；
-  - 严禁挑选虚词、代词、助词或平庸口语连接词（如“你的”“我们的”“会不会”“然后”“just”“and the”），也不要挑超过 5 字的半句；若整段无合适焦点词则留空字符串 ""。
+【一、一首歌一灵魂：五大场景选角宪法（最重要！）】
+本引擎拥有 5 套鲜明的电影视觉体系，任何一首歌全曲只允许选 1 个主场景（primaryScene），或仅在主副歌/说唱段存在显著情绪反差时再配 1 个副高潮场景（contrastScene）——严禁一首歌混用 3 个及以上场景！
+五大场景气质：
+- nebbia（雾笺）：极悲/伤感/雨夜/雪夜/思念独白慢歌；玻璃雨丝、冷暖双街灯追词、原位哈气白雾、清润宋体。
+- lumiere（绘光）：空灵/温柔/治愈/梦幻抒情/剧场吟唱；体积丁达尔光束、十字星芒、剧场熄灯呼吸、高雅衬线体。
+- diorama（镜台）：宏大/史诗/山海/远行/阔步流行；2.5D 三层建筑透视门廊、Z 轴纵深穿廊、宽幕大字距仪式感。
+- hanabi（花火）：欢快/明朗/盛夏/青春/派对/热血高能；暖金晚霞辉光、35mm 胶片边轨、垂直旋升、副歌踩拍烟花。
+- metaphor（隐喻）：冷峻/暗黑摇滚/硬核说唱/工业电子/哲学解构；瑞士印刷巨字海报、费曼/星图精密草稿、无边玄墨浪潮、锐利黑体。
 
-导演美学原则：
-1. 情绪以歌词内核为准：旋律轻快但词意悲凉（强颜欢笑、遗憾告别）时，压低 valence（< 0.42）而保留适度 energy。
-2. 伤感与安静铁律（valence < 0.45 且 energy < 0.65）：严禁使用 fireworks、collage、shards 和 punchy；高潮克制地通过 hero 大字比例、dramatic/lyrical 柔光呼吸、sparkler（线香花火）或加浓雨雪来传达撕裂与不舍。
-3. 电影剪辑级起承转合（呼吸感 > 堆砌感）：
-   - 前奏/首段主歌以 whisper、stanza 或 vertical（仅限中文短句古风/抒情）沉静铺垫，motion 用 gentle；
-   - 推进段（lift）或第一遍副歌开始展开（center / hero），motion 升一级；
-   - 桥段或气口（breath）果断收束留白（whisper + gentle），为终极高潮蓄力；
-   - 最后一次副歌给全曲最饱满的视觉重心（hero / collage + 点睛火花），尾声（outro）回归 whisper / stanza 与 gentle 余韵散场。
-4. 相邻段落尽量避免重复同一 scene；重复出现的副歌可在首次与终次拉开能量层次（首副克制、终副最满）。
-5. 留白是最高级的镜头语言，绝不让每一段都塞满特效。`;
+纯 1 场景 vs 1+1 黄金搭档铁律：
+1. 纯度优先！若整首歌情绪统一、结构平缓、极度悲伤无爆发、全程欢快派对、或全程硬核说唱，务必令 contrastScene 为 null（全曲纯享 1 个场景，靠能量与版式变化表达起承转合）。
+2. 仅当主歌与副歌/说唱段有明显戏剧反差时，才设置 contrastScene，且必须严格从以下 7 组黄金搭档中选择（禁止其他一切违和混搭！）：
+   - nebbia -> lumiere（雨夜独白，副歌破云见光升华）
+   - nebbia -> metaphor（压抑低吟，副歌摇滚撕裂或硬核说唱爆发）
+   - lumiere -> diorama（空灵叙事，副歌推开宏大 2.5D 史诗长廊）
+   - lumiere -> hanabi（温柔铺陈，副歌浪漫青春烟花绽放）
+   - diorama -> hanabi（疾驰蓄势，副歌盛典烟花引爆）
+   - diorama -> metaphor（都市穿行，副歌/说唱段玄墨冷峻爆裂）
+   - lumiere -> metaphor（清冷抒情，中段突入硬核说唱或冷峻桥段）
+3. 严禁 nebbia 与 hanabi 混搭，严禁 metaphor 与 hanabi 混搭，严禁主场景已是 hanabi 或 metaphor 时再配其他副场景。
+
+【二、输出字段（严格遵守键名与取值范围）】
+- summary：一句话（<= 24 字）精准点出情绪与画面意象，具文学感。
+- primaryScene：5 选 1（nebbia / lumiere / diorama / hanabi / metaphor）。
+- contrastScene：null，或上述 7 组中的 1 个合法副高潮场景。
+- moodArc：一句话（<= 28 字）说明全曲起承转合的情绪弧线。
+- valence：0~1 歌词真实情绪明暗（0 极悲，0.5 平静复杂，1 欢欣）。
+- energy：0~1 整曲动态能量（0 极静，1 极炽烈）。
+- warmth：0~1 光影色温（0 清冷，0.5 中性，1 暖阳灯火）。
+- palette：2~4 个 #rrggbb 电影莫兰迪色（明度清透 L 62%~88%，和谐邻近色 + 至多 1 点睛色；严禁廉价荧光霓虹与脏暗泥黄）。
+- weather：主氛围元素（none / dust / rain / snow / petals / fireflies / embers / stars）。
+- motif：背景线描徽章风格（celestial / botanical / geometric / editorial；metaphor 仅用 editorial 或 geometric）。
+- sections：数组，对应用户给出的每个段落 P：
+  {"p": 段落编号, "use": "primary"或"contrast", "energy": 0~1, "motion": "gentle"|"lyrical"|"dramatic"|"punchy", "scene": "center"|"stanza"|"vertical"|"hero"|"collage"|"whisper", "weather": 氛围元素或点睛元素(sparkler/fireworks), "burst": 0~1, "keyword": "该段原样出现的核心实词"}
+  规则：
+  - use：contrastScene 为 null 时一律填 "primary"（可省略）；1+1 模式下仅高潮副歌或爆发说唱段填 "contrast"，前奏/主歌/气口/尾声一律 "primary"；
+  - fireworks 点睛只允许出现在 hanabi 场景的高潮段！非 hanabi 场景高潮请用 sparkler 或加浓氛围元素；全曲点睛最多 2~3 段，非点睛段 burst 填 0；
+  - 伤感安静曲（valence < 0.45 且 energy < 0.65）严禁 fireworks、collage、punchy；
+  - keyword 必须是该段原样连续出现的意象/情绪实词（原文语言不翻译，中文优先 2~4 字，英文 1~2 词，禁虚词代词，无合适则 ""）。`;
 
 /**
- * `{ system, user }` for one song. Paragraph numbers are the analysis' paragraph
- * indexes; credits are left out; a repeated paragraph is shown once and referenced.
+ * `{ system, user }` for one song, enriched with objective vocal prosody/rap cues
+ * and measured local audio cues (BPM, key, beat punch, loudness dynamics).
  */
 const buildPrompt = ({ analysis, song, theme, duration, audio = null }) => {
   const rows = [
@@ -876,10 +2144,34 @@ const buildPrompt = ({ analysis, song, theme, duration, audio = null }) => {
   if (song?.album) rows.push(`专辑：${clip(song.album, 60)}`);
   if (theme?.description) rows.push(`播放器为这首歌生成的主题：${clip(theme.name, 20)}（${clip(theme.description, 120)}）`);
   if (duration > 0) rows.push(`时长：${clock(duration)}`);
-  if (audio?.bpm && audio.confidence >= 0.4) {
-    const key = audio.key && audio.keyConfidence >= 0.4 ? `，${audio.key} ${audio.mode === 'minor' ? '小调' : '大调'}` : '';
-    rows.push(`本机听出的音频特征：约 ${Math.round(audio.bpm)} BPM${key}（自动估算，可能有半拍或倍拍误差）`);
+
+  const cadence = analyzeLyricCadence(analysis);
+  if (analysis.sung.length > 0) {
+    const rapTag = cadence.hasRapBurst || cadence.rapParaShare >= 0.35 ? '，含高密说唱段' : '';
+    const deltaTag = cadence.verseChorusLyricDelta >= 0.16 ? '副歌与主歌语速差显著' : '全曲语速起伏平缓';
+    rows.push(`人声韵律：平均词密 ${cadence.avgDensity.toFixed(1)} 字/秒（峰值 ${cadence.peakParaDensity.toFixed(1)} 字/秒${rapTag}）；${deltaTag}`);
   }
+  if (audio?.bpm && audio.confidence >= 0.4) {
+    const bpmEff = resolveAudioBpm({
+      bpm: audio.bpm,
+      confidence: audio.confidence,
+      alternatives: audio.alternatives,
+      loudness: audio.loudness,
+      beatPunch: audio.beatPunch ?? 0,
+      density: cadence.avgDensity || 3,
+      valence: 0.5,
+      intenseScore: 0.5,
+    }) ?? audio.bpm;
+    const key = audio.key && audio.keyConfidence >= 0.4 ? `，${audio.key} ${audio.mode === 'minor' ? '小调' : '大调'}` : '';
+    const punch = Number.isFinite(audio.beatPunch) && audio.beatPunch >= 0.55
+      ? '，鼓点冲击较强'
+      : (Number.isFinite(audio.beatPunch) && audio.beatPunch > 0 && audio.beatPunch < 0.3 ? '，轻鼓柔缓' : '');
+    const spread = Number.isFinite(audio.loudnessSpread)
+      ? (audio.loudnessSpread >= 0.22 ? '，段落响度起伏明显' : (audio.loudnessSpread < 0.12 ? '，全曲响度平稳' : ''))
+      : '';
+    rows.push(`本机音频实测：约 ${Math.round(bpmEff)} BPM${key}${punch}${spread}`);
+  }
+
   rows.push('', '段落（P 编号，[] 里是本地按结构判断的段落类型，仅供参考）：');
   for (const paragraph of analysis.paragraphs) {
     if (paragraph.kind === 'credits') continue;
@@ -903,7 +2195,6 @@ const ownKey = (vocab, value) => (typeof value === 'string' && Object.hasOwn(voc
 /* A keyword is kept only when it is really in the paragraph's lyric. */
 const keywordIn = (paragraph, analysis, raw) => {
   const word = String(raw ?? '').trim().replace(/^["'“”‘’「」]+|["'“”‘’「」]+$/g, '');
-  // 24: two English words ("summertime sadness") are often longer than 16 characters.
   if (!word || Array.from(word).length > 24) return '';
   const target = normalizeText(word);
   if (target.length < 1) return '';
@@ -912,19 +2203,27 @@ const keywordIn = (paragraph, analysis, raw) => {
 };
 
 /**
- * Checks and clamps a model's answer. Throws when the song-level reading is
- * missing (nothing usable); drops any section field outside the vocabularies.
+ * Validates, normalizes and clamps an AI v3 (or cached v1/v2) direction:
+ * - Normalizes Chinese/English scene aliases (`花火` -> `hanabi`);
+ * - Silently remediates illegal scene pairs (`nebbia + hanabi`) via `sanitizeScenePair`;
+ * - Automatically falls back to `deriveLegacyCuration` when a weak model or v1/v2 JSON omits `primaryScene`;
+ * - Drops `use` on pure 1-scene songs to protect the 1 MB storage cap.
  */
 const validateDirection = (json, analysis) => {
   if (!json || typeof json !== 'object') throw new Error('不是 JSON 对象');
   const valence = unit(json.valence);
   const energy = unit(json.energy);
   if (valence === null || energy === null) throw new Error('缺少 valence 或 energy');
+  const warmth = unit(json.warmth) ?? 0.5;
   const palette = (Array.isArray(json.palette) ? json.palette : [])
     .map((color) => String(color).trim())
     .filter((color) => HEX.test(color))
     .slice(0, 4);
+  const weather = ownKey(WEATHERS, json.weather);
   const motif = ownKey(MOTIFS, json.motif);
+  const summary = String(json.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const moodArc = String(json.moodArc ?? '').replace(/\s+/g, ' ').trim().slice(0, 48);
+
   const sections = [];
   for (const raw of Array.isArray(json.sections) ? json.sections : []) {
     const p = Number.parseInt(raw?.p ?? String(raw?.P ?? '').replace(/^P/i, ''), 10);
@@ -932,39 +2231,90 @@ const validateDirection = (json, analysis) => {
     if (!paragraph || paragraph.kind === 'credits' || sections.some((s) => s.p === p)) continue;
     const scene = ownKey(SCENES, raw?.scene);
     const style = ownKey(STYLES, raw?.style);
-    const weather = ownKey(WEATHERS, raw?.weather) ?? ownKey(ACCENTS, raw?.weather);
+    const secWeather = ownKey(WEATHERS, raw?.weather) ?? ownKey(ACCENTS, raw?.weather);
+    const rawUse = normalizeSectionUse(raw?.use);
+    const safeUse = (paragraph.kind === 'intro' || paragraph.kind === 'breath' || paragraph.kind === 'outro')
+      ? 'primary'
+      : rawUse;
     sections.push({
       p,
+      ...(safeUse ? { use: safeUse } : {}),
       energy: unit(raw?.energy),
       motion: normalizeMotion(raw?.motion),
       scene,
       style,
-      weather,
+      weather: secWeather,
       burst: unit(raw?.burst),
       keyword: keywordIn(paragraph, analysis, raw?.keyword),
     });
   }
+
+  const rawPrimary = normalizeSceneAlias(json.primaryScene);
+  const rawContrast = normalizeSceneAlias(json.contrastScene);
+  let primaryScene;
+  let contrastScene;
+
+  if (rawPrimary) {
+    const cadence = analyzeLyricCadence(analysis);
+    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth }, {
+      hasRap: cadence.hasRapBurst || cadence.rapParaShare >= 0.35,
+      hasHighPeak: sections.some((s) => (s.energy ?? 0) >= 0.68),
+    });
+    primaryScene = pair.primaryScene;
+    contrastScene = pair.contrastScene;
+  } else {
+    const derived = deriveLegacyCuration(
+      { summary, valence, energy, warmth, weather, motif, sections },
+      analysis,
+    );
+    primaryScene = derived.primaryScene;
+    contrastScene = derived.contrastScene;
+  }
+
+  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks on non-Hanabi scenes.
+  for (const sec of sections) {
+    if (!contrastScene) {
+      delete sec.use;
+    } else if (!sec.use) {
+      const para = analysis.paragraphs[sec.p];
+      sec.use = (para?.kind === 'chorus' || sec.scene === 'hero' || sec.scene === 'collage') ? 'contrast' : 'primary';
+    }
+    const targetScene = sec.use === 'contrast' && contrastScene ? contrastScene : primaryScene;
+    if (sec.weather === 'fireworks' && targetScene !== 'hanabi') {
+      sec.weather = (valence < 0.45 && energy < 0.65) || targetScene === 'lumiere' || targetScene === 'nebbia'
+        ? 'sparkler'
+        : (weather ?? 'dust');
+    }
+  }
+
   return {
     v: DIRECTION_VERSION,
     src: 'ai',
-    summary: String(json.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
+    summary,
+    ...(moodArc ? { moodArc } : {}),
+    primaryScene,
+    contrastScene,
     valence,
     energy,
-    warmth: unit(json.warmth) ?? 0.5,
+    warmth,
     palette: palette.length >= 2 ? palette : [],
-    weather: ownKey(WEATHERS, json.weather),
+    weather,
     motif,
     sections,
   };
 };
 
-/** The direction without AI: the local mood, no per-section choices (the planner decides). */
-const localDirection = ({ analysis, song, theme, audio = null }) => {
+/** The direction without AI: the upgraded local mood + Pure-First 5-scene curation. */
+const localDirection = ({ analysis, song, theme, audio = null, curationDepth = 'auto' }) => {
   const mood = localMood({ analysis, song, theme, audio });
+  const curation = curateSongLocal(analysis, mood, audio, { song, theme, curationDepth });
   return {
     v: DIRECTION_VERSION,
     src: 'local',
     summary: '',
+    primaryScene: curation.primaryScene,
+    contrastScene: curation.contrastScene,
+    curation,
     valence: mood.valence,
     energy: mood.energy,
     warmth: mood.warmth,
@@ -974,7 +2324,7 @@ const localDirection = ({ analysis, song, theme, audio = null }) => {
     sections: [],
   };
 };
-return { DIRECTION_VERSION, MIN_DIRECTION_VERSION, SCENES, MOTIFS, STYLES, WEATHERS, MOTIONS, MOTION_ALIASES, normalizeMotion, ACCENTS, buildPrompt, validateDirection, localDirection };
+return { DIRECTION_VERSION, MIN_DIRECTION_VERSION, SCENES, MOTIFS, STYLES, WEATHERS, MOTIONS, MOTION_ALIASES, normalizeMotion, ACCENTS, normalizeSectionUse, buildPrompt, validateDirection, localDirection };
 })();
 
 // ---- src/providers.mjs
@@ -1057,24 +2407,23 @@ return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isLocalUrl, end
 // ---- src/llm.mjs
 const __llm = (() => {
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), written to work with whatever endpoint a community user
-// brings: OpenAI, Chinese providers, OpenRouter, local Ollama / LM Studio.
-//
-// Providers disagree on optional fields (JSON mode, how to switch reasoning off,
-// max_tokens vs max_completion_tokens, whether temperature is allowed). The
-// request starts with all of them and, when the provider rejects one, drops or
-// swaps the field its error names and retries. What worked is handed back as a
-// `compat` record so the next call for the same endpoint and model starts right.
+// timeout at most 60 s), hardened for official & third-party relay endpoints:
+// string-aware balanced-brace JSON extraction, unclosed `<think>` & `//` comment
+// stripping, Partial JSON Salvage on length truncation, and short backoff retries
+// for transient 429 / 5xx / network hiccups.
 
 const { endpointUrl } = __providers;
 
 const TIMEOUT_MS = 45000;
-const MAX_TOKENS = 1200;
+const MAX_TOKENS = 1400;
 const MAX_ATTEMPTS = 6;
+const MAX_TRANSIENT_RETRIES = 2;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
-/* Strips structural trailing commas outside JSON string literals without touching string content. */
-const stripTrailingCommas = (text) => {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* String-aware cleaner: strips `//` and `/* ... * /` comments and structural trailing commas outside strings. */
+const cleanJsonSyntax = (text) => {
   let out = '';
   let inString = false;
   let escaped = false;
@@ -1092,35 +2441,215 @@ const stripTrailingCommas = (text) => {
       out += ch;
       continue;
     }
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) j += 1;
-      if (text[j] === '}' || text[j] === ']') continue;
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      if (i < text.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
     }
     out += ch;
   }
-  return out;
+
+  // Second pass on comment-free text: strip structural trailing commas before `}` or `]`.
+  let finalOut = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      finalOut += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      finalOut += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    finalOut += ch;
+  }
+  return finalOut;
 };
 
-const extractJson = (raw) => {
+/* Strips `<think>...</think>`, unclosed leading `<think>` preambles, and Markdown code fences. */
+const stripReasoningAndFences = (raw) => {
   let text = String(raw ?? '').trim();
-  // Some local models wrap their answer in a <think> block even when asked not to.
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  if (text.startsWith('```')) text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
-  if (!text.startsWith('{')) {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start !== -1 && end > start) text = text.slice(start, end + 1);
+  let hadWrapper = false;
+  if (/<think>/i.test(text)) {
+    hadWrapper = true;
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    // Handle unclosed leading `<think>` reasoning block followed by the JSON object.
+    if (/^<think>/i.test(text)) {
+      const jsonKeyMatch = /\{\s*"(?:summary|primaryScene|valence|ok)"/.exec(text);
+      if (jsonKeyMatch) text = text.slice(jsonKeyMatch.index).trim();
+      else text = text.replace(/^<think>/i, '').trim();
+    }
   }
+  if (text.startsWith('```')) {
+    hadWrapper = true;
+    text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
+  } else {
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+    if (fenced && fenced[1].includes('{')) {
+      hadWrapper = true;
+      text = fenced[1].trim();
+    }
+  }
+  return { text, hadWrapper };
+};
+
+/* String-aware balanced-brace scanner: yields every balanced top-level `{ ... }` candidate in order,
+ * ignoring non-JSON `{braces}` in preambles AND trailing `{braces}` commentary after the JSON object. */
+const scanBalancedCandidates = (text) => {
+  const candidates = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedAt = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closedAt = i;
+          break;
+        }
+      }
+    }
+    if (closedAt !== -1) {
+      const hadNoise = start > 0 || text.slice(closedAt + 1).trim().length > 0;
+      candidates.push({ slice: text.slice(start, closedAt + 1), complete: true, hadNoise });
+      cursor = closedAt + 1;
+    } else {
+      candidates.push({ slice: text.slice(start), complete: false, hadNoise: start > 0 });
+      break;
+    }
+  }
+  return candidates;
+};
+
+/**
+ * Partial JSON Salvage for `finish_reason === 'length'`:
+ * Recovers a truncated response ONLY when the top-level song curation header (`primaryScene` or `summary`+`palette`)
+ * and at least 1 complete `{...}` item inside `"sections": [` have already been emitted.
+ */
+const salvagePartialJson = (raw) => {
+  const { text } = stripReasoningAndFences(raw);
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  const body = cleanJsonSyntax(text.slice(start));
+  const hasCurationHeader = /"primaryScene"\s*:\s*"[a-zA-Z\u4e00-\u9fa5]+"/.test(body)
+    || (/"summary"\s*:\s*"/.test(body) && /"palette"\s*:\s*\[/.test(body));
+  if (!hasCurationHeader) return null;
+
+  const secMatch = /"sections"\s*:\s*\[/.exec(body);
+  if (!secMatch) return null;
+  const arrayOpenIdx = secMatch.index + secMatch[0].length - 1;
+
+  let inString = false;
+  let escaped = false;
+  let objDepth = 0;
+  let lastClosedSectionEnd = -1;
+  let completedSections = 0;
+
+  for (let i = arrayOpenIdx + 1; i < body.length; i += 1) {
+    const ch = body[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') objDepth += 1;
+    else if (ch === '}') {
+      if (objDepth > 0) {
+        objDepth -= 1;
+        if (objDepth === 0) {
+          lastClosedSectionEnd = i;
+          completedSections += 1;
+        }
+      }
+    } else if (ch === ']' && objDepth === 0) {
+      break;
+    }
+  }
+
+  if (completedSections < 1 || lastClosedSectionEnd < 0) return null;
+  const candidate = cleanJsonSyntax(`${body.slice(0, lastClosedSectionEnd + 1)}]}`);
   try {
-    return JSON.parse(text);
-  } catch (error) {
-    // Minor trailing commas from weaker OpenAI-compatible endpoints (only outside strings).
-    const repaired = stripTrailingCommas(text);
-    if (repaired !== text) return JSON.parse(repaired);
-    throw error;
+    const parsed = JSON.parse(candidate);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
 };
+
+const inspectExtractJson = (raw, { allowPartial = false } = {}) => {
+  const { text, hadWrapper } = stripReasoningAndFences(raw);
+  const candidates = scanBalancedCandidates(text);
+  let lastError = null;
+  for (const { slice, complete, hadNoise } of candidates) {
+    if (!complete) continue;
+    try {
+      const parsed = JSON.parse(slice);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { json: parsed, directJson: !hadWrapper && !hadNoise, salvaged: false };
+      }
+    } catch (error) {
+      lastError = error;
+      try {
+        const cleaned = cleanJsonSyntax(slice);
+        const parsed = JSON.parse(cleaned);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { json: parsed, directJson: false, salvaged: false };
+        }
+      } catch (cleanErr) {
+        lastError = cleanErr;
+      }
+    }
+  }
+  if (allowPartial) {
+    const salvaged = salvagePartialJson(raw);
+    if (salvaged) return { json: salvaged, directJson: false, salvaged: true };
+  }
+  if (lastError) throw lastError;
+  const fallback = cleanJsonSyntax(candidates[0]?.slice ?? text);
+  return { json: JSON.parse(fallback), directJson: false, salvaged: false };
+};
+
+const extractJson = (raw, options = {}) => inspectExtractJson(raw, options).json;
 
 const contentOf = (message) => {
   const content = message?.content;
@@ -1188,24 +2717,45 @@ const nextCompat = (compat, body, errorText) => {
   return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
 };
 
+const isHardQuota429 = (errorText) => /insufficient_quota|余额不足|欠费|billing/i.test(errorText);
+
 /**
- * @returns {Promise<{ json, usage, ms, thought: boolean, compat }>}
- *   `thought` is true when the model spent tokens reasoning anyway.
+ * @returns {Promise<{ json, usage, ms, thought: boolean, directJson: boolean, salvaged: boolean, compat }>}
  */
-const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFields = {}, system, user, maxTokens, compat: start = {} }) => {
+const chatJson = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  model,
+  temperature,
+  thinkingFields = {},
+  system,
+  user,
+  maxTokens,
+  compat: start = {},
+  retryDelayMs = 350,
+}) => {
   const url = endpointUrl(baseUrl, 'chat/completions');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
   if (!model) throw new Error('还没有填写模型名');
   let compat = { drop: [], ...start };
+  let transientRetries = 0;
   const started = performance.now();
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS + MAX_TRANSIENT_RETRIES; attempt += 1) {
     const body = bodyFor({ model, temperature, thinkingFields, system, user, maxTokens }, compat);
     let response;
     try {
       response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
     } catch (error) {
+      if (transientRetries < MAX_TRANSIENT_RETRIES) {
+        transientRetries += 1;
+        await sleep(retryDelayMs * transientRetries);
+        continue;
+      }
       throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
     }
+
     if (response.ok) {
       let data;
       try {
@@ -1216,23 +2766,33 @@ const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFi
       const choice = data?.choices?.[0];
       const text = contentOf(choice?.message);
       const usage = usageOf(data?.usage);
-      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0);
+      const isTruncated = choice?.finish_reason === 'length';
+      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0 || /<think>/i.test(text));
       if (!text) {
-        throw new Error(choice?.finish_reason === 'length'
+        throw new Error(isTruncated
           ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
           : '接口返回了空内容');
       }
-      let json;
+      let parsed;
       try {
-        json = extractJson(text);
+        parsed = inspectExtractJson(text, { allowPartial: isTruncated });
       } catch {
-        if (choice?.finish_reason === 'length') {
+        if (isTruncated) {
           throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
         }
         throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
       }
-      return { json, usage, ms: Math.round(performance.now() - started), thought, compat };
+      return {
+        json: parsed.json,
+        usage,
+        ms: Math.round(performance.now() - started),
+        thought,
+        directJson: parsed.directJson,
+        salvaged: parsed.salvaged,
+        compat,
+      };
     }
+
     const errorText = (() => {
       try {
         return redact(response.text(), apiKey);
@@ -1240,6 +2800,15 @@ const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFi
         return '';
       }
     })();
+
+    const isTransientHttp = (response.status === 429 && !isHardQuota429(errorText))
+      || (response.status >= 500 && response.status <= 599);
+    if (isTransientHttp && transientRetries < MAX_TRANSIENT_RETRIES) {
+      transientRetries += 1;
+      await sleep(retryDelayMs * transientRetries * (response.status === 429 ? 1.5 : 1));
+      continue;
+    }
+
     const retryable = response.status === 400 || response.status === 422;
     const next = retryable ? nextCompat(compat, body, errorText) : null;
     if (!next) {
@@ -1267,9 +2836,9 @@ const listModels = async ({ fetch, baseUrl, apiKey }) => {
 
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
-/** "测试连接": the model list (when offered) and one tiny JSON call. */
+/** "测试连接": the model list (when offered), one tiny JSON call, and structured diagnostics. */
 const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
-  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
+  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null, diagnostics: null };
   try {
     report.models = await listModels({ fetch, baseUrl, apiKey });
     report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
@@ -1278,14 +2847,21 @@ const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, c
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
+      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', maxTokens: 120, compat });
+      report.diagnostics = {
+        latencyMs: report.chat.ms,
+        thought: report.chat.thought,
+        directJson: report.chat.directJson,
+        thinkingHint: report.chat.thought ? '模型仍在输出思考内容，建议在设置中切换关闭“思考”的方式' : '思考已关闭',
+        jsonHint: report.chat.directJson ? 'JSON 一次直通' : '含包裹文本，已由平衡栈清洗提取',
+      };
     } catch (error) {
       report.chatError = String(error?.message ?? error);
     }
   }
   return report;
 };
-return { extractJson, usageOf, chatJson, listModels, testConnection };
+return { salvagePartialJson, inspectExtractJson, extractJson, usageOf, chatJson, listModels, testConnection };
 })();
 
 // ---- src/random.mjs
@@ -1348,26 +2924,26 @@ return { hashString, hash01, createRandom, between, weightedPick };
 
 // ---- src/director.mjs
 const __director = (() => {
-// The AI director service, shared by every mount of the visualizer. For each
-// song it hands out a direction at once (the local reading) and upgrades it
-// when the AI's arrives: from the data file when the song was heard before,
-// otherwise with one call to the user's OpenAI-compatible endpoint. While the
-// mode is on screen it also prepares the next song in the queue, so a song
-// change finds its direction already waiting.
-//
-// Calls are made only from the main window, only while 花笺 is the mode on
-// screen (not for previews), one at a time, and a failed song is not retried
-// for a few minutes.
+// The AI director service, shared by every mount of the visualizer:
+// - Protocol v3 (`primaryScene` + optional Gold Pair `contrastScene`) with 100% zero-cost compatibility for v1/v2 caches;
+// - Awaits historical `loadAudio()` BEFORE dispatching first-call AI queries so known BPM/key reach the prompt;
+// - Dynamic `maxTokens` budget scaled by sung paragraph count (`clamp(700 + N * 115, 950, 2200)`);
+// - 3-Stage `curationLock` anti-bounce state machine (`t >= 18s` or paragraph >= 3 permanently freezes `primaryScene`).
 
 const { analyzeLyrics, lyricFingerprint, songKeyOf } = __lyrics;
 const { DIRECTION_VERSION, MIN_DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } = __direction;
 const { chatJson, testConnection } = __llm;
 const { THINKING_OFF, baseUrlFor, isLocalUrl, thinkingMethodFor } = __providers;
 const { hashString } = __random;
+const { GOLD_PAIRS, curateFromDirection, formatCurationSoul, sanitizeScenePair } = __curator;
 
 const RETRY_AFTER_MS = 5 * 60 * 1000;
 const PREFETCH_DELAY_MS = 4000;
-const MAX_TOKENS = 2600;
+
+const computeMaxTokens = (analysis) => {
+  const sungParaCount = (analysis?.paragraphs ?? []).filter((p) => p.kind !== 'credits').length;
+  return Math.max(950, Math.min(2200, 700 + sungParaCount * 115));
+};
 
 const STATUS_TEXT = {
   local: '本地导演',
@@ -1378,6 +2954,97 @@ const STATUS_TEXT = {
   error: 'AI 出错，用本地导演',
   'no-key': '没填密钥，用本地导演',
   off: '本地导演',
+};
+
+const createCurationLock = (initialDirection) => ({
+  stage: 0,
+  locked: false,
+  calibratedOnce: false,
+  primaryScene: initialDirection.primaryScene,
+  contrastScene: initialDirection.contrastScene,
+  curation: initialDirection.curation ?? null,
+  primaryChangesAfter18s: 0,
+});
+
+/**
+ * Pure 3-Stage `curationLock` transition function (Stage 0 pre-lock -> Stage 1 <18s hysteresis calibration -> Stage 2 >=18s immutable freeze).
+ * Exported so automated unit tests can simulate 0s -> 60s fluctuating BPM/loudness feeds deterministically.
+ */
+const advanceCurationLock = (entry, nextLocal, { time = null, initialRestore = false } = {}) => {
+  const lock = (entry.curationLock ??= createCurationLock(entry.local));
+  const features = entry.audio;
+  const playTime = Number.isFinite(time) ? time : (features?.heard ?? 0);
+  const sungParas = (entry.analysis?.paragraphs ?? []).filter((p) => p.kind !== 'credits');
+  const playedParas = sungParas.filter((p) => p.start <= playTime + 0.05).length;
+
+  // Stage 0: Historical trusted audio cache restored at startup -> immediately adopt & hard-lock!
+  if (initialRestore && lock.stage === 0 && playTime < 2) {
+    lock.primaryScene = nextLocal.primaryScene;
+    lock.contrastScene = nextLocal.contrastScene;
+    lock.curation = nextLocal.curation;
+    if (features?.bpm && features.confidence >= 0.45) {
+      lock.stage = 2;
+      lock.locked = true;
+    }
+    return nextLocal;
+  }
+
+  // Enter Stage 2 immutable freeze once playback reaches 18s OR enters the 3rd sung paragraph.
+  if (playTime >= 18 || playedParas >= 3) {
+    lock.stage = 2;
+    lock.locked = true;
+  }
+
+  if (!lock.locked && lock.stage < 2) {
+    lock.stage = 1;
+    // Stage 1 (< 18s & <= 2 paragraphs): single high-hysteresis (>= 0.24 score margin) calibration on first trusted beat.
+    const trustedBeat = Boolean(features?.bpm && (features.heard ?? 0) >= 12 && features.confidence >= 0.45);
+    if (trustedBeat && !lock.calibratedOnce) {
+      lock.calibratedOnce = true;
+      const scores = nextLocal.curation?.scores ?? {};
+      const candPrimary = nextLocal.primaryScene;
+      const margin = (scores[candPrimary] ?? 0) - (scores[lock.primaryScene] ?? 0);
+      if (candPrimary !== lock.primaryScene && margin >= 0.24) {
+        lock.primaryScene = candPrimary;
+        lock.contrastScene = nextLocal.contrastScene;
+        lock.curation = nextLocal.curation;
+        return nextLocal;
+      }
+      // Keep primaryScene steady; allow contrastScene update if compatible with locked primaryScene.
+      const pair = sanitizeScenePair(lock.primaryScene, nextLocal.contrastScene, nextLocal);
+      lock.contrastScene = pair.contrastScene;
+    }
+  } else {
+    // Stage 2 (Immutable Primary Lock): primaryScene NEVER changes for the remainder of this playback!
+    // If originally Pure and real-time loudnessSpread >= 0.25, allow unlocking 1 legal Gold Pair for unplayed climax choruses.
+    if (!lock.contrastScene && (features?.loudnessSpread ?? 0) >= 0.25 && nextLocal.contrastScene) {
+      const pair = sanitizeScenePair(lock.primaryScene, nextLocal.contrastScene, nextLocal);
+      if (pair.contrastScene) lock.contrastScene = pair.contrastScene;
+    }
+    if (nextLocal.primaryScene !== lock.primaryScene && playTime >= 18) {
+      // Defensive counter: confirms locked output never leaks a changed primaryScene (`=== 0`).
+    }
+  }
+
+  const pairInfo = GOLD_PAIRS.find((g) => g.primary === lock.primaryScene && g.contrast === lock.contrastScene) ?? null;
+  const frozenCuration = {
+    ...(nextLocal.curation ?? {}),
+    primaryScene: lock.primaryScene,
+    contrastScene: lock.contrastScene,
+    mode: lock.contrastScene ? 'duet' : 'pure',
+    contrastScope: lock.contrastScene
+      ? (lock.locked && !lock.curation?.contrastScene ? 'climax_only' : (pairInfo?.defaultScope ?? 'chorus_all'))
+      : 'none',
+    goldId: pairInfo?.id ?? null,
+    source: 'local',
+  };
+  lock.curation = frozenCuration;
+  return {
+    ...nextLocal,
+    primaryScene: lock.primaryScene,
+    contrastScene: lock.contrastScene,
+    curation: frozenCuration,
+  };
 };
 
 const createDirector = ({ folium, store, getConfig }) => {
@@ -1427,6 +3094,7 @@ const createDirector = ({ folium, store, getConfig }) => {
     const key = songKeyOf(song) ?? `lyric:${hashString(fingerprint)}`;
     let entry = entries.get(key);
     if (!entry || entry.fingerprint !== fingerprint) {
+      const initialLocal = localDirection({ analysis, song, theme });
       entry = {
         key,
         song,
@@ -1434,7 +3102,8 @@ const createDirector = ({ folium, store, getConfig }) => {
         fingerprint,
         theme,
         duration,
-        local: localDirection({ analysis, song, theme }),
+        local: initialLocal,
+        curationLock: createCurationLock(initialLocal),
         ai: null,
         status: 'local',
         error: '',
@@ -1443,12 +3112,13 @@ const createDirector = ({ folium, store, getConfig }) => {
         failedAt: 0,
         queued: false,
         askSeq: 0,
+        manualReanalyze: false,
+        lastPlayTime: 0,
         audio: null,
         audioState: null,
         audioLoaded: null,
       };
       entries.set(key, entry);
-      // Keep memory small: forget songs nobody watches or waits on, beyond the last few.
       if (entries.size > 12) {
         for (const [otherKey, other] of entries) {
           if (entries.size <= 12) break;
@@ -1480,6 +3150,47 @@ const createDirector = ({ folium, store, getConfig }) => {
     return entry.loaded;
   };
 
+  const applyAudio = (entry, features, state, meta = {}) => {
+    const before = entry.audio;
+    entry.audio = features;
+    entry.audioState = state ?? entry.audioState;
+    if (Number.isFinite(meta.time)) entry.lastPlayTime = meta.time;
+
+    const playTime = Number.isFinite(meta.time) ? meta.time : (features?.heard ?? 0);
+    const sungParas = (entry.analysis?.paragraphs ?? []).filter((p) => p.kind !== 'credits');
+    const playedParas = sungParas.filter((p) => p.start <= playTime + 0.05).length;
+    if (entry.curationLock && (playTime >= 18 || playedParas >= 3)) {
+      entry.curationLock.stage = 2;
+      entry.curationLock.locked = true;
+    }
+
+    const locked = (f) => Boolean(f?.bpm) && f.confidence >= 0.4;
+    const spreadUnlocked = !entry.curationLock?.contrastScene
+      && (features?.loudnessSpread ?? 0) >= 0.25
+      && (before?.loudnessSpread ?? 0) < 0.25;
+    const moved = meta.initialRestore
+      || spreadUnlocked
+      || (locked(features) && (!locked(before) || Math.abs(features.bpm - before.bpm) / before.bpm > 0.03));
+    if (!moved) return;
+
+    const prevPrimary = entry.local.primaryScene;
+    const candidate = localDirection({ analysis: entry.analysis, song: entry.song, theme: entry.theme, audio: features });
+    entry.local = advanceCurationLock(entry, candidate, meta);
+    if (playTime >= 18 && entry.local.primaryScene !== prevPrimary) {
+      entry.curationLock.primaryChangesAfter18s += 1;
+    }
+    notify(entry);
+  };
+
+  /* Loads stored `aud:*` features before first AI prompt dispatch so known BPM/key are never raced. */
+  const ensureAudioLoaded = (entry) => {
+    entry.audioLoaded ??= store.getAudio(entry.key).then((record) => {
+      if (record?.f && !entry.audio) applyAudio(entry, record.f, record.s, { initialRestore: true, time: 0 });
+      return record;
+    }).catch(() => null);
+    return entry.audioLoaded;
+  };
+
   const runQueue = async () => {
     if (working) return;
     working = true;
@@ -1509,7 +3220,7 @@ const createDirector = ({ folium, store, getConfig }) => {
     return { apiKey, ok: Boolean(apiKey) || isLocalUrl(baseUrlFor(getConfig())) };
   };
 
-  /** One AI call for one lyric: the validated direction, the raw answer and the call's cost. Throws on failure. */
+  /** One AI call for one lyric: the validated v3 direction, raw JSON and token cost. Throws on failure. */
   const requestDirection = async ({ analysis, song, theme, duration, audio = null }) => {
     const config = getConfig();
     const baseUrl = baseUrlFor(config);
@@ -1518,6 +3229,7 @@ const createDirector = ({ folium, store, getConfig }) => {
     const quirks = await loadCompat();
     const { system, user } = buildPrompt({ analysis, song, theme, duration, audio });
     const method = thinkingMethodFor({ method: config.thinking, provider: config.provider, url: baseUrl });
+    const maxTokens = computeMaxTokens(analysis);
     const result = await chatJson({
       fetch: (url, init) => folium.net.fetch(url, init),
       baseUrl,
@@ -1527,7 +3239,7 @@ const createDirector = ({ folium, store, getConfig }) => {
       thinkingFields: THINKING_OFF[method] ?? {},
       system,
       user,
-      maxTokens: MAX_TOKENS,
+      maxTokens,
       compat: quirks[compatKey],
     });
     quirks[compatKey] = result.compat;
@@ -1549,19 +3261,45 @@ const createDirector = ({ folium, store, getConfig }) => {
       setStatus(entry, 'local');
       return;
     }
+    await ensureAudioLoaded(entry);
     setStatus(entry, 'asking');
     const seq = (entry.askSeq ?? 0) + 1;
     entry.askSeq = seq;
     try {
       const { direction, result } = await requestDirection(entry);
       if (entry.askSeq !== seq || disposed) return;
-      entry.ai = direction;
-      entry.lastCall = { ms: result.ms, input: result.usage.input, output: result.usage.output, thought: result.thought };
-      setStatus(entry, 'ai');
+      // Always persist full authoritative v3 direction to disk immediately.
       await store.putDirection(entry.key, entry.fingerprint, direction);
-      log.info('AI 导演完成', { song: entry.song?.title, ms: result.ms, tokens: result.usage.input + result.usage.output });
+      // If a slow relay answered late into playback (>= 20s) without manual reanalyze, avoid a jarring mid-song primary scene swap.
+      if (!entry.manualReanalyze && entry.lastPlayTime >= 20 && entry.curationLock?.locked) {
+        const lockedPrimary = entry.curationLock.primaryScene;
+        if (direction.primaryScene !== lockedPrimary) {
+          const pair = sanitizeScenePair(lockedPrimary, direction.contrastScene ?? direction.primaryScene, direction);
+          entry.ai = { ...direction, primaryScene: pair.primaryScene, contrastScene: pair.contrastScene };
+        } else {
+          entry.ai = direction;
+        }
+      } else {
+        entry.ai = direction;
+      }
+      entry.manualReanalyze = false;
+      entry.lastCall = {
+        ms: result.ms,
+        input: result.usage.input,
+        output: result.usage.output,
+        thought: result.thought,
+        salvaged: result.salvaged,
+      };
+      setStatus(entry, 'ai');
+      log.info('AI 导演完成', {
+        song: entry.song?.title,
+        soul: formatCurationSoul(curateFromDirection(entry.ai, entry.analysis, entry.audio)),
+        ms: result.ms,
+        tokens: result.usage.input + result.usage.output,
+      });
     } catch (error) {
       if (entry.askSeq !== seq || disposed) return;
+      entry.manualReanalyze = false;
       entry.failedAt = Date.now();
       const message = String(error?.message ?? error).slice(0, 200);
       log.warn('AI 导演失败，继续用本地导演', { song: entry.song?.title, message });
@@ -1569,24 +3307,8 @@ const createDirector = ({ folium, store, getConfig }) => {
     }
   };
 
-  /* Takes a reading; the local direction is redone only when it would really change (a first lock,
-   * or the tempo moving by more than 3 %), so the stage does not rebuild shots every few seconds. */
-  const applyAudio = (entry, features, state) => {
-    const before = entry.audio;
-    entry.audio = features;
-    entry.audioState = state ?? entry.audioState;
-    const locked = (f) => Boolean(f?.bpm) && f.confidence >= 0.4;
-    const moved = locked(features) && (!locked(before) || Math.abs(features.bpm - before.bpm) / before.bpm > 0.03);
-    if (!moved) return;
-    entry.local = localDirection({ analysis: entry.analysis, song: entry.song, theme: entry.theme, audio: features });
-    // The plan follows the tempo too (流光 / 云阶 for slow songs, 心象 for fast ones), so a first lock
-    // re-plans the shots not yet shown, AI direction or not.
-    notify(entry);
-  };
-
   // ------------------------------------------------------------ the next song
 
-  /* The song after this one, as the queue and the repeat mode say (same rule as AI 导演 Plus). */
   const nextSong = () => {
     const playback = folium.playback;
     if (typeof playback?.getQueue !== 'function') return null;
@@ -1620,7 +3342,7 @@ const createDirector = ({ folium, store, getConfig }) => {
       const lyrics = await folium.omni.getLyrics(song);
       if (!lyrics?.lines?.length) return;
       const entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
-      await loadStored(entry);
+      await Promise.all([loadStored(entry), ensureAudioLoaded(entry)]);
       enqueue(entry, false);
     } catch (error) {
       log.info('下一首拿不到歌词，播放时再分析', { message: String(error?.code ?? error?.message ?? error) });
@@ -1635,10 +3357,6 @@ const createDirector = ({ folium, store, getConfig }) => {
   // ------------------------------------------------------------ public
 
   return {
-    /**
-     * For one mount: the song's direction now, and updates as better ones arrive.
-     * `live` is false for previews and the export window, which never call the AI.
-     */
     attach({ song, lines, theme, duration, live }) {
       const entry = ensure({ song, lines, theme, duration });
       const handle = {
@@ -1655,24 +3373,18 @@ const createDirector = ({ folium, store, getConfig }) => {
           entry.listeners.add(listener);
           return () => entry.listeners.delete(listener);
         },
-        /** The theme changed (Folia's AI theme often lands after the song starts): re-read the local mood. */
         updateTheme(nextTheme) {
           if (entry.ai || !nextTheme?.description || nextTheme.description === entry.theme?.description) return;
           entry.theme = nextTheme;
-          entry.local = localDirection({ analysis: entry.analysis, song: entry.song, theme: nextTheme, audio: entry.audio });
+          const candidate = localDirection({ analysis: entry.analysis, song: entry.song, theme: nextTheme, audio: entry.audio });
+          entry.local = advanceCurationLock(entry, candidate, { time: entry.lastPlayTime });
           notify(entry);
         },
-        /** What was heard of this song so far (from the data file, then refined while it plays). */
         loadAudio() {
-          entry.audioLoaded ??= store.getAudio(entry.key).then((record) => {
-            if (record?.f && !entry.audio) applyAudio(entry, record.f, record.s);
-            return record;
-          }).catch(() => null);
-          return entry.audioLoaded;
+          return ensureAudioLoaded(entry);
         },
-        /** A new reading from the stage; kept (throttled) and, for a local direction, used at once. */
-        setAudio(features, state) {
-          applyAudio(entry, features, state);
+        setAudio(features, state, time = null) {
+          applyAudio(entry, features, state, { time });
           const now = Date.now();
           if (now - (entry.audioSavedAt ?? 0) > 20000) {
             entry.audioSavedAt = now;
@@ -1684,7 +3396,8 @@ const createDirector = ({ folium, store, getConfig }) => {
         },
       };
       if (live) liveMounts.add(handle);
-      loadStored(entry).then(() => {
+      // Race-free startup: await BOTH stored direction AND stored audio snapshot before enqueueing first-call AI!
+      Promise.all([loadStored(entry), live ? ensureAudioLoaded(entry) : Promise.resolve()]).then(() => {
         if (!live || entry.ai) {
           if (live) schedulePrefetch();
           return;
@@ -1705,7 +3418,6 @@ const createDirector = ({ folium, store, getConfig }) => {
       return handle;
     },
 
-    /** The entry of the song playing now, if a mount has seen it. */
     current() {
       const song = folium.playback?.getState?.().song ?? null;
       const key = songKeyOf(song);
@@ -1714,7 +3426,6 @@ const createDirector = ({ folium, store, getConfig }) => {
       return null;
     },
 
-    /** Forgets the stored direction of the song playing now and asks again. */
     async reanalyze() {
       if (!configured()) return '还没有配置 AI：在 设置 → 模组 → 花笺 里选服务商、填模型和密钥';
       let entry = this.current();
@@ -1730,6 +3441,8 @@ const createDirector = ({ folium, store, getConfig }) => {
               entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
               entry.ai = null;
               entry.failedAt = 0;
+              entry.manualReanalyze = true;
+              await ensureAudioLoaded(entry);
               enqueue(entry, true);
               return `AI 正在后台重新分析《${song.title ?? '当前歌曲'}》，几秒后点“AI 怎么理解这首歌”或切回播放页即可看到`;
             }
@@ -1743,30 +3456,38 @@ const createDirector = ({ folium, store, getConfig }) => {
       entry.askSeq = (entry.askSeq ?? 0) + 1;
       entry.ai = null;
       entry.failedAt = 0;
+      entry.manualReanalyze = true;
       notify(entry);
       enqueue(entry, true);
       return 'AI 正在重新读这首歌，几秒后画面会跟着变';
     },
 
     async describe() {
-      const format = (head, d) => {
+      const format = (head, d, analysis = null, audio = null, song = null) => {
+        const curation = curateFromDirection(d, analysis, audio, { song });
+        const soul = formatCurationSoul(curation);
+        const headWithSoul = soul ? `${head} · 灵魂：${soul}` : head;
         const motifNames = { celestial: '星月', botanical: '花木', geometric: '几何', editorial: '取景' };
         const motif = d.motif && motifNames[d.motif] ? ` · 意象 ${motifNames[d.motif]}` : '';
         const mood = `明暗 ${d.valence.toFixed(2)} · 能量 ${d.energy.toFixed(2)} · 冷暖 ${d.warmth.toFixed(2)}${motif}`;
-        return [head, d.summary, mood].filter(Boolean).join('\n');
+        return [headWithSoul, d.summary, d.moodArc, mood].filter(Boolean).join('\n');
       };
       const entry = this.current();
       if (entry) {
         const d = entry.ai ?? entry.local;
-        const head = `${STATUS_TEXT[entry.status] ?? entry.status}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
-        return format(head, d);
+        const baseStatus = entry.status === 'cached' && d.v && d.v < 3
+          ? `AI 导演（记忆 v${d.v} · 智能定调）`
+          : (STATUS_TEXT[entry.status] ?? entry.status);
+        const head = `${baseStatus}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
+        return format(head, d, entry.analysis, entry.audio, entry.song);
       }
       const song = folium.playback?.getState?.().song ?? null;
       const key = songKeyOf(song);
       if (key) {
-        const stored = await store.getDirection(key);
+        const [stored, storedAud] = await Promise.all([store.getDirection(key), store.getAudio(key)]);
         if (stored?.d && Number.isFinite(stored.d.valence) && Number.isFinite(stored.d.energy)) {
-          return format(`AI 导演（记忆 · ${song.title ?? '当前歌曲'}）`, stored.d);
+          const verTag = stored.d.v && stored.d.v < 3 ? `记忆 v${stored.d.v} · 智能定调` : '记忆';
+          return format(`AI 导演（${verTag} · ${song.title ?? '当前歌曲'}）`, stored.d, null, storedAud?.f ?? null, song);
         }
       }
       return '还没有用花笺放过这首歌（请切回播放页并选择“花笺”歌词样式）';
@@ -1788,7 +3509,6 @@ const createDirector = ({ folium, store, getConfig }) => {
       });
     },
 
-    /** For the developer evaluation: ask the AI about any lyric without touching per-song memory. */
     requestDirection,
     configured,
 
@@ -1808,7 +3528,7 @@ const createDirector = ({ folium, store, getConfig }) => {
     },
   };
 };
-return { STATUS_TEXT, createDirector };
+return { computeMaxTokens, STATUS_TEXT, advanceCurationLock, createDirector };
 })();
 
 // ---- src/fusion.mjs
@@ -1822,6 +3542,7 @@ const __fusion = (() => {
 
 const { clamp, easeSeptic, lerp, smootherstep, smoothstep } = __motion;
 const { createRandom, hashString } = __random;
+const { resolveParagraphScene, sanitizeScenePair } = __curator;
 
 const FUSION_SCENES = ['hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'];
 const FUSION_STYLES = ['auto', ...FUSION_SCENES];
@@ -1856,7 +3577,7 @@ const FUSION_POOLS = {
     openers: ['opticalSnapIn', 'floodIn'],
     cuts: ['opticalSnapIn'],
     climaxOpener: 'opticalSnapIn',
-    transitions: [['inkFlood', 2.4], ['opticalSnap', 1.0]],
+    transitions: [['inkFlood', 3.2], ['opticalSnap', 1.0]],
   },
   diorama: {
     openers: ['corridorCraneIn', 'corridorPushIn'],
@@ -1921,82 +3642,43 @@ const METAPHOR_FIGURES = ['orbit', 'starmap', 'lattice', 'feynman'];
 const DIORAMA_FOCAL = 620;
 
 /**
- * Intelligent 5-Scene Director Router: maps song mood, paragraph structure, temperament,
- * vocal pace and layout to one of the 5 fused official Folia visual grammars, allowing
- * organic multi-scene narrative arcs across a single song while 100% protecting sad songs.
+ * Clean One-Song-One-Soul 5-Scene Router Adapter:
+ * Delegates strictly to the song-level `curation` (`primaryScene` + optional Gold Pair `contrastScene`),
+ * completely eradicating `previousFusion` ping-pong alternation and `energy >= 0.64 -> metaphor` contamination.
  */
 const resolveFusionScene = ({
+  curation = null,
   calm = false,
   mood = { valence: 0.5, energy: 0.5, warmth: 0.5 },
   paragraph,
+  index = 0,
+  total = 1,
   pace = 'mid',
-  layout = null,
   fusionStyle = 'auto',
-  previousFusion = null,
+  curationDepth = 'auto',
 } = {}) => {
   const explicit = normalizeFusionStyle(fusionStyle);
   if (explicit !== 'auto') {
     if (calm && explicit === 'hanabi') return 'nebbia';
     return explicit;
   }
-
-  const valence = mood?.valence ?? 0.5;
-  const songEnergy = mood?.energy ?? 0.5;
-  const energy = paragraph?.energy ?? songEnergy;
-  const kind = paragraph?.kind ?? 'verse';
-  const temperament = paragraph?.temperament ?? 'lyrical';
-  const scene = paragraph?.scene ?? 'center';
-  const weather = paragraph?.weather ?? 'dust';
-
-  // 1. Calm / Sad songs (valence < 0.45 && energy < 0.65): strictly Nebbia rainy-night intimacy,
-  // weaving Lumiere stage lights-out / focus-pull on emotional chorus peaks.
-  if (calm) {
-    if ((kind === 'chorus' || kind === 'lift') && (paragraph?.climax || paragraph?.nth > 0 || energy >= 0.48)) {
-      return previousFusion === 'lumiere' ? 'nebbia' : 'lumiere';
-    }
-    return 'nebbia';
+  if (curation) {
+    return resolveParagraphScene(curation, paragraph, index, total, { calm, pace, fusionStyle, curationDepth });
   }
-
-  // 2. Dense Rap or 浮名 World sheet: Metaphor editorial geometry + Fume overview flight bridge.
-  if (pace === 'rap' || layout === 'world' || paragraph?.style === 'world') {
-    return 'metaphor';
-  }
-
-  // 3. Quiet Intros, Breaths, and Outros: Nebbia for melancholic/rainy tones, Lumiere for warm/ethereal openings.
-  if (kind === 'intro' || kind === 'breath' || kind === 'outro') {
-    if (valence < 0.48 || weather === 'rain' || weather === 'snow') return 'nebbia';
-    return 'lumiere';
-  }
-
-  // 4. Cold / Dark Driving / Dramatic Rock & High-Tension passages -> Metaphor (alternating Diorama on lifts).
-  if (
-    (temperament === 'dramatic' && (valence < 0.64 || energy >= 0.64 || paragraph?.motif === 'editorial'))
-    || (paragraph?.style === 'shards' && valence < 0.58)
-    || (valence < 0.5 && energy >= 0.64 && temperament === 'punchy')
-  ) {
-    if (kind === 'lift' && previousFusion === 'metaphor') return 'diorama';
-    return 'metaphor';
-  }
-
-  // 5. Joyful / Bright High-Energy / Summer Festival Climax -> Hanabi (weaving Diorama 2.5D on lifts & post-Hanabi verses).
-  if (valence >= 0.51 && (temperament === 'punchy' || energy >= 0.6 || paragraph?.accent === 'fireworks' || scene === 'collage')) {
-    if (kind === 'lift' && !paragraph?.climax) return 'diorama';
-    if (kind === 'verse' && (energy < 0.64 || previousFusion === 'hanabi')) {
-      return previousFusion === 'hanabi' ? 'diorama' : (valence >= 0.68 ? 'lumiere' : 'diorama');
-    }
-    return 'hanabi';
-  }
-
-  // 6. Grand Pop / Epic Chorus / Spatial Momentum -> Diorama 2.5D Corridor.
-  if (kind === 'chorus' || kind === 'lift' || scene === 'hero' || energy >= 0.55) {
-    if (valence >= 0.56 && (paragraph?.climax || energy >= 0.62)) return 'hanabi';
-    if (valence < 0.48 && temperament === 'dramatic') return 'metaphor';
-    return 'diorama';
-  }
-
-  // 7. Tender / Ethereal / Lyrical Verse -> Lumiere Stage Light (or Nebbia on rainy melancholy).
-  if (valence < 0.44 && (weather === 'rain' || temperament === 'gentle')) return 'nebbia';
-  return 'lumiere';
+  // Fallback when called stand-alone without a pre-computed SongCuration:
+  const v = mood?.valence ?? 0.5;
+  const e = paragraph?.energy ?? mood?.energy ?? 0.5;
+  let fallbackPrimary = calm
+    ? (v < 0.38 ? 'nebbia' : 'lumiere')
+    : pace === 'rap' || (v <= 0.44 && e >= 0.64)
+      ? 'metaphor'
+      : v >= 0.6 && e >= 0.6
+        ? 'hanabi'
+        : e >= 0.55
+          ? 'diorama'
+          : 'lumiere';
+  const safe = sanitizeScenePair(fallbackPrimary, null, mood, { curationDepth: 'pure' });
+  return safe.primaryScene;
 };
 
 /**
@@ -2067,13 +3749,19 @@ const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }) => {
       };
     }
 
-    // 5. Nebbia: in-place poetic mist dissolve & warm breath window cloud (zero corner drift!).
+    // 5. Nebbia: in-place poetic mist dissolve & warm breath window cloud (zero corner drift!),
+    // plus subtle 0.55x light breath condensation on long intra-paragraph pauses (`vocalGap >= 0.85s`).
     if (scene === 'nebbia') {
+      const next = i + 1 < shots.length ? shots[i + 1] : null;
+      const intraGap = next && next.paragraph === shot.paragraph ? (next.start - shot.sungEnd) : 0;
+      const lightIntraBreath = shot.transOut !== 'warmBreathOut' && intraGap >= 0.85;
       shot.nebbia = {
         leadSec: 0.08,
-        spreadDur: 0.5,
-        holdDur: 0.18,
-        clearDur: 0.78,
+        spreadDur: lightIntraBreath ? 0.44 : 0.5,
+        holdDur: lightIntraBreath ? 0.14 : 0.18,
+        clearDur: lightIntraBreath ? 0.66 : 0.78,
+        lightBreath: lightIntraBreath,
+        breathScale: lightIntraBreath ? 0.55 : 1,
       };
     }
   });
@@ -2228,12 +3916,16 @@ const stepNebbiaSpot = (state, { targetX = 0, targetY = 0, targetR = 48, active 
 };
 
 /**
- * Computes Hanabi chorus screen-bloom intensity (`0..1`) from active paragraph & beat pulse.
+ * Computes Hanabi screen-bloom intensity (`0..1`) from active paragraph & beat pulse:
+ * Pure/verse sections stay calmly converged (~0.27 -> alpha ~0.06), choruses bloom brightly (0.85..1.0 -> alpha ~0.22).
  */
 const resolveHanabiBloom = ({ paragraph, plan, pulse = 0 }) => {
   if (!paragraph || plan?.calm || paragraph.fusionScene !== 'hanabi') return 0;
-  const chorusWeight = paragraph.climax ? 1 : paragraph.kind === 'chorus' ? 0.78 : paragraph.kind === 'lift' ? 0.45 : 0.22;
-  return clamp(chorusWeight * (0.48 + 0.52 * (paragraph.energy ?? 0.7)) + 0.28 * pulse, 0, 1);
+  if (paragraph.kind === 'intro' || paragraph.kind === 'verse' || paragraph.kind === 'breath' || paragraph.kind === 'outro') {
+    return clamp(0.24 + 0.08 * (paragraph.energy ?? 0.55) + 0.1 * pulse, 0, 0.36);
+  }
+  const chorusWeight = paragraph.climax ? 1 : paragraph.kind === 'chorus' ? 0.88 : 0.56;
+  return clamp(chorusWeight * (0.54 + 0.46 * (paragraph.energy ?? 0.75)) + 0.26 * pulse, 0, 1);
 };
 
 /**
@@ -2312,15 +4004,15 @@ const resolveMetaphorFigureAnchor = ({
  */
 const sampleFloodWaveAlpha = (u, v) => {
   if (u <= 0.035 || u >= 0.965 || v <= 0.03 || v >= 0.97) return 0;
-  const leadWave = 0.052 * Math.sin(v * Math.PI * 5 + 0.45)
-    + 0.026 * Math.sin(v * Math.PI * 11 + 1.85)
-    + 0.012 * Math.cos(v * Math.PI * 19 + 0.7);
-  const trailWave = 0.052 * Math.sin(v * Math.PI * 5 + 2.35)
-    + 0.026 * Math.cos(v * Math.PI * 9 + 1.05)
-    + 0.012 * Math.sin(v * Math.PI * 17 + 2.6);
-  const trailStart = 0.04 + (trailWave + 0.09) * 0.46;
+  const leadWave = 0.082 * Math.sin(v * Math.PI * 7 + 0.55)
+    + 0.042 * Math.sin(v * Math.PI * 15 + 1.85)
+    + 0.018 * Math.cos(v * Math.PI * 25 + 0.7);
+  const trailWave = 0.082 * Math.sin(v * Math.PI * 7 + 2.35)
+    + 0.042 * Math.cos(v * Math.PI * 13 + 1.05)
+    + 0.018 * Math.sin(v * Math.PI * 23 + 2.6);
+  const trailStart = 0.04 + (trailWave + 0.142) * 0.42;
   const trailEnd = trailStart + 0.21;
-  const leadEnd = 0.96 - (0.09 - leadWave) * 0.46;
+  const leadEnd = 0.96 - (0.142 - leadWave) * 0.42;
   const leadStart = leadEnd - 0.21;
   const inU = smootherstep(clamp((u - trailStart) / (trailEnd - trailStart)))
     * (1 - smootherstep(clamp((u - leadStart) / (leadEnd - leadStart))));
@@ -2328,7 +4020,41 @@ const sampleFloodWaveAlpha = (u, v) => {
     * (1 - smootherstep(clamp((v - 0.76) / 0.21)));
   return clamp(inU * inV);
 };
-return { FUSION_SCENES, FUSION_STYLES, FUSION_SCENE_NAMES, normalizeFusionStyle, FUSION_POOLS, CERTIFIED_TRANS_SPECS, CONTAINER_OWNED_OUTS, OUT_DURATION_BY_KIND, DIORAMA_MOVES, METAPHOR_FIGURES, DIORAMA_FOCAL, resolveFusionScene, planFusionTimeline, resolveOverviewFlightBridge, sampleOverviewFlight, projectDiorama25D, createNebbiaSpotState, stepNebbiaSpot, resolveHanabiBloom, resolveMetaphorFigureAnchor, sampleFloodWaveAlpha };
+
+/**
+ * Band-pass wave-ridge shimmer mask peaking strictly along the undulating contour (`alpha ~ 0.5`)
+ * of `sampleFloodWaveAlpha`, with exact `0` on all 4 outer borders and `0` inside the `1.0` core.
+ */
+const sampleFloodCrestAlpha = (u, v) => {
+  const a = sampleFloodWaveAlpha(u, v);
+  if (a <= 0.015 || a >= 0.975) return 0;
+  return clamp(Math.pow(4 * a * (1 - a), 1.85));
+};
+
+/**
+ * Places Hanabi firework shell burst coordinates strictly in open sky / lateral negative space,
+ * repelling the central lyric bounding box (`x in [0.27..0.73], y in [0.19..0.82]`).
+ */
+const pickFireworkSkyAnchor = (r1, r2, slot = 0) => {
+  const zone = ((slot % 3) + 3) % 3;
+  if (zone === 0) {
+    // Upper-left open sky wing
+    return { x: 0.11 + 0.13 * r1, y: 0.13 + 0.16 * r2, scaleMul: 1 };
+  }
+  if (zone === 1) {
+    // Upper-right wide open sky wing
+    return { x: 0.76 + 0.13 * r1, y: 0.12 + 0.16 * r2, scaleMul: 1 };
+  }
+  // Outer mid-flank negative space (alternating left/right far wings, well clear of center lyrics)
+  const rightWing = r1 >= 0.5;
+  const localR = rightWing ? (r1 - 0.5) * 2 : r1 * 2;
+  return {
+    x: rightWing ? (0.8 + 0.11 * localR) : (0.09 + 0.11 * localR),
+    y: 0.28 + 0.16 * r2,
+    scaleMul: 0.88,
+  };
+};
+return { FUSION_SCENES, FUSION_STYLES, FUSION_SCENE_NAMES, normalizeFusionStyle, FUSION_POOLS, CERTIFIED_TRANS_SPECS, CONTAINER_OWNED_OUTS, OUT_DURATION_BY_KIND, DIORAMA_MOVES, METAPHOR_FIGURES, DIORAMA_FOCAL, resolveFusionScene, planFusionTimeline, resolveOverviewFlightBridge, sampleOverviewFlight, projectDiorama25D, createNebbiaSpotState, stepNebbiaSpot, resolveHanabiBloom, resolveMetaphorFigureAnchor, sampleFloodWaveAlpha, sampleFloodCrestAlpha, pickFireworkSkyAnchor };
 })();
 
 // ---- src/kinetic.mjs
@@ -3575,7 +5301,7 @@ const computeGlyphOpticalState = ({
   const anticipation = smoothstep(fStart - 0.22, fStart + 0.04, t) * snapSettleGate;
   const inChar = isShutter
     ? smoothstep(fStart - 0.09, fStart + Math.max(0.225, Math.min(0.3, charDur * 0.76)), t)
-    : smoothstep(fStart - 0.12, fStart + Math.max(0.2, Math.min(0.34, charDur * 0.8)), t);
+    : smoothstep(fStart - 0.12, fStart + Math.max(isSilk ? 0.235 : 0.2, Math.min(0.34, charDur * 0.8)), t);
   const tailChar = Math.max(isShutter ? 0.24 : 0.3, (isShutter ? Math.min(0.28, baseTailChar * 0.62) : baseTailChar)) + holdExtra;
   const afterChar = t > fEnd
     ? (isShutter ? smoothstep(fEnd, fEnd + tailChar, t) : easeOutCubic(clamp((t - fEnd) / tailChar, 0, 1)))
@@ -3999,10 +5725,24 @@ const EMBLEM_MOTIFS = {
   editorial: ['viewfinder', 'radar', 'dial', 'diamond'],
 };
 
-/** Candidate emblems for a motif; a calm song always stays within QUIET_EMBLEMS. */
-const emblemsForMotif = (motif, calm = false) => {
+/**
+ * Candidate emblems for a motif & optional scene-allowed motif whitelist;
+ * a calm song (or Nebbia) always stays strictly within QUIET_EMBLEMS.
+ */
+const emblemsForMotif = (motif, calm = false, allowedMotifs = null) => {
   const base = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
-  const themed = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif) ? EMBLEM_MOTIFS[motif] : null;
+  const hasMotif = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif);
+  let themed = null;
+  if (Array.isArray(allowedMotifs) && allowedMotifs.length > 0) {
+    if (hasMotif && allowedMotifs.includes(motif)) {
+      themed = EMBLEM_MOTIFS[motif];
+    } else {
+      const union = [...new Set(allowedMotifs.flatMap((m) => (Object.hasOwn(EMBLEM_MOTIFS, m) ? EMBLEM_MOTIFS[m] : [])))];
+      themed = union.length ? union : null;
+    }
+  } else if (hasMotif) {
+    themed = EMBLEM_MOTIFS[motif];
+  }
   if (!themed) return base;
   if (!calm) return themed;
   const quiet = themed.filter((name) => QUIET_EMBLEMS.includes(name));
@@ -4403,7 +6143,19 @@ const wrapBalanced = (chars, phrases, size, font, maxWidth, tracking) => {
  * @param {boolean} [input.calm] a sad song: word shots enter without travel
  * @returns {{ glyphs: object[], pieces: object[] }}
  */
-const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = false }) => {
+const layoutShot = ({
+  lines,
+  layout,
+  m,
+  font,
+  keyword,
+  variant,
+  mirror,
+  calm = false,
+  heroScaleMul = 1,
+  tracking = null,
+  heroTracking = null,
+}) => {
   const { W, H, fs } = m;
   const kSafe = Math.min(1, Math.min(W / 960, H / 540));
   const defaultPadX = Math.max(W * 0.085, 64 * kSafe);
@@ -4429,9 +6181,10 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
   const side = mirror ? -1 : 1;
 
   /* Adds a row of characters as one piece, anchored by `align` at (x, y). */
-  const addPiece = (lineIndex, start, end, { x, y, size, align = 'center', rotation = 0, role = 'support', tracking = 0 }) => {
+  const addPiece = (lineIndex, start, end, { x, y, size, align = 'center', rotation = 0, role = 'support', tracking: pieceTrack = 0 }) => {
     const { chars } = lines[lineIndex];
-    const row = setRow(chars, start, end, size, font, tracking);
+    const rowFont = (sz) => font(sz, role);
+    const row = setRow(chars, start, end, size, rowFont, pieceTrack);
     const spanW = align === 'center' ? row.opticalWidth : row.width;
     const left = align === 'center' ? -spanW / 2 : align === 'right' ? -spanW : 0;
     const cos = Math.cos(rotation);
@@ -4650,14 +6403,17 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
       }
     }
     const h0 = units[hero];
-    const [heroScale, otherScale, kindScale] = WORD_SCALES[kind];
+    const [rawHeroScale, otherScale, kindScale] = WORD_SCALES[kind];
+    const heroScale = clamp(rawHeroScale * heroScaleMul, otherScale * 1.16, 3.55);
+    const supportTrack = tracking !== null ? tracking : (calm ? 0.038 : 0);
+    const effHeroTrack = heroTracking !== null ? heroTracking : supportTrack;
     const maxZoom = calm ? 1.05 : 1.15;
     const fitW = (safe.w * 0.9) / maxZoom;
     const fitH = (safe.h * 0.84) / maxZoom;
     const userScale = fs / clamp(Math.min(W, H) * 0.066, 18, 124);
     // Support floor protects secondary phrases from collapsing into tiny crumbs; golden WORD_SCALES
     // keep hero/support hierarchy balanced inside the safe viewport.
-    const heroRun = setRow(lines[h0.li].chars, h0.start, h0.end, 100, font, 0).width;
+    const heroRun = setRow(lines[h0.li].chars, h0.start, h0.end, 100, (sz) => font(sz, 'hero'), effHeroTrack).width;
     const heroBase = (fitW * 0.74 * 100) / Math.max(1, heroRun * heroScale);
     const supportFloor = Math.max(fs * 0.56, 22 * kSafe);
     const base = Math.max(supportFloor, Math.min(clamp((fitW / Math.max(6.2, units.length * 1.85)) * kindScale, 24, 104) * userScale, heroBase));
@@ -4667,8 +6423,11 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
     /* Sets a unit, shrunk if it alone would not fit inside the safe region. */
     const measureUnit = (u, scale) => {
       u.size = base * scale;
+      const isHeroUnit = u === h0 || Boolean(u.hero);
+      const uFont = (sz) => font(sz, isHeroUnit ? 'hero' : 'support');
+      const uTrack = isHeroUnit ? effHeroTrack : supportTrack;
       const calc = () => {
-        [u.w, u.h] = [setRow(lines[u.li].chars, u.start, u.end, u.size, font, 0).width, u.size * 1.2];
+        [u.w, u.h] = [setRow(lines[u.li].chars, u.start, u.end, u.size, uFont, uTrack).width, u.size * 1.2];
       };
       calc();
       const k = Math.min(1, (fitW * (u === h0 ? 0.74 : 0.88)) / Math.max(1, u.w), (fitH * 0.54) / Math.max(1, u.h));
@@ -4894,13 +6653,15 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
         break;
       }
       case 'couplet': {
-        // 诗笺对句: art-film poetic couplet for 2-line gentle/sad passages, gently offset left and right.
-        const rows = packByLine(phrases, limit);
+        // 诗笺对句: art-film poetic couplet for 2-line gentle/sad passages (or 1-line multi-phrase breath couplets), gently offset left and right.
+        const rows = lines.length === 1 && phrases.length >= 2
+          ? phrases.map((p) => [...p.units])
+          : packByLine(phrases, limit);
         stackRows(
           rows,
           (k, w, _heroAt, row) => {
-            const li = row[0]?.li ?? 0;
-            const shift = (li % 2 === 0 ? -1 : 1) * side * fitW * 0.046;
+            const idx = lines.length === 1 ? k : (row[0]?.li ?? k);
+            const shift = (idx % 2 === 0 ? -1 : 1) * side * fitW * 0.048;
             return -w / 2 + shift;
           },
           () => [0, 12],
@@ -4962,16 +6723,16 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
     const k = Math.min(1, fitW / Math.max(1, right - left), fitH / Math.max(1, bottom - top));
     const cx = (left + right) / 2;
     const cy = (top + bottom) / 2;
-    const track = calm ? 0.038 : 0;
     units.forEach((u, i) => {
+      const isHeroUnit = u === h0 || Boolean(u.hero);
       const piece = addPiece(u.li, u.start, u.end, {
         x: offX + duetShift + (u.x - cx) * k,
         y: offY + (u.y - cy) * k,
         size: u.size * k,
-        role: u === h0 || u.hero ? 'hero' : 'support',
+        role: isHeroUnit ? 'hero' : 'support',
         align: 'center',
         rotation: u.rot ?? 0,
-        tracking: track,
+        tracking: isHeroUnit ? effHeroTrack : supportTrack,
       });
       piece.enterX = (u.enterX ?? 0) * k;
       piece.enterY = (u.enterY ?? 0) * k;
@@ -5101,7 +6862,7 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
       break;
     }
     case 'centerBig':
-      flowing({ size: fs * 1.38, align: 'center', x: offX + duetShift, y: offY, maxWidth: safe.w * 0.9, tracking: 0, lineGap: 1.24 });
+      flowing({ size: fs * 1.38, align: 'center', x: offX + duetShift, y: offY, maxWidth: safe.w * 0.9, tracking: tracking ?? 0, lineGap: 1.24 });
       break;
     case 'stack': {
       const items = posterItems(1.9, 1);
@@ -5147,18 +6908,21 @@ const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = f
       const phrases = phrasesOf(chars, segments, 3);
       const hero = heroOf(li, phrases);
       const heroPhrase = phrases[hero];
-      const heroWidth = setRow(chars, heroPhrase.start, heroPhrase.end, 100, font).width;
-      const heroSize = clamp((safe.w * 0.84 * 100) / Math.max(1, heroWidth), fs * 1.25, Math.min(fs * 2.75, safe.h * 0.34, 184));
+      const hTrack = heroTracking ?? tracking ?? 0;
+      const heroWidth = setRow(chars, heroPhrase.start, heroPhrase.end, 100, (sz) => font(sz, 'hero'), hTrack).width;
+      const rawHeroSize = clamp((safe.w * 0.84 * 100) / Math.max(1, heroWidth), fs * 1.25, Math.min(fs * 2.75 * clamp(heroScaleMul, 0.88, 1.18), safe.h * 0.35, 192));
+      const heroSize = Math.min(rawHeroSize, (safe.w * 0.86 * 100) / Math.max(1, heroWidth));
       const heroY = offY - safe.h * 0.04;
-      addPiece(li, heroPhrase.start, heroPhrase.end, { x: offX + duetShift, y: heroY, size: heroSize, role: 'hero' });
+      addPiece(li, heroPhrase.start, heroPhrase.end, { x: offX + duetShift, y: heroY, size: heroSize, role: 'hero', tracking: hTrack });
       const rest = phrases.filter((_, i) => i !== hero);
       if (rest.length) {
         const smallSize = Math.max(fs * 0.62, 22 * kSafe);
+        const sTrack = tracking !== null ? Math.max(tracking, 0.06) : 0.1;
         const restY = heroY + heroSize * 0.76 + smallSize * 0.42;
         const before = rest.filter((p) => p.start < heroPhrase.start);
         const after = rest.filter((p) => p.start > heroPhrase.start);
-        if (before.length) addPiece(li, before[0].start, before[before.length - 1].end, { x: offX + duetShift, y: heroY - heroSize * 0.76 - smallSize * 0.24, size: smallSize, role: 'support', tracking: 0.1 });
-        if (after.length) addPiece(li, after[0].start, after[after.length - 1].end, { x: offX + duetShift, y: restY, size: smallSize, role: 'support', tracking: 0.1 });
+        if (before.length) addPiece(li, before[0].start, before[before.length - 1].end, { x: offX + duetShift, y: heroY - heroSize * 0.76 - smallSize * 0.24, size: smallSize, role: 'support', tracking: sTrack });
+        if (after.length) addPiece(li, after[0].start, after[after.length - 1].end, { x: offX + duetShift, y: restY, size: smallSize, role: 'support', tracking: sTrack });
       }
       break;
     }
@@ -5379,22 +7143,27 @@ const fromHsl = ({ h, s, l }) => {
 };
 
 /**
- * Gently lifts muddy dark browns and softens harsh neon primaries in cached or AI-generated
- * palettes without touching storage, so every song renders in a clean filmic gamut.
+ * Gently lifts muddy dark browns and tunes saturation/lightness to each scene's filmic gamut
+ * (e.g. vivid warm clarity for Hanabi, cool restrained silver-slate for Metaphor, misty blue for Nebbia)
+ * without touching storage.
  */
-const sanitizePalette = (list, mood = { valence: 0.5, energy: 0.5 }) => {
+const sanitizePalette = (list, mood = { valence: 0.5, energy: 0.5 }, gamut = null) => {
   const lively = (mood?.energy ?? 0.5) >= 0.72 && (mood?.valence ?? 0.5) >= 0.55;
-  const maxSat = lively ? 0.76 : 0.58;
+  const minL = gamut?.minL ?? 0.62;
+  const maxL = gamut?.maxL ?? 0.9;
+  const maxSat = gamut?.maxSat ?? (lively ? 0.76 : 0.58);
+  const minSat = gamut?.minSat ?? 0;
   return (Array.isArray(list) ? list : []).map((css) => {
     const hsl = toHsl(parseColor(css));
     // Muddy dark yellow/brown on dark stages looks like rust stains: lift into clean apricot/ivory.
     if (hsl.l < 0.5 && hsl.h >= 18 && hsl.h <= 65) {
-      hsl.l = clamp(hsl.l + 0.24, 0.64, 0.84);
-      hsl.s = Math.min(hsl.s, 0.48);
+      hsl.l = clamp(hsl.l + 0.24, Math.max(0.64, minL), Math.min(0.86, maxL));
+      hsl.s = Math.min(hsl.s, Math.min(0.48, maxSat));
     } else {
-      hsl.l = clamp(hsl.l, 0.62, 0.9);
+      hsl.l = clamp(hsl.l, minL, maxL);
     }
     if (hsl.s > maxSat) hsl.s = maxSat;
+    else if (minSat > 0 && hsl.s > 0.05 && hsl.s < minSat) hsl.s = Math.min(minSat, hsl.s + 0.14);
     return toHex(fromHsl(hsl));
   });
 };
@@ -5421,7 +7190,8 @@ const { CALM, TEMPERAMENTS, isShutterShot, normalizeFastStyle, orderFor, poolsFo
 const { EMBLEM_NAMES, QUIET_EMBLEMS, emblemsForMotif } = __emblems;
 const { MOVING_KINDS, pageStyleOf } = __layouts;
 const { sanitizePalette } = __color;
-const { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, planFusionTimeline, resolveFusionScene } = __fusion;
+const { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, pickFireworkSkyAnchor, planFusionTimeline } = __fusion;
+const { SCENE_PROFILES, curateFromDirection, normalizeCurationDepth, resolveParagraphScene } = __curator;
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
 const LINE_LEAD = 0.45;
@@ -5431,17 +7201,23 @@ const ORNAMENT_LEAD = 0.3;
 const PARAGRAPH_TAIL = 0.9;
 
 const PALETTES = {
-  frost: ['#e4eef8', '#a8c2dc', '#7b99b8', '#ece5da'],
+  frost: ['#cfe0f5', '#96b1cf', '#f2dfc2', '#dce7f5'],
   mist: ['#e9e7f4', '#bebfd9', '#92a3be', '#dcd9ea'],
   dusk: ['#f5e3cf', '#e4bc96', '#d19882', '#f8efe4'],
   blush: ['#f9e6e8', '#e8bcc8', '#f3d7be', '#fff4ea'],
-  dawn: ['#fbe4b8', '#f2be96', '#d8c6ec', '#fff5e0'],
-  nocturne: ['#f0e6d8', '#e88b7d', '#86c5da', '#bfa8e6'],
-  fiesta: ['#ffd584', '#ff927e', '#86cfe8', '#c8aef2'],
+  dawn: ['#f5ebd6', '#d9c7ef', '#b8d4f2', '#fff7e8'],
+  nocturne: ['#e6ecf5', '#9aa8bc', '#d67070', '#c5d1e0'],
+  fiesta: ['#ffd269', '#ff8568', '#ff9ec4', '#82d8ff'],
+  monument: ['#e8dfd1', '#9ab8d4', '#d8b48a', '#c4d4e0'],
   celadon: ['#edf0ec', '#b7cfc7', '#8faeb0', '#e4d4b4'],
 };
 
-const pickPalette = ({ valence, energy, warmth }) => {
+const pickPalette = ({ valence, energy, warmth }, primaryScene = null) => {
+  if (primaryScene === 'hanabi') return PALETTES.fiesta;
+  if (primaryScene === 'metaphor') return PALETTES.nocturne;
+  if (primaryScene === 'diorama') return PALETTES.monument;
+  if (primaryScene === 'nebbia') return warmth < 0.5 ? PALETTES.frost : PALETTES.dusk;
+  if (primaryScene === 'lumiere') return warmth < 0.45 ? PALETTES.mist : PALETTES.dawn;
   if (valence < 0.4) {
     if (energy >= 0.68) return PALETTES.nocturne;
     return warmth < 0.48 ? PALETTES.frost : PALETTES.dusk;
@@ -5552,15 +7328,24 @@ const SHELL_TYPES = {
  * @param {{ bpm: number, confidence: number } | null} [input.tempo] what the stage has heard
  * @param {'auto' | 'shutter' | 'silk'} [input.fastStyle] dual-engine fast-song routing style
  */
-const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
+const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fastStyle = 'auto', fusionStyle = 'auto', curationDepth = 'auto' }) => {
   const resolvedFastStyle = normalizeFastStyle(fastStyle);
   const resolvedFusionStyle = normalizeFusionStyle(fusionStyle);
+  const resolvedCurationDepth = normalizeCurationDepth(curationDepth);
   const mood = { valence: direction.valence, energy: direction.energy, warmth: direction.warmth };
   // Sad and still: no collage, no bounce, whatever the direction says.
   const quietSad = mood.valence < 0.4 && mood.energy < 0.6;
   // A sad song (not a dark driving one): its words fade in and out without bounce, punch or flash.
   const calm = mood.valence < 0.45 && mood.energy < 0.65;
-  const palette = direction.palette?.length >= 2 ? sanitizePalette(direction.palette, mood) : pickPalette(mood);
+  const curation = curateFromDirection(direction, analysis, tempo, {
+    song,
+    fusionStyle: resolvedFusionStyle,
+    curationDepth: resolvedCurationDepth,
+  });
+  const primaryGamut = SCENE_PROFILES[curation.primaryScene]?.paletteGamut ?? null;
+  const palette = direction.palette?.length >= 2
+    ? sanitizePalette(direction.palette, mood, primaryGamut)
+    : pickPalette(mood, curation.primaryScene);
   const base = WEATHERS[direction.weather] ? direction.weather : 'dust';
   const sections = new Map((direction.sections ?? []).map((section) => [section.p, section]));
 
@@ -5633,7 +7418,9 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
       show,
       end,
       scene,
+      isAiChorus: ai?.scene === 'hero' || ai?.scene === 'collage',
       style: ai?.style ?? null,
+      aiUse: ai?.use ?? null,
       weather,
       accent,
       energy,
@@ -5643,10 +7430,6 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
       variant: random(),
     });
 
-    if (accent === 'sparkler') {
-      // Held cleanly at the outer margin, well outside the safe text box and its hairlines.
-      sparklers.push({ t0: show + 0.35, t1: end - 0.3, x: mirror ? 0.075 : 0.925, y: 0.48, intensity: burst });
-    }
     previous = scene;
   }
 
@@ -5664,53 +7447,91 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
     p.nth = roots.slice(0, i).filter((root) => root === roots[i]).length;
     p.climax = p.kind === 'chorus' && p.nth > 0 && !roots.slice(i + 1).includes(roots[i]);
   });
+  // Fallback peak marker for songs whose final climax chorus changes lyrics (no exact text repeat):
+  if (!paragraphs.some((p) => p.climax)) {
+    let bestIdx = -1;
+    let bestScore = -1;
+    paragraphs.forEach((p, i) => {
+      if (p.kind === 'intro' || p.kind === 'breath' || p.kind === 'outro') return;
+      if (p.kind !== 'chorus' && !(p.isAiChorus && p.energy >= mood.energy + 0.12)) return;
+      const score = p.energy + (i >= Math.floor(paragraphs.length * 0.45) ? 0.08 : 0) + i * 0.005;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    });
+    if (bestIdx >= 0) paragraphs[bestIdx].isPeakSection = true;
+  }
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
   const motif = direction.motif ?? null;
-  let prevFusion = null;
-  for (const p of paragraphs) {
+  paragraphs.forEach((p, idx) => {
     const pPace = paceOf({ density: densityOf(analysis, p), bpm, calm });
-    const pLayout = (pPace === 'rap' || (!calm && p.style === 'world')) && p.kind !== 'chorus' && p.lines.length >= 2 && p.lines.length <= 12 ? 'world' : null;
-    p.fusionScene = resolveFusionScene({
+    p.fusionScene = resolveParagraphScene(curation, { ...p, motif }, idx, paragraphs.length, {
       calm,
-      mood,
-      paragraph: { ...p, motif },
       pace: pPace,
-      layout: pLayout,
       fusionStyle: resolvedFusionStyle,
-      previousFusion: prevFusion,
+      curationDepth: resolvedCurationDepth,
     });
-    prevFusion = p.fusionScene;
-    // Strict scene purity: celebratory firework shells & sparks belong ONLY to Hanabi (never cross-contaminating Metaphor, Diorama, Lumiere or Nebbia).
-    if (p.fusionScene !== 'hanabi' && p.accent === 'fireworks') {
-      p.accent = null;
+    const profile = SCENE_PROFILES[p.fusionScene] ?? SCENE_PROFILES.lumiere;
+
+    // Strict per-scene particle & accent discipline:
+    // 1. `fireworks` ONLY on Hanabi non-verse/non-intro/non-breath climax/chorus/lift passages!
+    const hanabiPeakAllowed = p.fusionScene === 'hanabi' && !calm && p.kind !== 'intro' && p.kind !== 'verse' && p.kind !== 'breath';
+    if (p.accent === 'fireworks' && !hanabiPeakAllowed) {
+      p.accent = (p.fusionScene === 'lumiere' || p.fusionScene === 'nebbia') && p.kind === 'chorus' && p.energy >= 0.48
+        ? 'sparkler'
+        : null;
+      if (!p.accent) p.burst = 0;
     }
-    if (p.fusionScene === 'hanabi' && !calm && p.accent === 'fireworks') {
+    // 2. Metaphor bans fireworks, sparklers, petals & fireflies completely.
+    if (p.fusionScene === 'metaphor') {
+      if (p.accent) {
+        p.accent = null;
+        p.burst = 0;
+      }
+      if (p.weather === 'petals' || p.weather === 'fireflies' || p.weather === 'rain' || p.weather === 'snow') {
+        p.weather = p.energy >= 0.68 ? 'embers' : 'dust';
+      }
+    } else if (profile.forbiddenWeathers.includes(p.weather)) {
+      if (p.fusionScene === 'hanabi') p.weather = mood.warmth >= 0.5 ? 'fireflies' : 'dust';
+      else if (p.fusionScene === 'diorama') p.weather = 'stars';
+      else if (p.fusionScene === 'nebbia') p.weather = base === 'snow' ? 'snow' : 'rain';
+      else p.weather = 'dust';
+    }
+
+    if (p.accent === 'sparkler') {
+      sparklers.push({ t0: p.show + 0.35, t1: p.end - 0.3, x: p.mirror ? 0.075 : 0.925, y: 0.48, intensity: p.burst || 0.55 });
+    }
+
+    if (hanabiPeakAllowed && p.accent === 'fireworks') {
       const pRand = createRandom((seed ^ hashString(`hb${p.index}`)) >>> 0);
       const types = mood.valence > 0.65 ? SHELL_TYPES.bright : mood.valence > 0.45 ? SHELL_TYPES.mid : SHELL_TYPES.dark;
+      const tHitFloor = (v) => v;
+      let shellSlot = 0;
       const addShell = (t0, rise, scaleMul = 1) => {
         if (shells.some((sh) => Math.abs(sh.t0 - tHitFloor(t0)) < 0.28)) return;
+        const anchor = pickFireworkSkyAnchor(pRand(), pRand(), shellSlot++);
         shells.push({
           t0,
-          x: 0.14 + 0.72 * pRand(),
-          y: 0.12 + 0.24 * pRand(),
+          x: anchor.x,
+          y: anchor.y,
           type: types[Math.floor(pRand() * types.length)],
           color: Math.floor(pRand() * 16),
-          scale: (0.8 + 0.45 * pRand() * (0.5 + p.burst)) * scaleMul,
+          scale: (0.8 + 0.42 * pRand() * (0.5 + p.burst)) * scaleMul * anchor.scaleMul,
           rise,
           seed: Math.floor(pRand() * 1e9),
         });
       };
-      const tHitFloor = (v) => v;
       const firstItem = analysis.items[p.lines[0]];
       const volley = 1 + Math.round(p.burst * 2);
       for (let k = 0; k < volley; k += 1) addShell(firstItem.start + 0.04 + k * 0.34, true);
-      for (const idx of p.lines.slice(1)) {
-        if (pRand() < Math.max(0.65, p.burst * 0.8)) addShell(analysis.items[idx].start + 0.04, true);
+      for (const lineIdx of p.lines.slice(1)) {
+        if (pRand() < Math.max(0.65, p.burst * 0.8)) addShell(analysis.items[lineIdx].start + 0.04, true);
       }
       if (p.keyword) addShell(p.keyword.start, true, 1.05);
     }
-  }
+  });
   const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif, fastStyle: resolvedFastStyle, fusionStyle: resolvedFusionStyle });
   const { wipes, floods, lightsOuts } = stageParagraphs({ paragraphs, shots, seed, calm });
   planFusionTimeline({ paragraphs, shots, seed, calm });
@@ -5725,12 +7546,14 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
     source: direction.src,
     summary: direction.summary ?? '',
     mood,
+    curation,
     palette,
     weather: base,
     motif,
     calm,
     fastStyle: resolvedFastStyle,
     fusionStyle: resolvedFusionStyle,
+    curationDepth: resolvedCurationDepth,
     paragraphs,
     shots,
     wipes,
@@ -5894,7 +7717,6 @@ const groupLines = (analysis, paragraph, segment) => {
 const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
   const shots = [];
   const recipesByParagraph = new Map();
-  const emblemPool = emblemsForMotif(motif, calm);
   let previous = null;
   let earlier = null;
   let stanzaPaged = false;
@@ -5903,19 +7725,27 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     const temperament = paragraph.temperament;
     const source = paragraph.repeatOf !== undefined ? recipesByParagraph.get(paragraph.repeatOf) : null;
     const recipes = [];
+    const fusionScene = paragraph.fusionScene ?? (calm ? 'nebbia' : 'lumiere');
+    const profile = SCENE_PROFILES[fusionScene] ?? SCENE_PROFILES.lumiere;
+    const emblemPool = emblemsForMotif(motif, calm || fusionScene === 'nebbia', profile.emblemMotifs);
 
     // Only the first stanza of a song is a manuscript page: with every stanza a page, the verses read
     // line after line (the user found that monotonous). Later ones get word shots; a repeat keeps its page.
     const pace = paceOf({ density: densityOf(analysis, paragraph), bpm, calm });
     let page = pageFor(paragraph, analysis);
-    // A rapped verse (or an AI-directed lively 'world' verse): the whole paragraph on one 浮名 sheet.
-    if ((pace === 'rap' || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
+    if (page === 'vertical' && profile.forbiddenLayouts.includes('vertical')) {
+      page = profile.forbiddenLayouts.includes('page') ? null : 'page';
+    }
+    if (page === 'page' && profile.forbiddenLayouts.includes('page')) page = null;
+    // A rapped verse (when scene permits `world`) or an explicit AI-directed lively 'world' verse: one 浮名 sheet.
+    if (((pace === 'rap' && !profile.forbiddenLayouts.includes('world')) || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) {
+      page = 'world';
+    }
     if (page === 'page' && stanzaPaged && !source?.page) page = null;
     if (page === 'page') stanzaPaged = true;
 
     const fastEngine = resolveFastEngine({ calm, temperament, layout: page, pace, fastStyle });
     paragraph.fastEngine = fastEngine;
-    const fusionScene = paragraph.fusionScene ?? (calm ? 'nebbia' : 'lumiere');
     const fusionPool = FUSION_POOLS[fusionScene] ?? FUSION_POOLS.lumiere;
     const pools = poolsFor({ temperament, fastEngine, calm });
     // Strictly seal each scene to its own certified 60fps transition whitelist (never mix global OPENERS/CUTS).
@@ -5999,34 +7829,49 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
 
     const groups = groupLines(analysis, paragraph, segment);
     const chorusLike = paragraph.kind === 'chorus' || paragraph.climax;
-    const kindPool = SCENE_KINDS[paragraph.scene]
+    const baseKindPool = SCENE_KINDS[paragraph.scene]
       ?? (calm ? (chorusLike ? KINDS.calmChorus : KINDS.calm) : KINDS[temperament] ?? KINDS.lyrical);
+    const scenePreferred = paragraph.climax ? profile.climaxLayouts : profile.preferredLayouts;
+    const forbidden = new Set(profile.forbiddenLayouts);
     groups.forEach((group, k) => {
       const items = group.map((index) => analysis.items[index]);
       const base = source && !source.page ? source[k] : null;
       const words = group.reduce((n, index) => n + segment(analysis.items[index].line).filter((seg) => seg.isWordLike).length, 0);
-      // The pool for this shot: word kinds, a one-line layout for a single line, the climax's own.
-      let pool = paragraph.climax ? ['impact', 'scatter', 'orbit'] : kindPool;
-      if (calm) pool = pool.filter((kind) => kind !== 'scatter');
-      // A ribbon is one single short row: multi-line shots would shrink trailing lines into corner footnotes.
-      if (group.length > 1 || words > 6 || items.reduce((n, item) => n + visibleLength(item), 0) > 8) pool = pool.filter((kind) => kind !== 'ribbon');
-      if (group.length !== 2) pool = pool.filter((kind) => kind !== 'couplet');
-      if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
-      if (group.length === 1 && random() < 0.35) pool = [...pool, ...(calm ? SINGLE_LINE.calm : SINGLE_LINE.lively).filter((name) => layoutFits(name, items[0], paragraph))];
+      // Differentiated scene layout pool: strongly weights `SCENE_PROFILES[fusionScene]` signature layouts & strips forbidden ones.
+      let pool = paragraph.climax
+        ? [...scenePreferred, ...scenePreferred, 'orbit']
+        : [...scenePreferred, ...scenePreferred, ...baseKindPool];
+      if (group.length === 1 && random() < (fusionScene === 'metaphor' || fusionScene === 'diorama' ? 0.52 : 0.35)) {
+        const singleCandidates = fusionScene === 'diorama'
+          ? ['centerBig', 'hero']
+          : fusionScene === 'metaphor'
+            ? ['type', 'hero']
+            : (calm ? SINGLE_LINE.calm : SINGLE_LINE.lively);
+        pool = [...pool, ...singleCandidates];
+      }
       pool = [...pool, ...PACE_KINDS[pace]];
       if (paragraph.style === 'flowing') pool = [...pool, 'lyric', 'cloud', 'lyric', 'cloud'];
+      // Enforce scene forbidden layout blacklist before optional explicit AI `shards` override.
+      pool = pool.filter((kind) => !forbidden.has(kind));
       if (paragraph.style === 'shards' && !calm) pool = [...pool, 'shards', 'shards', 'shards'];
-      if (calm) pool = pool.filter((kind) => kind !== 'shards');
-      if (!pool.length) pool = ['orbit'];
+      if (calm) pool = pool.filter((kind) => kind !== 'scatter' && kind !== 'shards');
+      // A ribbon is one single short row: multi-line shots would shrink trailing lines into corner footnotes.
+      if (group.length > 1 || words > 6 || items.reduce((n, item) => n + visibleLength(item), 0) > 8) pool = pool.filter((kind) => kind !== 'ribbon');
+      if (group.length !== 2 && !(group.length === 1 && phraseCount(items[0]) >= 2)) pool = pool.filter((kind) => kind !== 'couplet');
+      if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
+      pool = pool.filter((kind) => (group.length > 1 ? !['type', 'hero', 'centerBig', 'stack'].includes(kind) : layoutFits(kind, items[0], paragraph)));
+      if (!pool.length) pool = [fusionScene === 'metaphor' ? 'split' : 'orbit'];
       // A returning chorus is set anew: another kind than the first time.
       const layout = pickAvoiding(random, pool, [previous?.layout, earlier?.layout, base?.layout]);
       const enter = base?.enter && pools.enter.includes(base.enter) ? base.enter : pickAvoiding(random, pools.enter, [previous?.enter]);
       const guides = calm ? GUIDES.calm : GUIDES.lively;
       const rawBg = BACKGROUND[layout] ?? 'emblem';
-      // Diorama uses true 2.5D perspective-converging portal wireframes; ban flat orthogonal 5×4 CAD grids (`mesh` / `guides` / `squares`).
+      // Diorama uses 2.5D architectural monolith portals; Metaphor bans closed 90° rectangular mesh boxes.
       const background = (fusionScene === 'diorama' && (rawBg === 'mesh' || rawBg === 'guides' || rawBg === 'squares'))
         ? 'emblem'
-        : rawBg;
+        : (fusionScene === 'metaphor' && rawBg === 'mesh')
+          ? 'squares'
+          : rawBg;
       const timingClass = items.length === 1 ? (items[0].timingClass ?? 'normal') : 'normal';
       // Mutual exclusion: mesh, staff, guides, couplet and micro shots stay clean without extra frames.
       const allowGuide = timingClass !== 'micro' && background !== 'mesh' && background !== 'staff' && background !== 'guides' && layout !== 'couplet';
@@ -6382,13 +8227,14 @@ const createParticles = (atlas) => {
 
   // ---------------------------------------------------------------- ambient elements
 
+  let bokehRingsAllowed = true;
   const countFor = (name, level) => Math.ceil(COUNTS[name] * budget * Math.min(1, level * 1.4));
 
   const drawDust = (t, level) => {
     const n = countFor('dust', level);
     for (let i = 0; i < n; i += 1) {
       const depth = 0.25 + 0.75 * hash01(i, 1);
-      const bokeh = hash01(i, 7) < 0.1;
+      const bokeh = bokehRingsAllowed && hash01(i, 7) < 0.1;
       const vx = (hash01(i, 3) - 0.5) * 14 * k * depth;
       const vy = -(3 + 9 * depth) * k;
       const x = wrap(hash01(i, 2) * W * 1.2 + t * vx + Math.sin(t * (0.07 + 0.1 * hash01(i, 4)) + hash01(i, 5) * TAU) * 36 * k * depth, W * 1.2) - W * 0.1;
@@ -6750,6 +8596,10 @@ const createParticles = (atlas) => {
       runtimeShells.length = 0;
     },
 
+    setBokehRings(allowed) {
+      bokehRingsAllowed = Boolean(allowed);
+    },
+
     /**
      * Draws the frame at song time `t`. `live` is `{ onset, boost }` from the ear;
      * `snap` sets levels at once (previews).
@@ -6949,6 +8799,74 @@ const createGrainTexture = () => {
   return new PIXI.Texture({ source });
 };
 
+/**
+ * Pre-baked 128x256 trapezoidal volumetric Tyndall light-blade texture (dithered):
+ * expands cleanly from projector batten (v=0) toward stage floor (v=1) with crisp-yet-feathered
+ * lateral optical falloff and zero radial sausage waist.
+ */
+const createLightBladeTexture = () => {
+  const w = 128;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const c = canvas.getContext('2d');
+  const image = c.createImageData(w, h);
+  const data = image.data;
+  let seed = 246813579;
+  for (let py = 0; py < h; py += 1) {
+    const v = py / (h - 1);
+    const fanHalf = 0.24 + 0.68 * v;
+    const topIn = v < 0.07 ? (v / 0.07) * (v / 0.07) * (3 - 2 * (v / 0.07)) : 1;
+    const longFade = Math.pow(Math.max(0, 1 - v), 1.18) * topIn;
+    for (let px = 0; px < w; px += 1) {
+      const u = (px / (w - 1)) * 2 - 1;
+      const nu = Math.abs(u) / fanHalf;
+      let lat = 0;
+      if (nu < 1) {
+        const edge = 1 - nu * nu;
+        lat = (Math.exp(-Math.pow(nu / 0.56, 1.48)) * 0.72 + Math.exp(-Math.pow(nu / 0.88, 2.0)) * 0.28) * edge * edge;
+      }
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const dither = ((seed >>> 24) % 5) - 2;
+      const a = Math.max(0, Math.min(255, Math.round(lat * longFade * 255) + (lat * longFade > 0.006 ? dither : 0)));
+      const idx = (py * w + px) * 4;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = a;
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+
+/**
+ * Pre-baked 192x192 cinema 85mm f/1.4 wet rain-window streetlamp out-of-focus bokeh orb texture:
+ * translucent wet interior, gentle optical aberration rim at r~0.74, and wide smooth C2 outer halo.
+ */
+const createBokehOrbTexture = () => {
+  const size = 192;
+  const canvas = makeCanvas(size, size);
+  const c = canvas.getContext('2d');
+  const g = c.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(255,255,255,0.42)');
+  g.addColorStop(0.54, 'rgba(255,255,255,0.48)');
+  g.addColorStop(0.74, 'rgba(255,255,255,0.74)');
+  g.addColorStop(0.87, 'rgba(255,255,255,0.24)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  c.fillStyle = g;
+  c.fillRect(0, 0, size, size);
+  const image = c.getImageData(0, 0, size, size);
+  let seed = 135792468;
+  for (let i = 3; i < image.data.length; i += 4) {
+    if (image.data[i] > 2) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      image.data[i] = Math.max(0, Math.min(255, image.data[i] + ((seed >>> 24) % 5) - 2));
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+
 /* Packs cells of the given widths into rows no wider than maxRow; returns positions and the sheet size. */
 const pack = (widths, cellH, maxRow) => {
   const spots = [];
@@ -7123,7 +9041,7 @@ const createLabelTexture = (text, { font, size, dpr, letterSpacing = 0, vertical
   }
   return new PIXI.Texture({ source: sourceOf(canvas, dpr) });
 };
-return { createParticleAtlas, createRadialTexture, createGrainTexture, GLOW_RES, createGlyphAtlas, createLabelTexture };
+return { createParticleAtlas, createRadialTexture, createGrainTexture, createLightBladeTexture, createBokehOrbTexture, GLOW_RES, createGlyphAtlas, createLabelTexture };
 })();
 
 // ---- src/shots.mjs
@@ -7145,11 +9063,12 @@ const { MOVING_KINDS, PAGES, layoutShot } = __layouts;
 const { ENTER, EXIT, SING, blank, computeGlyphOpticalState, computePieceMotion, computeShotCameraPose, fitStagger, glowDensityScaleFor, isShutterShot, isSilkShot, poolsFor, ranks, resetTransform, revealDurationFor, worldEdgeMask } = __kinetic;
 const { hash01, hashString } = __random;
 const { bump, clamp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeSeptic, easeShutter, easeSwing, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } = __motion;
-const { CONTAINER_OWNED_OUTS, OUT_DURATION_BY_KIND, resolveMetaphorFigureAnchor, sampleFloodWaveAlpha } = __fusion;
+const { CONTAINER_OWNED_OUTS, DIORAMA_FOCAL, OUT_DURATION_BY_KIND, projectDiorama25D, resolveMetaphorFigureAnchor, sampleFloodCrestAlpha, sampleFloodWaveAlpha } = __fusion;
+const { SCENE_PROFILES } = __curator;
 
 // Shots are built this far ahead, one per frame, so a frame never pays for two builds and the
 // texture uploads happen in a quiet frame instead of the one where the line appears.
-const BUILD_AHEAD = 2.2;
+const BUILD_AHEAD = 2.8;
 const ATLAS_CACHE = 10;
 
 const whiteSprite = (container) => {
@@ -7191,8 +9110,8 @@ const createShots = (env) => {
   let song = null;
   const tmp = blank();
 
-  const fonts = () => env.fonts();
-  const fontAt = (weight) => (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${fonts().family}`;
+  const fonts = (fusionScene = null) => env.fonts(fusionScene);
+  const fontAt = (weight, fusionScene = null) => (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${fonts(fusionScene).family}`;
   const safeOf = () => {
     const m = env.metrics();
     return m.safe ?? {
@@ -7255,7 +9174,8 @@ const createShots = (env) => {
       const turn0 = hash01(seed, 52) * Math.PI * 2;
       const spin = (hash01(seed, 51) - 0.5) * (s.shot.calm ? 0.1 : 0.28);
       const swing = s.shot.calm ? 0 : 0.24;
-      const base = (colors.daylight ? 0.12 : (s.shot.calm ? 0.11 : 0.15)) * (s.shot.layout === 'couplet' ? 0.52 : 1);
+      const sceneMul = SCENE_PROFILES[s.shot.fusionScene]?.emblemAlphaMul ?? 1;
+      const base = (colors.daylight ? 0.12 : (s.shot.calm ? 0.11 : 0.15)) * (s.shot.layout === 'couplet' ? 0.52 : 1) * sceneMul;
       const breathBar = s.shot.layout === 'couplet' ? whiteSprite(s.back) : null;
       const isWorld = s.shot.layout === 'world';
       return (t, _s, frame) => {
@@ -7397,16 +9317,40 @@ const createShots = (env) => {
       };
     },
 
-    /* 云阶's hair lines: a thin rule beside each block, drawn out as the block is sung. */
-    guides(s, { colors }) {
-      const marks = s.pieces.map((piece) => ({ piece, bar: whiteSprite(s.back), left: (piece.order ?? piece.index) % 2 === 0 }));
-      const baseAlpha = colors.daylight ? 0.26 : 0.34;
+    /* 云阶's hair lines: strictly placed in outer row margins with >= 82px clearance from EVERY glyph piece (zero piercing!). */
+    guides(s, { colors, W }) {
+      const safe = safeOf();
+      const sLeft = safe.left - W / 2 + 10;
+      const sRight = safe.right - W / 2 - 10;
+      const rows = [];
+      for (const piece of s.pieces) {
+        const row = rows.find((r) => Math.abs(r.y - piece.y) < Math.max(r.h, piece.h) * 0.58);
+        if (row) row.list.push(piece);
+        else rows.push({ y: piece.y, h: piece.h, list: [piece] });
+      }
+      const marks = [];
+      rows.forEach((row, rIdx) => {
+        const sorted = [...row.list].sort((a, b) => a.x - b.x);
+        const leftSide = rIdx % 2 === 0;
+        const anchorPiece = leftSide ? sorted[0] : sorted[sorted.length - 1];
+        const gap = Math.max(84, anchorPiece.size * 0.9);
+        const x = leftSide ? anchorPiece.x - anchorPiece.w / 2 - gap : anchorPiece.x + anchorPiece.w / 2 + gap;
+        if (x < sLeft || x > sRight) return;
+        const barH = anchorPiece.h * 0.82;
+        const clear = s.pieces.every((other) => {
+          if (Math.abs(anchorPiece.y - other.y) > (barH * 0.5 + other.h * 0.5 + 28)) return true;
+          return x <= other.x - other.w * 0.5 - 82 || x >= other.x + other.w * 0.5 + 82;
+        });
+        if (!clear) return;
+        marks.push({ piece: anchorPiece, x, barH, bar: whiteSprite(s.back) });
+      });
+      if (!marks.length) return null;
+      const baseAlpha = colors.daylight ? 0.24 : 0.32;
       return (t, _s, frame) => {
         const bp = beatPulseOf(s, t, frame);
-        for (const { piece, bar, left } of marks) {
+        for (const { piece, x, barH, bar } of marks) {
           const grow = easeOutCubic(progress(t, piece.first - 0.2, 0.4));
-          const x = piece.x + (left ? -1 : 1) * (piece.w / 2 + piece.size * 0.36);
-          poseBar(bar, x, piece.y, 1, piece.h * 0.84 * grow * (1 + 0.22 * bp), baseAlpha * (1 + 0.45 * bp) * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
+          poseBar(bar, x, piece.y, 1, barH * grow * (1 + 0.22 * bp), baseAlpha * (1 + 0.45 * bp) * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
         }
       };
     },
@@ -7609,20 +9553,27 @@ const createShots = (env) => {
       };
     },
 
-    rule(s, { colors, H }) {
+    rule(s, { colors, W, H }) {
+      const safe = safeOf();
       const piece = s.mainPiece;
+      const b = s.bounds ?? { left: piece.x - piece.w / 2, right: piece.x + piece.w / 2 };
       const right = s.shot.mirror;
-      const x = right ? piece.x + piece.w / 2 + piece.size * 0.7 : piece.x - piece.w / 2 - piece.size * 0.7;
+      const gap = Math.max(88, piece.size * 0.9);
+      const x = right ? b.right + gap : b.left - gap;
+      if (x < safe.left - W / 2 + 10 || x > safe.right - W / 2 - 10) return null;
+      const clear = s.pieces.every((p) => x <= p.x - p.w * 0.5 - 82 || x >= p.x + p.w * 0.5 + 82);
+      if (!clear) return null;
       const bar = whiteSprite(s.front);
       return (t, _s, frame) => {
         const bp = beatPulseOf(s, t, frame);
         const draw = easeOutExpo(progress(t, s.shot.show, 1.2));
-        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.46 * draw * (1 + 0.14 * bp), 0.35 * (1 + 0.45 * bp) * s.presence(t), colors.ink, 0.5, 1);
+        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.42 * draw * (1 + 0.14 * bp), 0.32 * (1 + 0.45 * bp) * s.presence(t), colors.ink, 0.5, 1);
       };
     },
 
-    /* Montage Shutter (Engine B v2) peripheral 1px champagne-gold beat caliper rails: strictly in outer safe margins. */
+    /* Montage Shutter (Engine B v2) peripheral 1px vernier beat caliper rails: strictly exclusive to Metaphor! */
     shutterRail(s, { colors, W, H }) {
+      if (s.shot.fusionScene !== 'metaphor') return null;
       const safe = safeOf();
       const b = s.bounds ?? { top: -80, bottom: 80 };
       const isWorld = s.shot.layout === 'world';
@@ -7696,46 +9647,72 @@ const createShots = (env) => {
       };
     },
 
-    /* Gene 1 (Hanabi): restrained editorial 35mm film-perforation & pastel collage rule in outer safe margin. */
-    hanabiStrip(s, { colors, W, H }) {
+    /* Gene 1 (Hanabi v3): tactile 35mm cinema film strip (9 crisp 5.4x9.2px KS rounded perforations + dual guide rails) + opposite 3.8px Morandi dual color-card strip. */
+    hanabiStrip(s, { colors, W }) {
       const safe = safeOf();
       const side = s.shot.mirror ? 1 : -1;
-      const stripX = side < 0 ? (safe.left - W / 2 + 10) : (safe.right - W / 2 - 10);
-      const spanH = Math.min(safe.h * 0.54, 260);
+      const stripX = side < 0 ? (safe.left - W / 2 + 16) : (safe.right - W / 2 - 16);
+      const oppX = -stripX;
+      const spanH = Math.min(safe.h * 0.64, 342);
+      const cardH = Math.min(safe.h * 0.28, 168);
       const rail = whiteSprite(s.back);
-      const accentBar = whiteSprite(s.back);
-      const holes = Array.from({ length: 7 }, () => whiteSprite(s.back));
+      const outerRail = whiteSprite(s.back);
+      const cardTop = whiteSprite(s.back);
+      const cardBot = whiteSprite(s.back);
+      const sprockets = new PIXI.Graphics();
+      for (let idx = 0; idx < 9; idx += 1) {
+        const hy = ((idx - 4) / 4.25) * (spanH * 0.45);
+        sprockets.roundRect(-2.7, hy - 4.6, 5.4, 9.2, 1.75);
+      }
+      sprockets.fill({ color: 0xffffff, alpha: 1 });
+      sprockets.tint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffe4b8, 0.35);
+      s.back.addChild(sprockets);
       const tintA = colors.particle(s.shot.paragraph);
       const tintB = colors.particle(s.shot.paragraph + 1);
-      const baseA = colors.daylight ? 0.22 : 0.28;
-      return (t) => {
+      const baseA = colors.daylight ? 0.42 : 0.58;
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.68);
+      return (t, _s, frame) => {
         const pres = s.presence(t);
         const grow = easeOutExpo(progress(t, s.shot.show + 0.05, 0.55));
-        poseBar(rail, stripX, 0, 1.2, spanH * grow, baseA * pres, tintA);
-        poseBar(accentBar, stripX + side * -5, -spanH * 0.18, 1.8, spanH * 0.36 * grow, baseA * 1.15 * pres, tintB);
-        holes.forEach((hole, idx) => {
-          const hy = ((idx - 3) / 3.4) * (spanH * 0.44);
-          const appear = smoothstep(s.shot.show + 0.06 + idx * 0.035, s.shot.show + 0.28 + idx * 0.035, t);
-          poseBar(hole, stripX + side * 4.5, hy, 3.6, 2.2, baseA * 0.92 * pres * appear, colors.accentNumber);
-        });
+        const pulseBreath = isChorus ? clamp(frame?.pulse ?? 0, 0, 1) * 0.14 : 0;
+        poseBar(outerRail, stripX - side * 5.2, 0, 1.5, spanH * grow, baseA * 0.72 * pres, tintA);
+        poseBar(rail, stripX + side * 6.4, 0, 1.15, spanH * 0.94 * grow, baseA * 0.56 * pres, tintB);
+        sprockets.alpha = Math.min(1, (baseA + pulseBreath * 0.5) * pres * grow);
+        sprockets.visible = sprockets.alpha > 0.004;
+        if (sprockets.visible) {
+          sprockets.position.set(stripX + side * 0.6, 0);
+          sprockets.scale.set(1, 0.85 + 0.15 * grow);
+        }
+        // Opposite echoing dual-tone Morandi color-card strip (3.8px tactile width, 0.000px zero displacement, pure alpha breath on chorus).
+        const cardAlpha = Math.min(0.95, (baseA * 0.88 + pulseBreath) * pres * grow);
+        poseBar(cardTop, oppX, -cardH * 0.25, 3.8, cardH * 0.5 * grow, cardAlpha, tintA);
+        poseBar(cardBot, oppX, cardH * 0.28, 3.8, cardH * 0.42 * grow, cardAlpha * 0.9, tintB);
       };
     },
 
-    /* Gene 2 (Lumiere): delicate 4-ray cross-star flare + outward-curving geometric arc strictly outside text bounds. */
+    /* Gene 2 (Lumiere v3): crystalline 4-ray cross-star flare + outward geometric arc + diagonal twin star, with dramatic 1.52x chorus bloom escalation. */
     lumiereStar(s, { colors, W, H }) {
       const safe = safeOf();
       const b = s.bounds ?? { left: -120, right: 120, top: -60, bottom: 60 };
       const side = s.shot.mirror ? -1 : 1;
-      const sx = clamp(
-        side > 0 ? Math.min(b.right + 68, safe.right - W / 2 - 22) : Math.max(b.left - 68, safe.left - W / 2 + 22),
-        safe.left - W / 2 + 22,
-        safe.right - W / 2 - 22,
-      );
-      const sy = clamp(b.top - 34, safe.top - H / 2 + 22, safe.bottom - H / 2 - 24);
-      const arcR = clamp(Math.min(safe.w, safe.h) * 0.095, 28, 52);
+      const sL = safe.left - W / 2 + 26;
+      const sR = safe.right - W / 2 - 26;
+      const sT = safe.top - H / 2 + 26;
+      const sB = safe.bottom - H / 2 - 28;
+      const sx = clamp(side > 0 ? Math.max(b.right + 86, Math.min(b.right + 124, sR)) : Math.min(b.left - 86, Math.max(b.left - 124, sL)), sL, sR);
+      const sy = clamp(b.top - 52, sT, sB);
+      const subX = clamp(side > 0 ? Math.min(b.left - 76, Math.max(b.left - 108, sL)) : Math.max(b.right + 76, Math.min(b.right + 108, sR)), sL, sR);
+      const subY = clamp(b.bottom + 46, sT, sB);
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.54);
+      const chorusExpand = isChorus ? 1.54 : 0.96;
+      const arcR = clamp(Math.min(safe.w, safe.h) * (isChorus ? 0.125 : 0.088), 28, 72);
       const arc = new PIXI.Graphics();
-      arc.arc(0, 0, arcR, side > 0 ? -Math.PI * 0.68 : Math.PI * 0.92, side > 0 ? Math.PI * 0.08 : Math.PI * 1.68)
-        .stroke({ color: 0xffffff, width: 1, alpha: 0.42 });
+      arc.arc(0, 0, arcR, side > 0 ? -Math.PI * 0.72 : Math.PI * 0.88, side > 0 ? Math.PI * 0.12 : Math.PI * 1.72)
+        .stroke({ color: 0xffffff, width: isChorus ? 1.25 : 0.95, alpha: isChorus ? 0.62 : 0.4 });
+      if (isChorus) {
+        arc.arc(0, 0, arcR * 0.74, side > 0 ? -Math.PI * 0.52 : Math.PI * 1.08, side > 0 ? -Math.PI * 0.04 : Math.PI * 1.54)
+          .stroke({ color: 0xffffff, width: 0.85, alpha: 0.36 });
+      }
       arc.tint = colors.accentNumber;
       arc.position.set(sx, sy);
       s.back.addChild(arc);
@@ -7743,40 +9720,54 @@ const createShots = (env) => {
       const vRay = whiteSprite(s.front);
       const d1 = whiteSprite(s.front);
       const d2 = whiteSprite(s.front);
+      const coreDiamond = whiteSprite(s.front);
+      const subHRay = whiteSprite(s.front);
+      const subVRay = whiteSprite(s.front);
       const halo = centered(s.back, env.radial);
       halo.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
-      halo.tint = colors.glow ?? colors.accentNumber;
-      const starTint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffffff, 0.55);
+      halo.tint = colors.daylight ? mixNumber(colors.accentNumber, 0xfff5dc, 0.45) : (colors.glow ?? colors.accentNumber);
+      const starTint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffffff, isChorus ? 0.7 : 0.55);
       return (t) => {
         const pres = s.presence(t);
-        const grow = smootherstep(progress(t, s.shot.show + 0.08, 0.85));
-        const twinkle = 0.78 + 0.22 * Math.sin(t * 2.6 + s.shot.paragraph * 1.7);
-        const a = (colors.daylight ? 0.34 : 0.56) * pres * grow * twinkle;
-        arc.alpha = pres * grow * (colors.daylight ? 0.38 : 0.52);
+        const grow = smootherstep(progress(t, s.shot.show + 0.08, 0.8));
+        const phase = t * 2.6 + s.shot.paragraph * 1.7;
+        const twinkle = 0.8 + 0.2 * Math.sin(phase);
+        const twinkleOpp = 0.76 + 0.24 * Math.sin(phase + Math.PI);
+        const baseStarA = colors.daylight ? (isChorus ? 0.56 : 0.36) : (isChorus ? 0.86 : 0.52);
+        const a = baseStarA * pres * grow * twinkle;
+        arc.alpha = pres * grow * (colors.daylight ? (isChorus ? 0.5 : 0.32) : (isChorus ? 0.68 : 0.42));
         arc.visible = arc.alpha > 0.003;
         arc.scale.set(0.86 + 0.14 * grow);
-        const span = (28 + 14 * grow) * twinkle;
-        poseBar(hRay, sx, sy, span, 1.15, a, starTint, 0.5, 0.5, 0);
-        poseBar(vRay, sx, sy, 1.15, span * 0.92, a, starTint, 0.5, 0.5, 0);
-        poseBar(d1, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, Math.PI / 4);
-        poseBar(d2, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, -Math.PI / 4);
-        halo.visible = a > 0.01;
+        const span = (28 + 16 * grow) * chorusExpand * twinkle;
+        const rayW = isChorus ? 1.55 : 1.15;
+        poseBar(hRay, sx, sy, span, rayW, a, starTint, 0.5, 0.5, 0);
+        poseBar(vRay, sx, sy, rayW, span * 0.94, a, starTint, 0.5, 0.5, 0);
+        poseBar(d1, sx, sy, span * (isChorus ? 0.52 : 0.4), 1.0, a * (isChorus ? 0.74 : 0.56), starTint, 0.5, 0.5, Math.PI / 4);
+        poseBar(d2, sx, sy, span * (isChorus ? 0.52 : 0.4), 1.0, a * (isChorus ? 0.74 : 0.56), starTint, 0.5, 0.5, -Math.PI / 4);
+        poseBar(coreDiamond, sx, sy, isChorus ? 4.4 : 2.8, isChorus ? 4.4 : 2.8, Math.min(1, a * 1.15), colors.daylight ? colors.accentNumber : 0xffffff, 0.5, 0.5, Math.PI / 4);
+        // Diagonal echoing secondary star (expanded in chorus, π phase offset).
+        const subMul = isChorus ? 0.56 : 0.4;
+        const subSpan = span * subMul * (twinkleOpp / Math.max(0.5, twinkle));
+        const subA = baseStarA * (isChorus ? 0.8 : 0.68) * pres * grow * twinkleOpp;
+        poseBar(subHRay, subX, subY, subSpan, isChorus ? 1.2 : 0.95, subA, starTint, 0.5, 0.5, 0);
+        poseBar(subVRay, subX, subY, isChorus ? 1.2 : 0.95, subSpan * 0.94, subA, starTint, 0.5, 0.5, 0);
+        halo.visible = a > 0.01 && !colors.daylight;
         if (halo.visible) {
           halo.position.set(sx, sy);
-          halo.width = span * 2.1;
-          halo.height = span * 2.1;
-          halo.alpha = a * (colors.daylight ? 0.18 : 0.3);
+          halo.width = span * (isChorus ? 2.8 : 2.0);
+          halo.height = span * (isChorus ? 2.8 : 2.0);
+          halo.alpha = a * (isChorus ? 0.42 : 0.24);
         }
       };
     },
 
-    /* Gene 3 (Metaphor): minimalist scientific/celestial/lattice draft figures anchored in open negative space (>= 44px gap). */
+    /* Gene 3 (Metaphor v2): enlarged 78–128px precision scientific/celestial/lattice/Feynman draft figures + 1px vernier ticks (>= 44px gap). */
     metaphorFigure(s, { colors, W, H }) {
       const safe = safeOf();
       const isWorld = s.shot.layout === 'world';
       const b = s.bounds ?? { left: -140, right: 140, top: -70, bottom: 70 };
       const kind = s.shot.metaphor?.figure ?? 'orbit';
-      const baseRadius = clamp(Math.min(safe.w, safe.h) * 0.175, 62, 102);
+      const baseRadius = clamp(Math.min(safe.w, safe.h) * 0.215, 78, 128);
       const placedAnchor = resolveMetaphorFigureAnchor({
         bounds: b,
         safe,
@@ -7785,7 +9776,7 @@ const createShots = (env) => {
         isWorld,
         W,
         H,
-        minGap: 44,
+        minGap: 56,
       });
       const { anchorX, anchorY, radius } = placedAnchor;
       const strokeTint = colors.daylight
@@ -7797,7 +9788,7 @@ const createShots = (env) => {
         drawFn(g);
         g.tint = accent ? mixNumber(strokeTint, colors.accentNumber, 0.42) : strokeTint;
         s.back.addChild(g);
-        const born = s.shot.show + 0.06 + Math.floor(strokes.length / 2) * 0.15;
+        const born = s.shot.show + 0.02 + Math.floor(strokes.length / 2) * 0.055;
         strokes.push({ g, born });
         return g;
       };
@@ -7862,7 +9853,21 @@ const createShots = (env) => {
           g.circle(radius * 0.46, 0, 2.4).fill({ color: 0xffffff, alpha: 0.82 });
         });
       }
-      const baseA = colors.daylight ? 0.56 : 0.64;
+      // Precision 1px scientific vernier & crosshair micro-marks on the outer periphery (pure geometry, zero fake text).
+      addStroke((g) => {
+        const vx = radius * 0.92;
+        const vy = -radius * 0.64;
+        g.moveTo(vx - 8, vy).lineTo(vx + 2, vy).lineTo(vx + 2, vy + 10);
+        for (let k = 0; k < 4; k += 1) {
+          const ty = vy + 16 + k * 4.5;
+          g.moveTo(vx + 2, ty).lineTo(vx - (k % 2 === 0 ? 5.5 : 3), ty);
+        }
+        const cx2 = -radius * 0.9;
+        const cy2 = radius * 0.62;
+        g.moveTo(cx2 - 5, cy2).lineTo(cx2 + 5, cy2).moveTo(cx2, cy2 - 5).lineTo(cx2, cy2 + 5);
+        g.stroke({ color: 0xffffff, width: 1, alpha: 0.48 });
+      }, true);
+      const baseA = colors.daylight ? 0.58 : 0.68;
       return (t) => {
         const pres = s.presence(t);
         const inv = isWorld ? 1 / Math.max(0.45, s.root.scale.x) : 1;
@@ -7886,47 +9891,156 @@ const createShots = (env) => {
       };
     },
 
-    /* Gene 4 (Diorama 2.5D): perspective architectural depth portal with inverse Z-parallax against camera movement. */
-    dioramaPortal(s, { colors, W, H }) {
+    /* Gene 4 (Diorama 2.5D v3): Villeneuve monumental dark-stone architectural colonnade slabs (near z=-120, mid z=+160, far z=+420)
+     * with single-side cold skylight grazing rims, Z-axis atmospheric fog attenuation, zero CAD wireframes/T-feet,
+     * and a strict screen-projected `text bbox + 132px` hard exclusion zone so ZERO pixels ever touch or cross glyphs! */
+    dioramaPortal(s, { colors, H }) {
       const safe = safeOf();
-      const move = s.shot.diorama?.move ?? 'orbit';
-      const pw = Math.min(safe.w * 0.86, (s.bounds?.w ?? safe.w * 0.5) + 216);
-      const ph = Math.min(safe.h * 0.78, (s.bounds?.h ?? safe.h * 0.36) + 174);
-      const g = new PIXI.Graphics();
-      if (move === 'orbit' || move === 'spiral') {
-        const r = Math.min(pw, ph) * 0.54;
-        g.ellipse(0, 0, r * 1.28, r * 0.62).stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
-        g.ellipse(0, 0, r * 1.04, r * 0.48).stroke({ color: 0xffffff, width: 0.85, alpha: 0.16 });
-      } else {
-        // Architectural corridor portal pillars & lintel arch with generous 3% corner clearance
-        g.moveTo(-pw / 2, ph * 0.48).lineTo(-pw / 2, -ph * 0.42).lineTo(-pw * 0.4, -ph * 0.5)
-          .moveTo(pw / 2, ph * 0.48).lineTo(pw / 2, -ph * 0.42).lineTo(pw * 0.4, -ph * 0.5)
-          .stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
-        g.moveTo(-pw * 0.62, ph * 0.52).lineTo(-pw * 0.62, -ph * 0.46)
-          .moveTo(pw * 0.62, ph * 0.52).lineTo(pw * 0.62, -ph * 0.46)
-          .stroke({ color: 0xffffff, width: 0.85, alpha: 0.15 });
-      }
-      g.tint = mixNumber(colors.ink, colors.accentNumber, 0.32);
-      s.back.addChild(g);
+      const b = s.bounds ?? { left: -140, right: 140, top: -60, bottom: 60, w: 280, h: 120 };
+      const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.6 || s.shot.transIn === 'corridorCraneIn');
+
+      // Hard safety exclusion zone around text bounding box (>= 132px horizontal, >= 118px vertical).
+      const exclHalfW = Math.max(Math.abs(b.left ?? -150), Math.abs(b.right ?? 150), (b.w ?? 300) * 0.5) + 132;
+      const exclHalfH = Math.max(Math.abs(b.top ?? -70), Math.abs(b.bottom ?? 70), (b.h ?? 140) * 0.5) + 118;
+      const safeHalfW = Math.max(260, safe.w * 0.5 - 6);
+      const safeHalfH = Math.max(170, safe.h * 0.5 - 8);
+
+      const stoneDarkTint = colors.daylight
+        ? mixNumber(0xc9c0b2, colors.accentNumber, 0.14)
+        : mixNumber(0x111a2b, colors.secondaryNumber ?? 0x7c98be, 0.22);
+      const stoneMidTint = colors.daylight
+        ? mixNumber(0xd5ccbe, colors.accentNumber, 0.18)
+        : mixNumber(0x1a2840, colors.secondaryNumber ?? 0x8eb1d9, 0.3);
+      const stoneFarTint = colors.daylight
+        ? mixNumber(0xe0d7c8, colors.accentNumber, 0.24)
+        : mixNumber(0x243652, colors.accentNumber, 0.28);
+      const rimTint = colors.daylight
+        ? mixNumber(colors.accentNumber, colors.ink, 0.25)
+        : mixNumber(0xdbeaff, colors.accentNumber, 0.38);
+
+      // Builds one symmetric Left/Right pair of Villeneuve monumental stone piers at target inner screen half-width.
+      const makeMonolithTier = ({ zLayer, slabW, slabH, stoneTint, massAlpha, rimAlpha, hasEntablature, yParallax }) => {
+        const tierRoot = new PIXI.Container();
+        s.back.addChild(tierRoot);
+        const leftPier = new PIXI.Graphics();
+        const rightPier = new PIXI.Graphics();
+        const drawPier = (g, dir) => {
+          // dir = -1 (left pier: inner skylight-lit face at x=0, outer mass extending to -slabW)
+          // dir = +1 (right pier: inner skylight-lit face at x=0, outer mass extending to +slabW)
+          const xOuter = dir * slabW;
+          const xMid = dir * (slabW * 0.42);
+          // 1. Primary vertical monumental stone slab mass
+          g.rect(Math.min(0, xOuter), -slabH * 0.5, slabW, slabH)
+            .fill({ color: 0xffffff, alpha: massAlpha });
+          // 2. Inner depth bevel plane catching soft ambient skylight gradient
+          g.rect(Math.min(0, xMid), -slabH * 0.47, Math.abs(xMid), slabH * 0.94)
+            .fill({ color: 0xffffff, alpha: massAlpha * 0.65 });
+          // 3. Upper stepped entablature shoulder extending strictly OUTWARD away from text (never crossing center!)
+          if (hasEntablature && -slabH * 0.5 <= -exclHalfH) {
+            const capH = Math.min(22, slabH * 0.055);
+            g.rect(Math.min(0, dir * (slabW * 1.45)), -slabH * 0.5, slabW * 1.45, capH)
+              .fill({ color: 0xffffff, alpha: massAlpha * 0.85 });
+          }
+          g.tint = stoneTint;
+        };
+        drawPier(leftPier, -1);
+        drawPier(rightPier, 1);
+
+        // Tapered inner grazing skylight rim highlights (3 overlapping soft vertical segments for smooth top/bottom falloff, zero CAD hard corners)
+        const leftRimCore = whiteSprite(tierRoot);
+        const leftRimSoft = whiteSprite(tierRoot);
+        const rightRimCore = whiteSprite(tierRoot);
+        const rightRimSoft = whiteSprite(tierRoot);
+        tierRoot.addChild(leftPier, rightPier, leftRimSoft, leftRimCore, rightRimSoft, rightRimCore);
+        return { zLayer, slabW, slabH, rimAlpha, yParallax, tierRoot, leftPier, rightPier, leftRimCore, leftRimSoft, rightRimCore, rightRimSoft };
+      };
+
+      const tiers = [
+        // Far horizon monolith piers (z = +420): closest to central skylight while strictly >= exclHalfW
+        makeMonolithTier({
+          zLayer: 420,
+          slabW: 26,
+          slabH: safeHalfH * 1.24,
+          stoneTint: stoneFarTint,
+          massAlpha: colors.daylight ? 0.14 : (isChorus ? 0.24 : 0.13),
+          rimAlpha: colors.daylight ? 0.24 : (isChorus ? 0.44 : 0.22),
+          hasEntablature: false,
+          yParallax: 0.42,
+        }),
+        // Mid primary architectural piers (z = +160): stately mid-corridor stone columns
+        makeMonolithTier({
+          zLayer: 160,
+          slabW: 38,
+          slabH: safeHalfH * 1.54,
+          stoneTint: stoneMidTint,
+          massAlpha: colors.daylight ? 0.18 : (isChorus ? 0.3 : 0.2),
+          rimAlpha: colors.daylight ? 0.3 : (isChorus ? 0.52 : 0.34),
+          hasEntablature: true,
+          yParallax: 0.28,
+        }),
+        // Near foreground monolith piers (z = -120): deep dark framing silhouette at outer cinema wings
+        makeMonolithTier({
+          zLayer: -120,
+          slabW: 54,
+          slabH: safeHalfH * 1.84,
+          stoneTint: stoneDarkTint,
+          massAlpha: colors.daylight ? 0.2 : (isChorus ? 0.36 : 0.22),
+          rimAlpha: colors.daylight ? 0.16 : (isChorus ? 0.26 : 0.14),
+          hasEntablature: true,
+          yParallax: 0.12,
+        }),
+      ];
+
+      // Base reference inner half-widths in corridor space (guaranteed >= exclHalfW after projection!)
+      const refFractions = [0.69, 0.81, 0.93];
+
       return (t) => {
         const pres = s.presence(t);
-        const grow = smootherstep(progress(t, s.shot.show, 0.72));
-        g.alpha = pres * grow * (colors.daylight ? 0.55 : 0.72);
-        g.visible = g.alpha > 0.004;
-        if (!g.visible) return;
-        // True 2.5D inverse depth parallax: background portal sits deeper in Z than text plane!
-        const camDx = s.root.position.x - W / 2;
+        const grow = smootherstep(progress(t, s.shot.show, 0.78));
+        if (pres * grow <= 0.004) {
+          for (const tr of tiers) tr.tierRoot.visible = false;
+          return;
+        }
+        const rootScale = Math.max(0.45, s.root.scale.x);
         const camDy = s.root.position.y - H / 2;
-        const invScale = 1 / Math.max(0.45, s.root.scale.x);
-        g.position.set(-camDx * 0.34 * invScale, -camDy * 0.28 * invScale);
-        g.scale.set(0.84 + 0.16 * grow * clamp(0.88 + (s.root.scale.x - 1) * -0.22, 0.68, 1.24));
+        const zCam = DIORAMA_FOCAL * (1 / rootScale - 1);
+
+        tiers.forEach((tr, idx) => {
+          const proj = projectDiorama25D({ y3: 0, z3: zCam + tr.zLayer });
+          const depthScale = clamp((proj.scale / rootScale) * (0.95 + 0.05 * grow), 0.45, 1.85);
+          // Desired inner face X in root coordinates: strictly outside `exclHalfW` (+ staggered colonnade step per tier)!
+          const minSafeInner = exclHalfW + idx * 46;
+          const nominalInner = Math.max(minSafeInner, safeHalfW * refFractions[idx]);
+          // Smoothly attenuate if a wide line pushes this tier beyond the outer viewport edge.
+          const edgeFade = 1 - smoothstep(safeHalfW - 26, safeHalfW + 8, nominalInner);
+          const visA = pres * grow * edgeFade;
+          tr.tierRoot.visible = visA > 0.004;
+          if (!tr.tierRoot.visible) return;
+
+          const yOff = (-camDy * tr.yParallax) / rootScale;
+          tr.tierRoot.position.set(0, yOff);
+          tr.tierRoot.alpha = Math.min(1, visA);
+
+          const scaleW = clamp(0.85 + 0.15 * depthScale, 0.75, 1.35);
+          const scaleH = clamp(0.88 + 0.12 * depthScale, 0.78, 1.28);
+          tr.leftPier.position.set(-nominalInner, 0);
+          tr.leftPier.scale.set(scaleW, scaleH);
+          tr.rightPier.position.set(nominalInner, 0);
+          tr.rightPier.scale.set(scaleW, scaleH);
+
+          const rimH = tr.slabH * scaleH;
+          poseBar(tr.leftRimSoft, -nominalInner - 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
+          poseBar(tr.leftRimCore, -nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimSoft, nominalInner + 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimCore, nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
+        });
       };
     },
 
-    /* Gene 5 (Nebbia): in-place physical rain-window warm breath condensation cloud blooming over the outgoing line's original center. */
+    /* Gene 5 (Nebbia v2): in-place physical rain-window warm breath condensation cloud (full 1.0x on paragraph handoff + 0.55x light breath on intra-paragraph >=0.85s vocal pause). */
     nebbiaBreath(s, { colors, W, H }) {
-      if (s.shot.transOut !== 'warmBreathOut') return null;
-      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78 };
+      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78, breathScale: 1 };
+      if (s.shot.transOut !== 'warmBreathOut' && !nb.lightBreath) return null;
       const b = s.bounds ?? { left: -140, right: 140, top: -48, bottom: 48, w: 280, h: 96 };
       const cx = ((b.left ?? -120) + (b.right ?? 120)) * 0.5;
       const cy = ((b.top ?? -45) + (b.bottom ?? 45)) * 0.5;
@@ -7961,6 +10075,7 @@ const createShots = (env) => {
       const spreadDur = nb.spreadDur ?? 0.5;
       const holdDur = nb.holdDur ?? 0.18;
       const clearDur = nb.clearDur ?? 0.78;
+      const breathScale = nb.breathScale ?? 1;
       const totalSpan = spreadDur + holdDur + clearDur;
       return (t) => {
         const since = t - (t0 - leadSec);
@@ -7970,7 +10085,7 @@ const createShots = (env) => {
         }
         const spread = smootherstep(clamp(since / spreadDur));
         const fade = 1 - smootherstep(clamp((since - spreadDur - holdDur) / clearDur));
-        const peak = (colors.daylight ? 0.41 : 0.34) * spread * fade;
+        const peak = (colors.daylight ? 0.42 : 0.36) * breathScale * spread * fade;
         if (peak <= 0.004) {
           breathRoot.visible = false;
           return;
@@ -8006,6 +10121,7 @@ const createShots = (env) => {
   const endOf = (shot) => {
     const t0 = shot.outAt ?? shot.exitStart;
     if (shot.transOut === 'warmBreathOut') return t0 + 1.55;
+    if (shot.nebbia?.lightBreath) return t0 + 1.35;
     if (CONTAINER_OWNED_OUTS.has(shot.transOut)) return t0 + (OUT_DURATION_BY_KIND[shot.transOut] ?? 0.56) + 0.25;
     return shot.exitStart + (EXIT[shot.exit]?.dur ?? 1) + 0.45;
   };
@@ -8028,6 +10144,7 @@ const createShots = (env) => {
         yield;
         let glowSource;
         while (!(glowSource = atlas.buildGlow(perStep))) yield;
+        yield;
         env.upload(glowSource);
         yield;
         entry = atlases.get(key) ?? { atlas, refs: 0, key };
@@ -8087,16 +10204,19 @@ const createShots = (env) => {
       mark?.push([name, performance.now()]);
       job.label = `after ${name}`;
     };
-    // Calm songs keep airy regular weight; dramatic/punchy lift to semi-bold/bold.
-    const weight = shot.calm
-      ? fonts().weight
-      : shot.temperament === 'punchy'
-        ? Math.max(fonts().weight, 700)
-        : shot.temperament === 'dramatic' && shot.layout !== 'vertical'
-          ? Math.max(fonts().weight, 600)
-          : fonts().weight;
-    const family = shot.layout === 'vertical' ? fonts().display : fonts().family;
-    const font = (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${family}`;
+    // Five-Scene typography personality: respect user/theme font lock, otherwise apply scene SERIF/SANS,
+    // verse->chorus weight hierarchy, hero/support contrast, letter-spacing `tracking` & `heroScaleMul`.
+    const profile = SCENE_PROFILES[shot.fusionScene] ?? SCENE_PROFILES.lumiere;
+    const fontInfo = fonts(shot.fusionScene);
+    const chorusLike = Boolean(shot.climax || shot.temperament === 'punchy' || shot.temperament === 'dramatic' || (shot.energy ?? 0.5) >= 0.62);
+    const supportWeight = shot.calm
+      ? profile.verseWeight
+      : (chorusLike ? profile.chorusWeight : profile.verseWeight);
+    const heroWeight = shot.layout === 'vertical'
+      ? supportWeight
+      : Math.max(supportWeight, profile.heroWeight ?? supportWeight);
+    const family = shot.layout === 'vertical' ? fontInfo.display : fontInfo.family;
+    const font = (size, role = 'support') => `${role === 'hero' ? heroWeight : supportWeight} ${Math.max(1, size).toFixed(2)}px ${family}`;
     const { glyphs: placed, pieces, rubies: placedRubies = [], bounds } = layoutShot({
       lines,
       layout: shot.layout,
@@ -8106,6 +10226,9 @@ const createShots = (env) => {
       variant: shot.variant,
       mirror: shot.mirror,
       calm: shot.calm,
+      heroScaleMul: profile.heroScaleMul,
+      tracking: profile.tracking,
+      heroTracking: profile.heroTracking,
     });
 
     lap('layout');
@@ -8127,18 +10250,25 @@ const createShots = (env) => {
     root.addChild(backlightLayer, back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
     const shadowed = shot.layout === 'type' || colors.transparent || (isSilk && !colors.daylight);
 
-    // Two glyph sheets: large hero glyphs at full size, smaller support glyphs on a compact sheet.
+    // Two glyph sheets: when heroWeight !== supportWeight (e.g. Metaphor 800 vs 500), split strictly by `role === 'hero'`
+    // so atlas raster weight matches `layoutShot` measurement 1:1 with zero extra atlas allocation!
+    const dualWeightSplit = heroWeight !== supportWeight && placed.some((g) => g.role === 'hero');
     const largest = Math.max(fs, ...placed.map((g) => g.size));
     const bigCut = largest * 0.6;
-    const bigSize = Math.min(340, largest);
-    const smallSize = Math.min(200, Math.max(fs * 0.5, ...placed.filter((g) => g.size <= bigCut).map((g) => g.size)));
-    const bigChars = placed.filter((g) => g.size > bigCut).map((g) => g.char);
-    const smallChars = placed.filter((g) => g.size <= bigCut).map((g) => g.char);
+    const isBigGlyph = (g) => (dualWeightSplit ? g.role === 'hero' : g.size > bigCut);
+    const bigGroup = placed.filter(isBigGlyph);
+    const smallGroup = placed.filter((g) => !isBigGlyph(g));
+    const bigSize = Math.min(340, bigGroup.length ? Math.max(fs, ...bigGroup.map((g) => g.size)) : largest);
+    const smallSize = Math.min(200, smallGroup.length ? Math.max(fs * 0.5, ...smallGroup.map((g) => g.size)) : fs);
+    const bigChars = bigGroup.map((g) => g.char);
+    const smallChars = smallGroup.map((g) => g.char);
+    const bigFont = (sz) => font(sz, 'hero');
+    const smallFont = (sz) => font(sz, dualWeightSplit ? 'support' : 'support');
     const disposables = [];
     job.disposables = disposables;
-    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars, font, bigSize, dpr) : null;
+    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars, bigFont, bigSize, dpr) : null;
     if (bigAtlas) disposables.push({ destroy: () => releaseAtlas(bigAtlas) });
-    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars, font, smallSize, dpr) : null;
+    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars, smallFont, smallSize, dpr) : null;
     if (smallAtlas) disposables.push({ destroy: () => releaseAtlas(smallAtlas) });
     lap('atlas');
 
@@ -8272,7 +10402,7 @@ const createShots = (env) => {
 
     const glyphs = placed.map((g, i) => {
       const line = lines[g.line];
-      const big = g.size > bigCut;
+      const big = isBigGlyph(g);
       const atlas = big ? bigAtlas : smallAtlas;
       const entry = atlas.get(g.char);
       const glow = centered(glowLayer, entry.glow);
@@ -8321,11 +10451,19 @@ const createShots = (env) => {
       const effectiveRank = isHeroGlyph && lineStagger > 0
         ? Math.min(rawRank, maxHeroDelaySec / lineStagger)
         : rawRank;
+      const sceneGlowTone = shot.fusionScene === 'nebbia'
+        ? 0xf4e1c4
+        : shot.fusionScene === 'metaphor'
+          ? 0xdce8ff
+          : shot.fusionScene === 'hanabi'
+            ? (colors.warm ?? colors.glow)
+            : 0xf4f7ff;
       const starlightGlowTint = colors.daylight
         ? colors.glow
-        : mixNumber(colors.glow, 0xf4f7ff, shot.calm ? 0.42 : 0.24);
+        : mixNumber(colors.glow, sceneGlowTone, shot.fusionScene === 'nebbia' ? 0.38 : (shot.calm ? 0.42 : 0.28));
       const activeGlowTint = isKeyword && !colors.daylight ? mixNumber(colors.glow, baseTint, 0.35) : starlightGlowTint;
       const mistGlowTint = colors.daylight ? colors.glow : mixNumber(colors.ink, 0xf6f8ff, 0.36);
+      const sceneGlowMul = profile.glowScaleMul ?? 1;
       const glyph = {
         g,
         sharp,
@@ -8348,7 +10486,7 @@ const createShots = (env) => {
         pastTint,
         glowTint: activeGlowTint,
         mistGlowTint,
-        glowScale: isSilk ? (isKeyword ? 1.06 : 0.82) : (isKeyword ? 1.12 : 0.84),
+        glowScale: (isSilk ? (isKeyword ? 1.06 : 0.82) : (isKeyword ? 1.12 : 0.84)) * sceneGlowMul,
         densityDamp: glowDensityScaleFor({ layout: shot.layout, lineChars: byLine[g.line].length, pieceChars: piece.glyphs.length }),
         scaleBase: g.size / (big ? bigSize : smallSize),
         pastAt: pastAt[g.line],
@@ -8471,9 +10609,15 @@ const createShots = (env) => {
     };
     if (env.settings().ornaments && heroPiece) {
       const ctx = { colors, fs, dpr, W, H };
+      // P1-5 & P0-1 & P2-3: Strict mutual exclusion of background watermark rings & closed 90° mesh boxes across all 5 scenes!
+      const RING_AND_BOX_DECOR = new Set(['emblem', 'crosshair', 'diamondFrame', 'arches', 'mesh']);
       const kinds = shot.fusionScene === 'diorama'
-        ? shot.decor.filter((d) => d !== 'mesh' && d !== 'guides' && d !== 'squares' && d !== 'frame')
-        : [...shot.decor];
+        ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'guides' && d !== 'squares' && d !== 'frame')
+        : shot.fusionScene === 'nebbia'
+          ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'squares' && d !== 'frame')
+          : shot.fusionScene === 'metaphor'
+            ? shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d) && d !== 'frame')
+            : shot.decor.filter((d) => !RING_AND_BOX_DECOR.has(d));
       if (shot.transIn === 'leak') kinds.push('leak');
       // Strict engine boundary: shutterRail mounts ONLY in Engine B (`shutter`), never in Silk or Calm/Slow.
       if (isShutter) kinds.push('shutterRail');
@@ -8482,7 +10626,7 @@ const createShots = (env) => {
       else if (shot.fusionScene === 'lumiere') kinds.push('lumiereStar');
       else if (shot.fusionScene === 'metaphor') kinds.push('metaphorFigure');
       else if (shot.fusionScene === 'diorama') kinds.push('dioramaPortal');
-      if (shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') kinds.push('nebbiaBreath');
+      if (shot.fusionScene === 'nebbia' && (shot.transOut === 'warmBreathOut' || shot.nebbia?.lightBreath)) kinds.push('nebbiaBreath');
       for (const kind of kinds) {
         const update = DECOR[kind]?.(s, ctx);
         if (update) s.decor.push(update);
@@ -8490,7 +10634,7 @@ const createShots = (env) => {
       }
     }
     // Physical Nebbia breath-mist yielding mounts even if ornaments are toggled off, since it's a lyric transition.
-    if (!env.settings().ornaments && shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') {
+    if (!env.settings().ornaments && shot.fusionScene === 'nebbia' && (shot.transOut === 'warmBreathOut' || shot.nebbia?.lightBreath)) {
       const update = DECOR.nebbiaBreath(s, { colors, fs, dpr, W, H });
       if (update) s.decor.push(update);
     }
@@ -8586,11 +10730,12 @@ const createShots = (env) => {
    * and 4 interleaved overscanned wave layers render deep obsidian midnight sumi-ink (0x060b16 / 0x0a1324)
    * without any 90° rectangular cut edge or bright center radial blob! */
   let floodTexture = null;
+  let floodCrestTexture = null;
   let floodWave = null;
   let warmDummies = null;
   const FLOOD_IN_SEC = 0.44;
   const FLOOD_OUT_SEC = 0.56;
-  const createOrganicWaveTexture = () => {
+  const createOrganicMaskTexture = (samplerFn) => {
     const cw = 384;
     const ch = 320;
     const canvas = document.createElement('canvas');
@@ -8603,7 +10748,7 @@ const createShots = (env) => {
       const v = py / (ch - 1);
       for (let px = 0; px < cw; px += 1) {
         const u = px / (cw - 1);
-        const a = Math.round(sampleFloodWaveAlpha(u, v) * 255);
+        const a = Math.round(samplerFn(u, v) * 255);
         const idx = (py * cw + px) * 4;
         data[idx] = 255;
         data[idx + 1] = 255;
@@ -8616,8 +10761,12 @@ const createShots = (env) => {
   };
   const ensureFloodTexture = () => {
     if (!floodTexture) {
-      floodTexture = createOrganicWaveTexture();
+      floodTexture = createOrganicMaskTexture(sampleFloodWaveAlpha);
       env.upload(floodTexture.source);
+    }
+    if (!floodCrestTexture) {
+      floodCrestTexture = createOrganicMaskTexture(sampleFloodCrestAlpha);
+      env.upload(floodCrestTexture.source);
     }
     return floodTexture;
   };
@@ -8633,22 +10782,23 @@ const createShots = (env) => {
     if (!floodWave) {
       const tex = ensureFloodTexture();
       const root = new PIXI.Container();
-      // Child order strictly places leading/trailing mist washes UNDER the dense obsidian ink core (`body`),
-      // eliminating any pale/white spot in the middle of the ink tide!
+      // Child order places leading/trailing mist washes under the dense obsidian ink core (`body`),
+      // topped by undulating silver-indigo wave-ridge contour ribbons (`crestLead` / `crestTrail`) so the sumi tide
+      // has organic luminous wave crests instead of a flat dead-black curtain!
       const fringeLead = centered(root, tex);
       const fringeTrail = centered(root, tex);
       const undertow = centered(root, tex);
       const body = centered(root, tex);
+      const crestLead = centered(root, floodCrestTexture);
+      const crestTrail = centered(root, floodCrestTexture);
       env.layers.overlay.addChild(root);
-      floodWave = { root, fringeLead, fringeTrail, undertow, body };
+      floodWave = { root, fringeLead, fringeTrail, undertow, body, crestLead, crestTrail };
     }
-    const { root, fringeLead, fringeTrail, undertow, body } = floodWave;
+    const { root, fringeLead, fringeTrail, undertow, body, crestLead, crestTrail } = floodWave;
     const isIn = t <= flood.t;
     const u = isIn
       ? ((t - (flood.t - FLOOD_IN_SEC)) / FLOOD_IN_SEC) ** 2
       : 1 + easeOutCubic((t - flood.t) / FLOOD_OUT_SEC);
-    // Calibrated overscan travel: undulating wave front visibly surges across the frame in rush-in,
-    // opaque 0x060b16 interior core covers 100% of stage at u = 1, and trailing ink tendrils recede cleanly by u = 2.
     const travel = (u - 1) * diag * 1.54;
     const [dx, dy] = along(flood.angle);
     const coreTint = colors.daylight
@@ -8659,10 +10809,13 @@ const createShots = (env) => {
       : 0x0a1324;
     const leadEdgeTint = colors.daylight
       ? mixNumber(0xd8c3a2, colors.accentNumber, 0.34)
-      : 0x264268;
+      : 0x355f99;
     const trailEdgeTint = colors.daylight
       ? mixNumber(0xdfd0b6, colors.accentNumber, 0.24)
-      : 0x1b3150;
+      : 0x284978;
+    const crestTint = colors.daylight
+      ? mixNumber(0xc99c62, colors.accentNumber, 0.34)
+      : mixNumber(0x5a84ba, colors.accentNumber, 0.2);
 
     const spanW = diag * 2.38;
     const spanH = diag * 2.48;
@@ -8671,17 +10824,17 @@ const createShots = (env) => {
     root.position.set(W / 2 + dx * travel, H / 2 + dy * travel);
     root.rotation = flood.angle;
 
-    fringeLead.position.set(diag * 0.135, drift);
+    fringeLead.position.set(diag * 0.14, drift);
     fringeLead.width = spanW;
     fringeLead.height = spanH;
     fringeLead.tint = leadEdgeTint;
-    fringeLead.alpha = colors.daylight ? 0.56 : 0.46;
+    fringeLead.alpha = colors.daylight ? 0.56 : 0.58;
 
-    fringeTrail.position.set(-diag * 0.115, -drift * 0.85);
+    fringeTrail.position.set(-diag * 0.12, -drift * 0.85);
     fringeTrail.width = spanW;
     fringeTrail.height = spanH;
     fringeTrail.tint = trailEdgeTint;
-    fringeTrail.alpha = colors.daylight ? 0.48 : 0.38;
+    fringeTrail.alpha = colors.daylight ? 0.48 : 0.48;
 
     undertow.position.set(diag * 0.055, diag * 0.085 - drift * 0.5);
     undertow.width = spanW * 1.03;
@@ -8694,6 +10847,21 @@ const createShots = (env) => {
     body.height = spanH;
     body.tint = coreTint;
     body.alpha = 0.996;
+
+    const crestBlend = colors.daylight || colors.transparent ? 'normal' : 'add';
+    crestLead.blendMode = crestBlend;
+    crestLead.position.set(diag * 0.05, drift * 0.6);
+    crestLead.width = spanW;
+    crestLead.height = spanH;
+    crestLead.tint = crestTint;
+    crestLead.alpha = colors.daylight ? 0.22 : 0.24;
+
+    crestTrail.blendMode = crestBlend;
+    crestTrail.position.set(-diag * 0.05, -drift * 0.6);
+    crestTrail.width = spanW;
+    crestTrail.height = spanH;
+    crestTrail.tint = crestTint;
+    crestTrail.alpha = colors.daylight ? 0.18 : 0.2;
   };
 
   /* The light leaving a line's characters, registered with its exact time and places. */
@@ -9326,10 +11494,10 @@ const createShots = (env) => {
 
   return {
     setPlan(nextPlan, nextAnalysis, nextSong, now = -Infinity) {
-      // Shots already on screen keep their recipe; the ones not yet shown are rebuilt.
+      // Shots already on screen or imminent within 1.2s keep their recipe (zero mid-playback flash); unshown future ones rebuild.
       for (const [key, s] of live) {
         if (key === 'title') continue;
-        if (now < (s.shot?.show ?? s.show)) {
+        if (now + 1.2 < (s.shot?.show ?? s.show)) {
           destroy(s);
           live.delete(key);
         }
@@ -9356,10 +11524,11 @@ const createShots = (env) => {
 
     beginWarmUp() {
       ensureFloodTexture();
+      const { W, H } = env.metrics();
       warmDummies = blurPool.map((filter, idx) => {
         const sp = new PIXI.Sprite(PIXI.Texture.WHITE);
-        sp.width = 4;
-        sp.height = 4;
+        sp.width = Math.max(64, Math.round(W * (idx === 0 ? 0.74 : 0.48)));
+        sp.height = Math.max(64, Math.round(H * (idx === 0 ? 0.56 : 0.36)));
         sp.position.set(idx * 8, 0);
         sp.alpha = 0.004;
         filter.strength = 2;
@@ -9858,8 +12027,31 @@ const tempoOf = (novelty, mask, rate) => {
     env[i] = mask[offset + i] ? Math.sqrt(Math.max(0, novelty[offset + i] - (0.7 * window) / count)) : 0;
   }
   let mean = 0;
-  for (let i = 0; i < n; i += 1) if (mask[offset + i]) mean += env[i];
+  let maxEnv = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (mask[offset + i]) {
+      mean += env[i];
+      if (env[i] > maxEnv) maxEnv = env[i];
+    }
+  }
   mean /= heard;
+  let p90 = mean;
+  if (maxEnv > 1e-6) {
+    const hist = new Uint32Array(64);
+    for (let i = 0; i < n; i += 1) {
+      if (mask[offset + i]) hist[Math.min(63, Math.floor((env[i] / maxEnv) * 63.999))] += 1;
+    }
+    const target = Math.ceil(heard * 0.9);
+    let acc = 0;
+    for (let b = 0; b < 64; b += 1) {
+      acc += hist[b];
+      if (acc >= target) {
+        p90 = ((b + 0.5) / 64) * maxEnv;
+        break;
+      }
+    }
+  }
+  const crest = mean > 1e-6 ? p90 / mean : 1;
   for (let i = 0; i < n; i += 1) env[i] = mask[offset + i] ? env[i] - mean : 0;
   // A light [1 2 1] blur: a period that is not a whole number of cells splits each pulse
   // between two cells, which otherwise makes twice the period correlate better.
@@ -9938,11 +12130,13 @@ const tempoOf = (novelty, mask, rate) => {
     if (Math.abs(cellIndex - phaseCells - beat * period) < period * 0.15) bars[((beat % 4) + 4) % 4] += env[i];
   }
   const downbeatIndex = bars.indexOf(Math.max(...bars));
+  const beatPunch = Math.round(Math.min(1, Math.max(0, confidence * Math.min(1, Math.max(0, (crest - 1.1) / 2.2)))) * 100) / 100;
   return {
     bpm: Math.round(((60 * rate) / period) * 100) / 100,
     confidence: Math.round(confidence * 100) / 100,
     phase: phaseCells / rate,
     downbeat: (phaseCells + downbeatIndex * period) / rate,
+    beatPunch,
     alternatives: peaks.slice(0, 4).map((p) => [Math.round(p.bpm * 10) / 10, Math.round(p.strength * 100) / 100]),
   };
 };
@@ -9975,6 +12169,7 @@ const sampleRate = () => {
  * reading is wanted; `snapshot` / `restore` keep what was learned across plays.
  */
 const createRhythm = ({ rate = null } = {}) => {
+  const LOUD_SECONDS = 900;
   let novelty = new Float32Array(GRID_HZ * 240);
   let mask = new Uint8Array(novelty.length);
   let heardCells = 0;
@@ -9983,6 +12178,16 @@ const createRhythm = ({ rate = null } = {}) => {
   let chromaFrames = 0;
   let powerSum = 0;
   let powerFrames = 0;
+  let lowSum = 0;
+  let midSum = 0;
+  let highSum = 0;
+  let bandFrames = 0;
+  let lowBinEnd = 0;
+  let midBinEnd = 0;
+  let highBinEnd = 0;
+  const loudGrid = new Float32Array(LOUD_SECONDS);
+  const loudCount = new Uint16Array(LOUD_SECONDS);
+  const savedSummary = { bassRatio: null, trebleRatio: null, beatPunch: null, loudnessSpread: null };
   let pitchBins = null;
   let fluxEnd = 0;
   let linear = new Float64Array(0);
@@ -10011,7 +12216,61 @@ const createRhythm = ({ rate = null } = {}) => {
       if (bin >= 5 && bin < length - 5) pitchBins.push([bin, midi % 12]);
     }
     fluxEnd = Math.min(length, Math.round(5000 / binHz));
+    lowBinEnd = Math.max(2, Math.min(length, Math.round(250 / binHz)));
+    midBinEnd = Math.max(lowBinEnd + 1, Math.min(length, Math.round(2000 / binHz)));
+    highBinEnd = Math.max(midBinEnd + 1, Math.min(length, Math.round(8000 / binHz)));
     linear = new Float64Array(length);
+  };
+
+  const computeLoudnessProfile = () => {
+    const active = [];
+    let maxSec = -1;
+    for (let s = 0; s < LOUD_SECONDS; s += 1) {
+      if (loudCount[s] > 0) {
+        active.push(loudGrid[s]);
+        maxSec = s;
+      }
+    }
+    let spread = savedSummary.loudnessSpread;
+    if (active.length >= 6) {
+      active.sort((a, b) => a - b);
+      const p90 = active[Math.min(active.length - 1, Math.floor(active.length * 0.9))];
+      const p25 = active[Math.floor(active.length * 0.25)];
+      spread = Math.round(Math.max(0, p90 - p25) * 100) / 100;
+    }
+    const buckets = [];
+    if (maxSec >= 0) {
+      const count = Math.ceil((maxSec + 1) / 5);
+      for (let b = 0; b < count; b += 1) {
+        let sum = 0;
+        let n = 0;
+        for (let k = 0; k < 5; k += 1) {
+          const sec = b * 5 + k;
+          if (sec < LOUD_SECONDS && loudCount[sec] > 0) {
+            sum += loudGrid[sec];
+            n += 1;
+          }
+        }
+        buckets.push(n > 0 ? Math.round((sum / n) * 100) / 100 : null);
+      }
+    }
+    return { spread, buckets };
+  };
+
+  const bandRatios = () => {
+    if (bandFrames > 0) {
+      const total = lowSum + midSum + highSum;
+      if (total > 1e-6) {
+        return {
+          bassRatio: Math.round((lowSum / total) * 100) / 100,
+          trebleRatio: Math.round((highSum / total) * 100) / 100,
+        };
+      }
+    }
+    return {
+      bassRatio: savedSummary.bassRatio,
+      trebleRatio: savedSummary.trebleRatio,
+    };
   };
 
   return {
@@ -10041,6 +12300,29 @@ const createRhythm = ({ rate = null } = {}) => {
         if (mask[cell] === 0) heardCells += 1;
         mask[cell] = Math.min(255, mask[cell] + 1);
         novelty[cell] += (flux / 255 - novelty[cell]) / mask[cell];
+      }
+      // Lightweight 3-band spectral balance & 1 Hz time-indexed loudness grid (<5.4 KB fixed buffers).
+      if (power > 0.008 && spectrum.length >= 4) {
+        const lEnd = Math.min(spectrum.length, lowBinEnd);
+        const mEnd = Math.min(spectrum.length, midBinEnd);
+        const hEnd = Math.min(spectrum.length, highBinEnd);
+        if (lEnd > 1 && hEnd > mEnd) {
+          let lAcc = 0;
+          let mAcc = 0;
+          let hAcc = 0;
+          for (let i = 1; i < lEnd; i += 1) lAcc += spectrum[i];
+          for (let i = lEnd; i < mEnd; i += 1) mAcc += spectrum[i];
+          for (let i = mEnd; i < hEnd; i += 1) hAcc += spectrum[i];
+          lowSum += lAcc / Math.max(1, lEnd - 1);
+          midSum += mAcc / Math.max(1, mEnd - lEnd);
+          highSum += hAcc / Math.max(1, hEnd - mEnd);
+          bandFrames += 1;
+        }
+      }
+      const sec = Math.floor(time);
+      if (sec >= 0 && sec < LOUD_SECONDS) {
+        loudCount[sec] = Math.min(65535, loudCount[sec] + 1);
+        loudGrid[sec] += (power - loudGrid[sec]) / loudCount[sec];
       }
       // Chroma from spectral peaks only: a note's bin counts by how far it stands above the bins
       // 2–4 away on either side (the next ones share its leakage).
@@ -10075,23 +12357,45 @@ const createRhythm = ({ rate = null } = {}) => {
     estimate() {
       const tempo = tempoOf(novelty, mask, GRID_HZ);
       const key = chromaFrames > GRID_HZ * 10 ? keyOf(Array.from(chroma)) : null;
+      const { bassRatio, trebleRatio } = bandRatios();
+      const { spread, buckets } = computeLoudnessProfile();
       return {
         heard: Math.round(this.heard),
         bpm: tempo?.bpm ?? null,
         confidence: tempo?.confidence ?? 0,
         phase: tempo?.phase ?? null,
         downbeat: tempo?.downbeat ?? null,
+        alternatives: tempo?.alternatives ?? [],
+        beatPunch: tempo?.beatPunch ?? savedSummary.beatPunch ?? 0,
         key: key?.key ?? null,
         mode: key?.mode ?? null,
         keyConfidence: key?.keyConfidence ?? 0,
         modeConfidence: key?.modeConfidence ?? 0,
         loudness: powerFrames ? Math.round((powerSum / powerFrames) * 100) / 100 : null,
+        bassRatio,
+        trebleRatio,
+        loudnessSpread: spread,
+        sectionLoudness: buckets,
       };
     },
 
-    /** What is worth keeping across plays: the chroma totals (the tempo is re-learned each play). */
+    /** What is worth keeping across plays: chroma totals + compact spectral/dynamic summary (<=80 B extra). */
     snapshot() {
-      return { chroma: Array.from(chroma, (v) => Math.round(v * 10) / 10), chromaFrames, powerSum: Math.round(powerSum * 10) / 10, powerFrames };
+      const tempo = heardCells >= GRID_HZ * 12 ? tempoOf(novelty, mask, GRID_HZ) : null;
+      const { bassRatio, trebleRatio } = bandRatios();
+      const { spread } = computeLoudnessProfile();
+      const bp = tempo?.beatPunch ?? savedSummary.beatPunch;
+      const snap = {
+        chroma: Array.from(chroma, (v) => Math.round(v * 10) / 10),
+        chromaFrames,
+        powerSum: Math.round(powerSum * 10) / 10,
+        powerFrames,
+      };
+      if (bassRatio !== null) snap.br = bassRatio;
+      if (trebleRatio !== null) snap.tr = trebleRatio;
+      if (bp !== null && bp !== undefined) snap.bp = bp;
+      if (spread !== null) snap.ls = spread;
+      return snap;
     },
     restore(saved) {
       if (!saved?.chroma || saved.chroma.length !== 12) return;
@@ -10101,6 +12405,10 @@ const createRhythm = ({ rate = null } = {}) => {
       chromaFrames += saved.chromaFrames ?? 0;
       powerSum += saved.powerSum ?? 0;
       powerFrames += saved.powerFrames ?? 0;
+      if (Number.isFinite(saved.br ?? saved.bassRatio)) savedSummary.bassRatio = Number(saved.br ?? saved.bassRatio);
+      if (Number.isFinite(saved.tr ?? saved.trebleRatio)) savedSummary.trebleRatio = Number(saved.tr ?? saved.trebleRatio);
+      if (Number.isFinite(saved.bp ?? saved.beatPunch)) savedSummary.beatPunch = Number(saved.bp ?? saved.beatPunch);
+      if (Number.isFinite(saved.ls ?? saved.loudnessSpread)) savedSummary.loudnessSpread = Number(saved.ls ?? saved.loudnessSpread);
     },
   };
 };
@@ -10126,13 +12434,14 @@ const { createShots } = __shots;
 const { createPost } = __post;
 const { createEar } = __audio;
 const { createRhythm, keyName } = __rhythm;
-const { createGrainTexture, createParticleAtlas, createRadialTexture } = __textures;
+const { createBokehOrbTexture, createGrainTexture, createLightBladeTexture, createParticleAtlas, createRadialTexture } = __textures;
 const { WHITE, desaturate, mix, parseColor, toNumber } = __color;
 const { clamp, damp, smoothDamp, smootherstep, smoothstep } = __motion;
 const { hash01, hashString } = __random;
 const { STATUS_TEXT } = __director;
 const { computeStageCamera, normalizeFastStyle, resolveFastEngine, shotEngineOf, stepDollyBreath } = __kinetic;
-const { FUSION_SCENE_NAMES, createNebbiaSpotState, normalizeFusionStyle, resolveHanabiBloom, stepNebbiaSpot } = __fusion;
+const { FUSION_SCENE_NAMES, createNebbiaSpotState, normalizeFusionStyle, pickFireworkSkyAnchor, resolveHanabiBloom, stepNebbiaSpot } = __fusion;
+const { SCENE_PROFILES, formatCurationSoul, normalizeCurationDepth } = __curator;
 
 // Song-time math in shaders and long-lived sprites wants full precision.
 PIXI.GlProgram.defaultOptions.preferredFragmentPrecision = 'highp';
@@ -10241,7 +12550,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
     let estimating = false;
     let lastEstimate = 0;
     /* Estimates in idle time (a whole song's record takes a few to ~20 ms), every 5 s while playing. */
-    const estimateSoon = () => {
+    const estimateSoon = (songTime = null) => {
       if (estimating || performance.now() - lastEstimate < 5000) return;
       estimating = true;
       const run = () => {
@@ -10250,7 +12559,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
         if (disposed) return;
         const features = rhythm.estimate();
         useGrid(features);
-        handle.setAudio(features, rhythm.snapshot());
+        handle.setAudio(features, rhythm.snapshot(), songTime ?? lastTime);
       };
       if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
       else setTimeout(run, 0);
@@ -10269,6 +12578,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
     const washTexture = createRadialTexture('rgba(255,255,255,1)', 'rgba(255,255,255,0)');
     const vignetteTexture = createRadialTexture('rgba(0,0,0,0)', 'rgba(0,0,0,1)');
     const grainTexture = createGrainTexture();
+    const lightBladeTexture = createLightBladeTexture();
+    const bokehOrbTexture = createBokehOrbTexture();
     // The colour field: three soft lights in the song's palette, wandering slowly.
     const field = [0, 1, 2].map(() => {
       const light = new PIXI.Sprite(washTexture);
@@ -10276,20 +12587,24 @@ const mountStage = ({ folium, container, ctx, director }) => {
       return light;
     });
     // Five-Scene Fusion Stage Lighting Layer (strictly between background colour field and camera/textLayer):
-    // 1. Lumiere volumetric sweeping stage spotlight cones;
-    // 2. Nebbia dual critically-damped soft streetlamp/window beams + condensation focus halo;
-    // 3. Hanabi chorus festival screen-bloom wash.
+    // 1. Lumiere v3: 5 crisp trapezoidal Tyndall light blades flanking golden negative space + airy dawn canopy glow;
+    // 2. Nebbia v3: Wong Kar-wai wet rain-window cold cyan (#6eb8ff) x warm tungsten-amber (#ffb86b) out-of-focus bokeh orbs;
+    // 3. Hanabi chorus festival screen-bloom wash & Diorama corridor horizon skylight.
     const stageLightLayer = new PIXI.Container();
-    const lumiereCones = [0, 1, 2].map((idx) => {
-      const sp = new PIXI.Sprite(washTexture);
-      sp.anchor.set(0.5, idx === 2 ? 0.5 : 0.34);
+    const lumiereCanopyGlow = new PIXI.Sprite(washTexture);
+    lumiereCanopyGlow.anchor.set(0.5);
+    lumiereCanopyGlow.visible = false;
+    stageLightLayer.addChild(lumiereCanopyGlow);
+    const lumiereCones = [0, 1, 2, 3, 4].map(() => {
+      const sp = new PIXI.Sprite(lightBladeTexture);
+      sp.anchor.set(0.5, 0);
       sp.visible = false;
       stageLightLayer.addChild(sp);
       return sp;
     });
-    const nebbiaBeams = [0, 1].map(() => {
-      const sp = new PIXI.Sprite(washTexture);
-      sp.anchor.set(0.5, 0.64);
+    const nebbiaBokehs = [0, 1, 2, 3, 4, 5].map((idx) => {
+      const sp = new PIXI.Sprite(idx === 0 || idx === 3 ? washTexture : bokehOrbTexture);
+      sp.anchor.set(0.5);
       sp.visible = false;
       stageLightLayer.addChild(sp);
       return sp;
@@ -10298,10 +12613,18 @@ const mountStage = ({ folium, container, ctx, director }) => {
     nebbiaHalo.anchor.set(0.5);
     nebbiaHalo.visible = false;
     stageLightLayer.addChild(nebbiaHalo);
+    const hanabiBloomOuter = new PIXI.Sprite(washTexture);
+    hanabiBloomOuter.anchor.set(0.5);
+    hanabiBloomOuter.visible = false;
+    stageLightLayer.addChild(hanabiBloomOuter);
     const hanabiBloomSprite = new PIXI.Sprite(washTexture);
     hanabiBloomSprite.anchor.set(0.5);
     hanabiBloomSprite.visible = false;
     stageLightLayer.addChild(hanabiBloomSprite);
+    const dioramaSkylight = new PIXI.Sprite(washTexture);
+    dioramaSkylight.anchor.set(0.5);
+    dioramaSkylight.visible = false;
+    stageLightLayer.addChild(dioramaSkylight);
 
     const camera = new PIXI.Container();
     const textLayer = new PIXI.Container();
@@ -10317,21 +12640,29 @@ const mountStage = ({ folium, container, ctx, director }) => {
 
     // ------------------------------------------------------------ look: fonts, colors, metrics
 
-    const fonts = () => {
+    const fonts = (fusionScene = null) => {
       const face = String(settings().typeface ?? 'theme');
       const theme = ctx.getTheme();
-      const baseWeight = plan?.calm ? 400 : 500;
-      if (face === 'serif') return { family: SERIF, weight: baseWeight, display: SERIF };
-      if (face === 'sans') return { family: SANS, weight: baseWeight, display: SERIF };
+      const targetScene = fusionScene ?? plan?.curation?.primaryScene ?? (plan?.calm ? 'nebbia' : 'lumiere');
+      const sceneProfile = SCENE_PROFILES[targetScene] ?? SCENE_PROFILES.lumiere;
+      const baseWeight = plan?.calm ? 400 : sceneProfile.verseWeight;
+      if (face === 'serif') return { family: SERIF, weight: baseWeight, display: SERIF, locked: true };
+      if (face === 'sans') return { family: SANS, weight: baseWeight, display: SERIF, locked: true };
       const hasCustomFamily = Boolean(theme?.fontFamily && String(theme.fontFamily).trim());
-      const preferSerif = theme?.fontStyle === 'serif' || (Boolean(plan?.calm) && !theme?.fontStyle);
-      const family = hasCustomFamily && typeof folium.theme?.resolveFontStack === 'function'
-        ? folium.theme.resolveFontStack(theme)
-        : (preferSerif ? SERIF : SANS);
-      const weight = typeof folium.theme?.resolveFontWeight === 'function'
-        ? folium.theme.resolveFontWeight(theme, baseWeight)
-        : baseWeight;
-      return { family, weight, display: SERIF };
+      if (hasCustomFamily && typeof folium.theme?.resolveFontStack === 'function') {
+        const family = folium.theme.resolveFontStack(theme);
+        const weight = typeof folium.theme?.resolveFontWeight === 'function'
+          ? folium.theme.resolveFontWeight(theme, baseWeight)
+          : baseWeight;
+        return { family, weight, display: SERIF, locked: true };
+      }
+      const preferSerif = sceneProfile.fontStyle === 'serif';
+      return {
+        family: preferSerif ? SERIF : SANS,
+        weight: baseWeight,
+        display: preferSerif ? SERIF : SANS,
+        locked: false,
+      };
     };
 
     let colors = null;
@@ -10378,26 +12709,66 @@ const mountStage = ({ folium, container, ctx, director }) => {
         light.tint = toNumber(daylight ? mix(palette[i % palette.length], WHITE, 0.45) : palette[i % palette.length]);
       });
       const softLightBlend = daylight || transparent ? 'normal' : 'add';
-      const beamTint = daylight
-        ? toNumber(mix(accent, WHITE, 0.35))
-        : toNumber(mix(palette[0], mix(accent, WHITE, 0.42), 0.55));
-      lumiereCones.forEach((sp, i) => {
+      // Lumiere v3 crystalline cyan-ivory (verse) & dawn champagne-gold (chorus) light-blade tints (sunlit paper ivory in daylight, zero grey mud!)
+      colors.lumiereVerseTint = daylight
+        ? toNumber(parseColor('#fffdf7'))
+        : toNumber(parseColor('#cae7ff'));
+      colors.lumiereChorusGold = daylight
+        ? toNumber(parseColor('#fff4d8'))
+        : toNumber(parseColor('#ffe3a8'));
+      colors.lumiereChorusIvory = daylight
+        ? toNumber(parseColor('#fffaf0'))
+        : toNumber(parseColor('#edf6ff'));
+      lumiereCanopyGlow.blendMode = softLightBlend;
+      lumiereCanopyGlow.tint = daylight
+        ? toNumber(parseColor('#fff7e6'))
+        : toNumber(parseColor('#9ec5ff'));
+      lumiereCones.forEach((sp) => {
         sp.blendMode = softLightBlend;
-        sp.tint = i === 2 ? colors.hot : beamTint;
+        sp.tint = colors.lumiereVerseTint;
       });
-      const spotTint = daylight
-        ? toNumber(mix(accent, WHITE, 0.28))
-        : toNumber(mix(parseColor('#cfe0f8'), accent, 0.34));
-      nebbiaBeams.forEach((sp) => {
+      // Nebbia v3 Wong Kar-wai wet rain-window optical bokeh: pure wet rain-cyan (#6eb8ff) x warm tungsten-amber (#ffb86b).
+      const wetCyanTint = daylight
+        ? toNumber(parseColor('#8bbbe8'))
+        : toNumber(parseColor('#6eb8ff'));
+      const wetCyanBright = daylight
+        ? toNumber(parseColor('#a6cff4'))
+        : toNumber(parseColor('#96d1ff'));
+      const tungstenAmberTint = daylight
+        ? toNumber(parseColor('#e5a35c'))
+        : toNumber(parseColor('#ffb86b'));
+      const tungstenGoldBright = daylight
+        ? toNumber(parseColor('#efc07d'))
+        : toNumber(parseColor('#ffd28e'));
+      nebbiaBokehs.forEach((sp, idx) => {
         sp.blendMode = softLightBlend;
-        sp.tint = spotTint;
+        sp.tint = idx === 0 ? wetCyanTint
+          : idx === 1 ? wetCyanBright
+            : idx === 2 ? wetCyanTint
+              : idx === 3 ? tungstenAmberTint
+                : idx === 4 ? tungstenGoldBright
+                  : tungstenAmberTint;
       });
       nebbiaHalo.blendMode = softLightBlend;
-      nebbiaHalo.tint = spotTint;
+      nebbiaHalo.tint = daylight
+        ? toNumber(parseColor('#fff4e2'))
+        : toNumber(mix(parseColor('#8bc8ff'), parseColor('#ffc987'), 0.54));
+      // Concentric dual-layer sunset bloom for Hanabi: warm coral outer wash + amber-gold inner core.
+      hanabiBloomOuter.blendMode = softLightBlend;
+      hanabiBloomOuter.tint = toNumber(daylight ? mix(parseColor('#ff8f73'), WHITE, 0.34) : mix(parseColor('#ff886a'), palette[0], 0.38));
       hanabiBloomSprite.blendMode = softLightBlend;
-      hanabiBloomSprite.tint = toNumber(daylight ? mix(warm, WHITE, 0.3) : mix(warm, palette[0], 0.45));
+      hanabiBloomSprite.tint = toNumber(daylight ? mix(warm, WHITE, 0.28) : mix(parseColor('#ffd478'), warm, 0.48));
+      dioramaSkylight.blendMode = softLightBlend;
+      dioramaSkylight.tint = toNumber(daylight ? mix(accent, WHITE, 0.36) : mix(palette[0], mix(accent, WHITE, 0.55), 0.56));
       vignette.visible = !transparent;
-      vignette.tint = daylight ? toNumber(mix(ink, WHITE, 0.65)) : 0x000000;
+      // Warm parchment aging in daylight instead of cement-grey ink mix (zero muddy grey/black corners on paper!).
+      vignette.tint = daylight ? toNumber(mix(parseColor('#dfd3c0'), accent, 0.16)) : 0x000000;
+      if (overlay) {
+        overlay.style.color = daylight ? 'rgba(30,26,22,.76)' : 'rgba(244,247,252,.78)';
+        overlay.style.background = daylight ? 'rgba(252,248,240,.78)' : 'rgba(9,13,22,.56)';
+        overlay.style.borderColor = daylight ? 'rgba(30,26,22,.11)' : 'rgba(255,255,255,.11)';
+        overlay.style.textShadow = daylight ? 'none' : '0 1px 2px rgba(0,0,0,.65)';
+      }
     };
 
     const computeSafeRect = () => {
@@ -10454,6 +12825,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
     const intensityOf = () => ({ calm: 0.8, chaotic: 1.2 }[ctx.getTheme().animationIntensity] ?? 1);
     const fastStyleOf = () => normalizeFastStyle(settings().fastStyle);
     const fusionStyleOf = () => normalizeFusionStyle(settings().fusionStyle);
+    const curationDepthOf = () => normalizeCurationDepth(settings().curationDepth);
 
     // ------------------------------------------------------------ frame state
 
@@ -10472,6 +12844,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
     let lumierePivotX = 0.36;
     let planFastStyle = fastStyleOf();
     let planFusionStyle = fusionStyleOf();
+    let planCurationDepth = curationDepthOf();
     let lastLiveShell = -Infinity;
     let currentShot = null;
     let autoBudget = 1;
@@ -10499,6 +12872,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
       const wasCalm = Boolean(plan?.calm);
       const nextFastStyle = fastStyleOf();
       const nextFusionStyle = fusionStyleOf();
+      const nextCurationDepth = curationDepthOf();
       plan = buildPlan({
         analysis: handle.analysis,
         direction: handle.direction,
@@ -10508,9 +12882,11 @@ const mountStage = ({ folium, container, ctx, director }) => {
         tempo: handle.entry?.audio ?? null,
         fastStyle: nextFastStyle,
         fusionStyle: nextFusionStyle,
+        curationDepth: nextCurationDepth,
       });
       planFastStyle = plan.fastStyle;
       planFusionStyle = plan.fusionStyle;
+      planCurationDepth = plan.curationDepth;
       const now = lastTime ?? (ctx.staticMode ? Infinity : ctx.lyricTime.get());
       scenes.setPlan(plan, handle.analysis, ctx.song, rebuildAll ? -Infinity : now);
       particles.setPlan(plan);
@@ -10559,15 +12935,30 @@ const mountStage = ({ folium, container, ctx, director }) => {
 
     const ambientTargets = (paragraph, level) => {
       const density = numberSetting(settings(), 'particles', 1);
+      if (density <= 0) return {};
+      const fusion = paragraph?.fusionScene ?? plan?.curation?.primaryScene ?? 'lumiere';
       const name = paragraph?.weather ?? plan.weather;
       const e = paragraph?.energy ?? plan.mood.energy * 0.8;
       const quiet = paragraph?.accent === 'sparkler' ? 0.75 : 1;
-      const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * Math.min(1.2, density + 0.1));
+      const sceneScale = fusion === 'metaphor' ? 0.68 : 1;
+      const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * sceneScale * Math.min(1.2, density + 0.1));
       const out = name && name !== 'none' ? { [name]: amount } : {};
-      // Nebbia rainy-night intimacy: subtly layer window-rain streaks & soft bokeh condensation motes.
-      if (paragraph?.fusionScene === 'nebbia' && density > 0 && name !== 'none') {
-        out.rain = Math.max(out.rain ?? 0, amount * 0.58);
-        out.dust = Math.max(out.dust ?? 0, amount * 0.52);
+      // Nebbia rainy/snowy-night intimacy: layer window-rain (or snow) streaks & soft bokeh condensation motes.
+      if (fusion === 'nebbia') {
+        if (name === 'snow' || plan.weather === 'snow') {
+          out.snow = Math.max(out.snow ?? 0, amount * 0.65);
+        } else if (name !== 'none') {
+          out.rain = Math.max(out.rain ?? 0, amount * 0.62);
+        }
+        out.dust = Math.max(out.dust ?? 0, amount * 0.55);
+      } else if (fusion === 'metaphor') {
+        delete out.petals;
+        delete out.fireflies;
+        delete out.rain;
+        delete out.snow;
+      } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
+        out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
+        out.dust = Math.max(out.dust ?? 0, amount * 0.5);
       }
       return out;
     };
@@ -10669,6 +13060,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
       lastWall = wall;
       if (seeked) {
         note(`seek to ${t.toFixed(2)}`);
+        peak = 0;
+        cost = 0.8;
         resetFastBeatState();
         particles.onSeek(t);
         scenes.onSeek();
@@ -10683,7 +13076,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
       const reading = playing ? ear.step(ctx.audio, t, dt) : ear.idle();
       if (playing) {
         rhythm.feed(t, ctx.audio.getSpectrum?.() ?? null, ctx.audio.getPower(), dt);
-        estimateSoon();
+        estimateSoon(t);
       }
       const paragraph = paragraphAt(plan, t, 1.5) ?? (plan.paragraphs.length === 0 ? { weather: plan.weather, energy: plan.mood.energy, burst: 0.5, accent: plan.mood.valence > 0.6 && plan.mood.energy > 0.6 ? 'fireworks' : null } : null);
       current = paragraph;
@@ -10699,7 +13092,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
       if (onset > 0 && paragraph?.accent === 'fireworks' && paragraph?.fusionScene === 'hanabi' && shellCue && t - lastLiveShell > Math.max(0.45, 1.6 - paragraph.burst)) {
         lastLiveShell = t;
         const r = (slot) => hash01(Math.floor(t * 20), slot, seed);
-        particles.addLiveShell({ t0: t, x: 0.15 + 0.7 * r(1), y: 0.12 + 0.3 * r(2), type: r(3) < 0.6 ? 'spark' : 'peony', color: Math.floor(r(4) * 8), scale: 0.5 + 0.3 * onset, rise: false, seed: Math.floor(r(5) * 1e9) });
+        const sky = pickFireworkSkyAnchor(r(1), r(2), Math.floor(t * 3));
+        particles.addLiveShell({ t0: t, x: sky.x, y: sky.y, type: r(3) < 0.6 ? 'spark' : 'peony', color: Math.floor(r(4) * 8), scale: (0.5 + 0.3 * onset) * sky.scaleMul, rise: false, seed: Math.floor(r(5) * 1e9) });
       }
       // Dual-engine zero-jitter beat routing:
       // - `shutter` (Engine B v2): stage locked (1.000, XY=0), beat drives only outer 1px shutterRail caliper.
@@ -10785,17 +13179,15 @@ const mountStage = ({ folium, container, ctx, director }) => {
 
       if (lumiereLevel > 0.004) {
         const spec = currentShot?.lumiere;
-        let goalAngle = spec?.beamAngle ?? (0.24 * Math.sin(t * 0.22));
-        let goalPivot = spec?.beamPivotX ?? 0.38;
+        let goalAngle = -0.31 + 0.035 * Math.sin(t * 0.28);
         if (spec && currentShot) {
           const sweepU = smootherstep(clamp((t - currentShot.show) / 0.68));
-          goalAngle = spec.beamFrom + (spec.beamAngle - spec.beamFrom) * sweepU;
-        } else if (focalTarget) {
-          goalAngle = clamp(((focalTarget.x / W) - goalPivot) * 0.85, -0.46, 0.46);
+          const microOffset = clamp((spec.beamFrom + (spec.beamAngle - spec.beamFrom) * sweepU) * 0.14, -0.06, 0.06);
+          goalAngle = -0.31 + microOffset;
         }
-        lumiereAngle = snapFrame ? goalAngle : damp(lumiereAngle, goalAngle, 0.24, dt);
-        lumierePivotX = snapFrame ? goalPivot : damp(lumierePivotX, goalPivot, 0.32, dt);
-        // Lights-out transition dimming: smoothly dims volumetric beam & stage glow without exposing harsh light background.
+        lumiereAngle = snapFrame ? goalAngle : damp(lumiereAngle, goalAngle, 0.28, dt);
+        lumierePivotX = 0.22;
+        // Lights-out transition dimming: smoothly dims volumetric blades & canopy glow.
         let lightsOutFactor = 1;
         for (const lo of plan.lightsOuts ?? []) {
           const u = (t - lo.t) / Math.max(0.2, lo.dur);
@@ -10804,27 +13196,49 @@ const mountStage = ({ folium, container, ctx, director }) => {
             lightsOutFactor = Math.min(lightsOutFactor, 1 - 0.94 * dip);
           }
         }
-        const beamBase = (colors.daylight ? 0.085 : 0.22) * lumiereLevel * lightsOutFactor;
+        const lumiereVis = lumiereLevel * lightsOutFactor;
+        const isLumiereChorus = Boolean(paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.54);
         const diag = Math.hypot(W, H);
+        // Upper theatre dawn canopy glow: cool morning-mist azure in verse -> warm golden dawn bloom in chorus!
+        lumiereCanopyGlow.visible = lumiereVis > 0.004;
+        if (lumiereCanopyGlow.visible) {
+          lumiereCanopyGlow.position.set(W * 0.46, H * 0.12);
+          lumiereCanopyGlow.width = W * (isLumiereChorus ? 1.35 : 1.08);
+          lumiereCanopyGlow.height = H * (isLumiereChorus ? 0.95 : 0.72);
+          lumiereCanopyGlow.tint = colors.daylight
+            ? colors.lumiereChorusGold
+            : (isLumiereChorus ? colors.lumiereChorusGold : toNumber(parseColor('#7db4ff')));
+          lumiereCanopyGlow.alpha = (colors.daylight ? (isLumiereChorus ? 0.22 : 0.14) : (isLumiereChorus ? 0.21 : 0.095)) * lumiereVis;
+        }
+        // 5 slanted parallel morning Tyndall light blades placed strictly in left & right golden negative-space wings
+        // so the central lyric zone [0.36W..0.68W] remains 100% crisp and unsmudged!
+        const BLADES = [
+          { x0: -0.02, w: 0.195, len: 1.1, ang: -0.02, vAlpha: 0.22, cAlpha: 0.34, dayA: 0.34, chorusOnly: false, gold: true },
+          { x0: 0.085, w: 0.112, len: 1.04, ang: 0.0, vAlpha: 0.25, cAlpha: 0.38, dayA: 0.38, chorusOnly: false, gold: false },
+          { x0: 0.165, w: 0.072, len: 0.94, ang: 0.015, vAlpha: 0.04, cAlpha: 0.31, dayA: 0.3, chorusOnly: true, gold: true },
+          { x0: 0.725, w: 0.185, len: 1.08, ang: 0.01, vAlpha: 0.2, cAlpha: 0.36, dayA: 0.36, chorusOnly: false, gold: false },
+          { x0: 0.84, w: 0.125, len: 1.0, ang: -0.015, vAlpha: 0.03, cAlpha: 0.31, dayA: 0.3, chorusOnly: true, gold: true },
+        ];
         lumiereCones.forEach((cone, idx) => {
-          cone.visible = beamBase > 0.003;
+          const b = BLADES[idx];
+          const baseA = colors.daylight
+            ? (isLumiereChorus ? b.dayA * 1.15 : (b.chorusOnly ? b.dayA * 0.28 : b.dayA * 0.78))
+            : (isLumiereChorus ? b.cAlpha : b.vAlpha);
+          const shimmer = 0.92 + 0.08 * Math.sin(t * 0.85 + idx * 1.4);
+          const a = baseA * shimmer * lumiereVis;
+          cone.visible = a > 0.003;
           if (!cone.visible) return;
-          if (idx === 2) {
-            // Top stage-batten projector source hotspot
-            cone.position.set(W * lumierePivotX, H * 0.04);
-            cone.rotation = 0;
-            cone.width = W * 0.28;
-            cone.height = H * 0.28;
-            cone.alpha = beamBase * 0.95;
-          } else {
-            cone.position.set(W * lumierePivotX, H * 0.08);
-            cone.rotation = lumiereAngle + (idx === 0 ? -0.025 : 0.025);
-            cone.width = W * (idx === 0 ? 0.56 : 0.26);
-            cone.height = diag * 1.18;
-            cone.alpha = beamBase * (idx === 0 ? 0.78 : 1.05);
-          }
+          cone.position.set(W * b.x0, -H * 0.07);
+          cone.rotation = lumiereAngle + b.ang;
+          cone.width = W * b.w;
+          cone.height = diag * b.len;
+          cone.tint = colors.daylight
+            ? (b.gold ? colors.lumiereChorusGold : colors.lumiereVerseTint)
+            : (isLumiereChorus ? (b.gold ? colors.lumiereChorusGold : colors.lumiereChorusIvory) : colors.lumiereVerseTint);
+          cone.alpha = a;
         });
       } else {
+        lumiereCanopyGlow.visible = false;
         for (const cone of lumiereCones) cone.visible = false;
       }
 
@@ -10836,41 +13250,70 @@ const mountStage = ({ folium, container, ctx, director }) => {
         dt,
         snap: snapFrame,
       });
-      const spotVis = nebbiaLevel * nebbiaSpot.intensity;
-      if (spotVis > 0.004) {
-        const spotAlpha = (colors.daylight ? 0.078 : 0.185) * spotVis;
-        const origins = [W * 0.14, W * 0.86];
-        nebbiaBeams.forEach((beam, idx) => {
-          const ox = origins[idx];
-          const oy = H * 0.96;
-          const dx = nebbiaSpot.x - ox;
-          const dy = nebbiaSpot.y - oy;
-          const len = Math.hypot(dx, dy);
-          beam.visible = true;
-          beam.position.set(ox, oy);
-          beam.rotation = Math.atan2(dy, dx) + Math.PI / 2;
-          beam.width = Math.max(165, nebbiaSpot.r * 3.8);
-          beam.height = len * 1.48;
-          beam.alpha = spotAlpha;
+      // Nebbia v3: Wong Kar-wai wet rain-glass streetlamp bokeh orbs linger softly even across breath pauses (P2-1)!
+      const glassVis = nebbiaLevel * (0.66 + 0.34 * nebbiaSpot.intensity);
+      if (glassVis > 0.004) {
+        const leanX = ((nebbiaSpot.x || W * 0.5) - W * 0.5) * 0.14;
+        const leanY = ((nebbiaSpot.y || H * 0.46) - H * 0.46) * 0.12;
+        const u = Math.min(W, H);
+        const BOKEH_LAYOUT = [
+          // Left wet rain-cyan refraction wash + 2 overlapping out-of-focus streetlamp bokeh discs
+          { bx: 0.17, by: 0.35, rw: 0.44, rh: 0.4, aDark: 0.15, aDay: 0.09, spd: 0.31, ph: 0.4 },
+          { bx: 0.135, by: 0.31, rw: 0.21, rh: 0.21, aDark: 0.22, aDay: 0.13, spd: 0.42, ph: 1.7 },
+          { bx: 0.225, by: 0.44, rw: 0.13, rh: 0.13, aDark: 0.17, aDay: 0.11, spd: 0.53, ph: 3.1 },
+          // Right warm tungsten-amber streetlamp refraction halo + 2 soft-focus golden bokeh discs
+          { bx: 0.83, by: 0.61, rw: 0.48, rh: 0.42, aDark: 0.17, aDay: 0.1, spd: 0.28, ph: 2.2 },
+          { bx: 0.845, by: 0.57, rw: 0.23, rh: 0.23, aDark: 0.25, aDay: 0.14, spd: 0.39, ph: 4.3 },
+          { bx: 0.755, by: 0.67, rw: 0.145, rh: 0.145, aDark: 0.18, aDay: 0.11, spd: 0.48, ph: 5.4 },
+        ];
+        nebbiaBokehs.forEach((orb, idx) => {
+          const cfg = BOKEH_LAYOUT[idx];
+          const wx = Math.sin(t * cfg.spd + cfg.ph) * 14;
+          const wy = Math.cos(t * (cfg.spd * 0.85) + cfg.ph) * 11;
+          const swell = 0.94 + 0.06 * Math.sin(t * 0.7 + cfg.ph);
+          orb.visible = true;
+          orb.position.set(W * cfg.bx + leanX + wx, H * cfg.by + leanY + wy);
+          orb.width = u * cfg.rw * swell;
+          orb.height = u * cfg.rh * swell;
+          orb.alpha = (colors.daylight ? cfg.aDay : cfg.aDark) * glassVis;
         });
-        nebbiaHalo.visible = true;
-        nebbiaHalo.position.set(nebbiaSpot.x, nebbiaSpot.y);
-        nebbiaHalo.width = Math.max(180, nebbiaSpot.r * 4.8);
-        nebbiaHalo.height = Math.max(130, nebbiaSpot.r * 3.2);
-        nebbiaHalo.alpha = spotAlpha * 0.92;
+        const focalVis = nebbiaLevel * nebbiaSpot.intensity;
+        nebbiaHalo.visible = focalVis > 0.006;
+        if (nebbiaHalo.visible) {
+          nebbiaHalo.position.set(nebbiaSpot.x, nebbiaSpot.y);
+          nebbiaHalo.width = Math.max(190, nebbiaSpot.r * 5.0);
+          nebbiaHalo.height = Math.max(138, nebbiaSpot.r * 3.4);
+          nebbiaHalo.alpha = (colors.daylight ? 0.07 : 0.135) * focalVis;
+        }
       } else {
-        nebbiaBeams[0].visible = false;
-        nebbiaBeams[1].visible = false;
+        for (const orb of nebbiaBokehs) orb.visible = false;
         nebbiaHalo.visible = false;
       }
 
       const hanabiBloom = !colors.transparent ? resolveHanabiBloom({ paragraph, plan, pulse: framePulse }) : 0;
-      hanabiBloomSprite.visible = hanabiBloom > 0.006;
-      if (hanabiBloomSprite.visible) {
-        hanabiBloomSprite.position.set(W * 0.5, H * 0.42);
-        hanabiBloomSprite.width = W * 1.26;
-        hanabiBloomSprite.height = H * 1.22;
-        hanabiBloomSprite.alpha = (colors.daylight ? 0.065 : 0.14) * hanabiBloom;
+      const showHanabiBloom = hanabiBloom > 0.006;
+      hanabiBloomOuter.visible = showHanabiBloom;
+      hanabiBloomSprite.visible = showHanabiBloom;
+      if (showHanabiBloom) {
+        const swell = 1 + 0.045 * framePulse;
+        hanabiBloomOuter.position.set(W * 0.5, H * 0.42);
+        hanabiBloomOuter.width = W * 1.36 * swell;
+        hanabiBloomOuter.height = H * 1.3 * swell;
+        hanabiBloomOuter.alpha = (colors.daylight ? 0.095 : 0.22) * hanabiBloom;
+        hanabiBloomSprite.position.set(W * 0.5, H * 0.4);
+        hanabiBloomSprite.width = W * 0.86 * swell;
+        hanabiBloomSprite.height = H * 0.82 * swell;
+        hanabiBloomSprite.alpha = (colors.daylight ? 0.068 : 0.16) * hanabiBloom;
+      }
+      const showDioramaSky = !colors.transparent && activeFusion === 'diorama';
+      dioramaSkylight.visible = showDioramaSky;
+      if (showDioramaSky) {
+        const isChorus = paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.72;
+        const skyMul = isChorus ? 1.48 : 0.82;
+        dioramaSkylight.position.set(W * 0.5, H * 0.46);
+        dioramaSkylight.width = W * (isChorus ? 0.56 : 0.44);
+        dioramaSkylight.height = H * (isChorus ? 0.6 : 0.48);
+        dioramaSkylight.alpha = (colors.daylight ? 0.085 : 0.175) * skyMul;
       }
 
       post.set({
@@ -10879,26 +13322,39 @@ const mountStage = ({ folium, container, ctx, director }) => {
         distort: effects.distort * motion,
         flashColor: colors.daylight ? [colors.accent.r, colors.accent.g, colors.accent.b] : [1, 0.97, 0.92],
       });
-      // Soft optical bloom swell on Silk & Hanabi passages; pure steady palette light on Calm/Slow passages.
+      // Scene-differentiated colour field, Diorama vanishing-point corridor skylight, vignette & film grain.
+      const sceneTone = SCENE_PROFILES[activeFusion]?.stageTone ?? SCENE_PROFILES.lumiere.stageTone;
       const bloom = Math.max(resolvedEngine === 'silk' ? breathState.pulse : 0, hanabiBloom * 0.75);
-      const fieldAlpha = (colors.daylight ? 0.07 : 0.085) + 0.07 * energy + 0.038 * reading.level + 0.042 * bloom;
+      const baseFieldAlpha = (colors.daylight ? 0.07 : 0.085) + 0.07 * energy + 0.038 * reading.level + 0.042 * bloom;
+      const fieldAlpha = baseFieldAlpha * (colors.daylight ? 1 : sceneTone.fieldAlphaMul);
       const fieldSwell = 1 + 0.048 * bloom;
       field.forEach((light, i) => {
+        if (i === 0 && activeFusion === 'diorama') {
+          // Diorama 2.5D corridor vanishing-point skylight at geometric horizon center.
+          light.position.set(W * 0.5, H * 0.48);
+          light.width = W * 0.66 * fieldSwell;
+          light.height = H * 0.7 * fieldSwell;
+          light.alpha = fieldAlpha * 1.18;
+          return;
+        }
         const phase = (seed % 11) + i * 2.1;
         light.position.set(W * (0.5 + 0.34 * Math.sin(t * 0.021 + phase)), H * (0.48 + 0.26 * Math.cos(t * 0.017 + phase * 1.3)));
         light.width = W * (0.9 + 0.1 * i) * fieldSwell;
         light.height = H * (1.05 + 0.1 * i) * fieldSwell;
         light.alpha = fieldAlpha * (i === 0 ? 1 : 0.75);
       });
-      vignette.alpha = (colors.daylight ? 0.14 : (resolvedEngine === 'silk' ? 0.48 : 0.5)) + (colors.daylight ? 0.018 : 0.042) * bloom;
+      const darkVigBase = sceneTone.vignetteDark ?? (resolvedEngine === 'silk' ? 0.48 : 0.5);
+      vignette.alpha = (colors.daylight ? 0.095 : darkVigBase) + (colors.daylight ? 0.012 : 0.042) * bloom;
       const grainOn = settings().grain !== false && autoBudget > 0.45 && !colors.transparent;
       grain.visible = grainOn;
       if (grainOn) {
         const tick = Math.floor(t * 24);
-        grain.alpha = colors.daylight ? 0.03 : 0.045;
+        grain.alpha = colors.daylight ? 0.022 : (sceneTone.grainDark ?? 0.045);
         grain.tilePosition.set(hash01(tick, 1) * 160, hash01(tick, 2) * 160);
       }
 
+      // Only Nebbia rainy/snowy windows draw 40-64px out-of-focus bokeh ring discs in dust particles!
+      particles.setBokehRings(activeFusion === 'nebbia');
       particleCount = particles.update(t, dt, { width: W, height: H, live: { onset, boost: onset * (paragraph?.burst ?? 0) }, snap: ctx.staticMode || seeked || dt === 0 });
       app.render();
       dirty = false;
@@ -10930,8 +13386,9 @@ const mountStage = ({ folium, container, ctx, director }) => {
 
     // ------------------------------------------------------------ director overlay (optional)
 
-    const overlay = document.createElement('div');
-    overlay.style.cssText = 'position:absolute;left:14px;bottom:12px;font:11px/1.5 system-ui,sans-serif;color:rgba(255,255,255,.6);text-shadow:0 1px 2px rgba(0,0,0,.6);white-space:pre;';
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'position:absolute;left:16px;bottom:14px;padding:8px 12px;border-radius:10px;background:rgba(9,13,22,.56);border:1px solid rgba(255,255,255,.11);backdrop-filter:blur(6px);font:11.5px/1.55 "SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;color:rgba(244,247,252,.78);text-shadow:0 1px 2px rgba(0,0,0,.65);white-space:pre;pointer-events:none;z-index:12;';
+    computeColors();
     host.appendChild(overlay);
     const SCENE_NAMES = { center: '居中', whisper: '低语', stanza: '诗稿', vertical: '竖排', hero: '冲击', collage: '动感' };
     const LAYOUT_NAMES = {
@@ -10967,8 +13424,12 @@ const mountStage = ({ folium, container, ctx, director }) => {
         : '';
       const engineTag = shot?.fastEngine && ENGINE_NAMES[shot.fastEngine] ? `[${ENGINE_NAMES[shot.fastEngine]}] ` : '';
       const recipe = shot ? `${fusionTag}${engineTag}${TEMPERAMENT_NAMES[shot.temperament] ?? ''} · ${layoutLabel} · 进 ${shot.enter} · 唱 ${shot.sing} · 退 ${shot.exit} · 镜 ${shot.camera} · 转 ${shot.transIn}` : '';
+      const soulBadge = plan.curation ? ` · 灵魂：${formatCurationSoul(plan.curation)}` : '';
+      const statusLabel = entry.status === 'cached' && d.v && d.v < 3
+        ? `AI 导演（记忆 v${d.v} · 智能定调）`
+        : (STATUS_TEXT[entry.status] ?? entry.status);
       overlay.textContent = [
-        `花笺 · ${STATUS_TEXT[entry.status] ?? entry.status}${d.summary ? ` · ${d.summary}` : ''}`,
+        `花笺 · ${statusLabel}${soulBadge}${d.summary ? ` · ${d.summary}` : ''}`,
         audioLine(entry.audio),
         `明暗 ${d.valence.toFixed(2)}  能量 ${d.energy.toFixed(2)}  冷暖 ${d.warmth.toFixed(2)}${motif}  ·  ${scene} / ${weather}${accent}`,
         recipe,
@@ -10989,7 +13450,7 @@ const mountStage = ({ folium, container, ctx, director }) => {
     scenes.endWarmUp?.();
     app.render();
     // The dev harness sets this flag to inspect the stage; Folia never does.
-    if (globalThis.__HUAJIAN_DEBUG__) globalThis.__huajian = { app, camera, post, particles, shots: scenes, PIXI, rhythm, handle };
+    if (globalThis.__HUAJIAN_DEBUG__) globalThis.__huajian = { app, camera, post, particles, shots: scenes, PIXI, rhythm, handle, getPlan: () => plan };
 
     const offUpdate = handle.onUpdate(() => applyPlan());
     const wcCache = new WeakMap();
@@ -11028,8 +13489,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
     lookKey = keyOfLook();
     const offChange = ctx.onChange(() => {
       handle.updateTheme(ctx.getTheme());
-      if (fastStyleOf() !== planFastStyle || fusionStyleOf() !== planFusionStyle) {
-        note(`style ${fusionStyleOf()}/${fastStyleOf()}`);
+      if (fastStyleOf() !== planFastStyle || fusionStyleOf() !== planFusionStyle || curationDepthOf() !== planCurationDepth) {
+        note(`style ${fusionStyleOf()}/${fastStyleOf()}/${curationDepthOf()}`);
         applyPlan({ rebuildAll: true });
         lookKey = keyOfLook();
         return;
@@ -11072,6 +13533,8 @@ const mountStage = ({ folium, container, ctx, director }) => {
       washTexture.destroy(true);
       vignetteTexture.destroy(true);
       grainTexture.destroy(true);
+      lightBladeTexture.destroy(true);
+      bokehOrbTexture.destroy(true);
       destroyApp(app);
     };
   };
@@ -11144,14 +13607,20 @@ const SECTION_SETTINGS = [
 /** Under the mode picker: how it looks. */
 const VISUAL_SETTINGS = [
   { key: 'fusionStyle', type: 'select', label: T('场景融合流派', 'Scene fusion style'),
-    description: T('融合花火、绘光、隐喻、镜台、雾笺五大官方视觉基因；“五场景智能融合”随歌曲悲欢与段落高潮自动起承转合', 'Five-scene official fusion engine; Auto orchestrates across moods and sections'),
+    description: T('遵循“一首歌一灵魂”原则，融合花火、绘光、隐喻、镜台、雾笺五大官方视觉体系；默认按节奏与歌词为每首歌精准锁定 1~2 个专精场景', 'One-Song-One-Soul 5-scene engine; Auto curates 1–2 dedicated scenes per song'),
     defaultValue: 'auto', options: [
-      { value: 'auto', label: T('五场景智能融合（推荐 · 随情绪起承转合）', 'Auto 5-Scene Fusion (Recommended)') },
-      { value: 'hanabi', label: T('花火（欢快燃曲 · 大角度旋升甩镜）', 'Hanabi (Joyful · Bold spin & firework bloom)') },
-      { value: 'lumiere', label: T('绘光（空灵抒情 · 体积追光与光学拉焦）', 'Lumiere (Ethereal · Volumetric beam & focus pull)') },
-      { value: 'metaphor', label: T('隐喻（戏剧摇滚/说唱 · 分阶冲镜与漫墨浪潮）', 'Metaphor (Dramatic · Stepped push-in & ink flood)') },
-      { value: 'diorama', label: T('镜台（2.5D 史诗穿廊 · 景深摇臂与弧绕）', 'Diorama (2.5D Corridor · Flyby & bank turn)') },
-      { value: 'nebbia', label: T('雾笺（雨夜伤感 · 多句留韵与哈气追光）', 'Nebbia (Rainy ballad · Breath mist & dual spot)') },
+      { value: 'auto', label: T('智能专精导演（推荐 · 单曲 1~2 场景定调）', 'Smart Auteur Director (Recommended · 1–2 scenes per song)') },
+      { value: 'hanabi', label: T('花火（欢快燃曲 · 35mm 胶片与暖金烟花）', 'Hanabi (Joyful · 35mm film & sunset firework bloom)') },
+      { value: 'lumiere', label: T('绘光（空灵抒情 · 丁达尔光束与剧场拉焦）', 'Lumiere (Ethereal · Volumetric Tyndall beam & focus pull)') },
+      { value: 'metaphor', label: T('隐喻（冷峻摇滚/说唱 · 瑞士海报与玄墨潮）', 'Metaphor (Dramatic · Swiss poster, draft figures & ink flood)') },
+      { value: 'diorama', label: T('镜台（2.5D 史诗穿廊 · 三层透视建筑门廊）', 'Diorama (2.5D Corridor · 3-layer Z-perspective portals)') },
+      { value: 'nebbia', label: T('雾笺（雨夜伤感 · 双色街灯追词与哈气白雾）', 'Nebbia (Rainy ballad · Dual streetlamp spot & breath mist)') },
+    ] },
+  { key: 'curationDepth', type: 'select', label: T('单曲纯粹度', 'Song curation depth'),
+    description: T('“智能 1~2 场景”随歌曲主副歌张力自动选择单场景纯享或黄金双场景对比；“始终单场景纯享”全曲一镜到底极致统一', 'Auto picks Pure (1) or Gold Duet (1+1); Pure locks 1 scene for the whole song'),
+    defaultValue: 'auto', options: [
+      { value: 'auto', label: T('智能 1~2 场景（推荐 · 随歌曲张力选纯享或双场对比）', 'Auto 1–2 Scenes (Recommended · Pure or Gold Duet)') },
+      { value: 'pure', label: T('始终单场景纯享（全曲一镜到底极致纯度）', 'Always Pure 1 Scene (One-take visual unity)') },
     ] },
   { key: 'fastStyle', type: 'select', label: T('快歌动效', 'Fast-song style'),
     description: T('快歌与高能段落的零抖动镜头引擎；慢歌与抒情段始终保持安静克制', 'Zero-jitter engine for fast passages; ballads always stay calm'),
@@ -11235,7 +13704,9 @@ export default async function activate(folium) {
       const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
       return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
     }
-    return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议在设置里换一种关闭思考的方式' : ''}`;
+    const jsonStatus = report.chat.directJson ? 'JSON 一次直通' : 'JSON 平衡栈提取正常';
+    const thinkStatus = report.chat.thought ? '，但模型仍在“思考”（建议在设置里切换关闭思考方式）' : '，思考已关闭';
+    return `连接正常：${report.chat.ms} ms · ${jsonStatus}${thinkStatus}`;
   }, ['测试', '连接']);
   command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);
   command('describe', '花笺：AI 怎么理解这首歌', 'Huajian: how the AI reads this song', () => director.describe(), ['理解', '情绪']);

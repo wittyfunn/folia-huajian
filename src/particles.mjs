@@ -95,13 +95,14 @@ export const createParticles = (atlas) => {
 
   // ---------------------------------------------------------------- ambient elements
 
+  let bokehRingsAllowed = true;
   const countFor = (name, level) => Math.ceil(COUNTS[name] * budget * Math.min(1, level * 1.4));
 
   const drawDust = (t, level) => {
     const n = countFor('dust', level);
     for (let i = 0; i < n; i += 1) {
       const depth = 0.25 + 0.75 * hash01(i, 1);
-      const bokeh = hash01(i, 7) < 0.1;
+      const bokeh = bokehRingsAllowed && hash01(i, 7) < 0.1;
       const vx = (hash01(i, 3) - 0.5) * 14 * k * depth;
       const vy = -(3 + 9 * depth) * k;
       const x = wrap(hash01(i, 2) * W * 1.2 + t * vx + Math.sin(t * (0.07 + 0.1 * hash01(i, 4)) + hash01(i, 5) * TAU) * 36 * k * depth, W * 1.2) - W * 0.1;
@@ -461,6 +462,10 @@ export const createParticles = (atlas) => {
 
     onSeek() {
       runtimeShells.length = 0;
+    },
+
+    setBokehRings(allowed) {
+      bokehRingsAllowed = Boolean(allowed);
     },
 
     /**

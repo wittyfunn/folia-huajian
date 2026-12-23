@@ -101,8 +101,31 @@ export const tempoOf = (novelty, mask, rate) => {
     env[i] = mask[offset + i] ? Math.sqrt(Math.max(0, novelty[offset + i] - (0.7 * window) / count)) : 0;
   }
   let mean = 0;
-  for (let i = 0; i < n; i += 1) if (mask[offset + i]) mean += env[i];
+  let maxEnv = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (mask[offset + i]) {
+      mean += env[i];
+      if (env[i] > maxEnv) maxEnv = env[i];
+    }
+  }
   mean /= heard;
+  let p90 = mean;
+  if (maxEnv > 1e-6) {
+    const hist = new Uint32Array(64);
+    for (let i = 0; i < n; i += 1) {
+      if (mask[offset + i]) hist[Math.min(63, Math.floor((env[i] / maxEnv) * 63.999))] += 1;
+    }
+    const target = Math.ceil(heard * 0.9);
+    let acc = 0;
+    for (let b = 0; b < 64; b += 1) {
+      acc += hist[b];
+      if (acc >= target) {
+        p90 = ((b + 0.5) / 64) * maxEnv;
+        break;
+      }
+    }
+  }
+  const crest = mean > 1e-6 ? p90 / mean : 1;
   for (let i = 0; i < n; i += 1) env[i] = mask[offset + i] ? env[i] - mean : 0;
   // A light [1 2 1] blur: a period that is not a whole number of cells splits each pulse
   // between two cells, which otherwise makes twice the period correlate better.
@@ -181,11 +204,13 @@ export const tempoOf = (novelty, mask, rate) => {
     if (Math.abs(cellIndex - phaseCells - beat * period) < period * 0.15) bars[((beat % 4) + 4) % 4] += env[i];
   }
   const downbeatIndex = bars.indexOf(Math.max(...bars));
+  const beatPunch = Math.round(Math.min(1, Math.max(0, confidence * Math.min(1, Math.max(0, (crest - 1.1) / 2.2)))) * 100) / 100;
   return {
     bpm: Math.round(((60 * rate) / period) * 100) / 100,
     confidence: Math.round(confidence * 100) / 100,
     phase: phaseCells / rate,
     downbeat: (phaseCells + downbeatIndex * period) / rate,
+    beatPunch,
     alternatives: peaks.slice(0, 4).map((p) => [Math.round(p.bpm * 10) / 10, Math.round(p.strength * 100) / 100]),
   };
 };
@@ -218,6 +243,7 @@ const sampleRate = () => {
  * reading is wanted; `snapshot` / `restore` keep what was learned across plays.
  */
 export const createRhythm = ({ rate = null } = {}) => {
+  const LOUD_SECONDS = 900;
   let novelty = new Float32Array(GRID_HZ * 240);
   let mask = new Uint8Array(novelty.length);
   let heardCells = 0;
@@ -226,6 +252,16 @@ export const createRhythm = ({ rate = null } = {}) => {
   let chromaFrames = 0;
   let powerSum = 0;
   let powerFrames = 0;
+  let lowSum = 0;
+  let midSum = 0;
+  let highSum = 0;
+  let bandFrames = 0;
+  let lowBinEnd = 0;
+  let midBinEnd = 0;
+  let highBinEnd = 0;
+  const loudGrid = new Float32Array(LOUD_SECONDS);
+  const loudCount = new Uint16Array(LOUD_SECONDS);
+  const savedSummary = { bassRatio: null, trebleRatio: null, beatPunch: null, loudnessSpread: null };
   let pitchBins = null;
   let fluxEnd = 0;
   let linear = new Float64Array(0);
@@ -254,7 +290,61 @@ export const createRhythm = ({ rate = null } = {}) => {
       if (bin >= 5 && bin < length - 5) pitchBins.push([bin, midi % 12]);
     }
     fluxEnd = Math.min(length, Math.round(5000 / binHz));
+    lowBinEnd = Math.max(2, Math.min(length, Math.round(250 / binHz)));
+    midBinEnd = Math.max(lowBinEnd + 1, Math.min(length, Math.round(2000 / binHz)));
+    highBinEnd = Math.max(midBinEnd + 1, Math.min(length, Math.round(8000 / binHz)));
     linear = new Float64Array(length);
+  };
+
+  const computeLoudnessProfile = () => {
+    const active = [];
+    let maxSec = -1;
+    for (let s = 0; s < LOUD_SECONDS; s += 1) {
+      if (loudCount[s] > 0) {
+        active.push(loudGrid[s]);
+        maxSec = s;
+      }
+    }
+    let spread = savedSummary.loudnessSpread;
+    if (active.length >= 6) {
+      active.sort((a, b) => a - b);
+      const p90 = active[Math.min(active.length - 1, Math.floor(active.length * 0.9))];
+      const p25 = active[Math.floor(active.length * 0.25)];
+      spread = Math.round(Math.max(0, p90 - p25) * 100) / 100;
+    }
+    const buckets = [];
+    if (maxSec >= 0) {
+      const count = Math.ceil((maxSec + 1) / 5);
+      for (let b = 0; b < count; b += 1) {
+        let sum = 0;
+        let n = 0;
+        for (let k = 0; k < 5; k += 1) {
+          const sec = b * 5 + k;
+          if (sec < LOUD_SECONDS && loudCount[sec] > 0) {
+            sum += loudGrid[sec];
+            n += 1;
+          }
+        }
+        buckets.push(n > 0 ? Math.round((sum / n) * 100) / 100 : null);
+      }
+    }
+    return { spread, buckets };
+  };
+
+  const bandRatios = () => {
+    if (bandFrames > 0) {
+      const total = lowSum + midSum + highSum;
+      if (total > 1e-6) {
+        return {
+          bassRatio: Math.round((lowSum / total) * 100) / 100,
+          trebleRatio: Math.round((highSum / total) * 100) / 100,
+        };
+      }
+    }
+    return {
+      bassRatio: savedSummary.bassRatio,
+      trebleRatio: savedSummary.trebleRatio,
+    };
   };
 
   return {
@@ -284,6 +374,29 @@ export const createRhythm = ({ rate = null } = {}) => {
         if (mask[cell] === 0) heardCells += 1;
         mask[cell] = Math.min(255, mask[cell] + 1);
         novelty[cell] += (flux / 255 - novelty[cell]) / mask[cell];
+      }
+      // Lightweight 3-band spectral balance & 1 Hz time-indexed loudness grid (<5.4 KB fixed buffers).
+      if (power > 0.008 && spectrum.length >= 4) {
+        const lEnd = Math.min(spectrum.length, lowBinEnd);
+        const mEnd = Math.min(spectrum.length, midBinEnd);
+        const hEnd = Math.min(spectrum.length, highBinEnd);
+        if (lEnd > 1 && hEnd > mEnd) {
+          let lAcc = 0;
+          let mAcc = 0;
+          let hAcc = 0;
+          for (let i = 1; i < lEnd; i += 1) lAcc += spectrum[i];
+          for (let i = lEnd; i < mEnd; i += 1) mAcc += spectrum[i];
+          for (let i = mEnd; i < hEnd; i += 1) hAcc += spectrum[i];
+          lowSum += lAcc / Math.max(1, lEnd - 1);
+          midSum += mAcc / Math.max(1, mEnd - lEnd);
+          highSum += hAcc / Math.max(1, hEnd - mEnd);
+          bandFrames += 1;
+        }
+      }
+      const sec = Math.floor(time);
+      if (sec >= 0 && sec < LOUD_SECONDS) {
+        loudCount[sec] = Math.min(65535, loudCount[sec] + 1);
+        loudGrid[sec] += (power - loudGrid[sec]) / loudCount[sec];
       }
       // Chroma from spectral peaks only: a note's bin counts by how far it stands above the bins
       // 2–4 away on either side (the next ones share its leakage).
@@ -318,23 +431,45 @@ export const createRhythm = ({ rate = null } = {}) => {
     estimate() {
       const tempo = tempoOf(novelty, mask, GRID_HZ);
       const key = chromaFrames > GRID_HZ * 10 ? keyOf(Array.from(chroma)) : null;
+      const { bassRatio, trebleRatio } = bandRatios();
+      const { spread, buckets } = computeLoudnessProfile();
       return {
         heard: Math.round(this.heard),
         bpm: tempo?.bpm ?? null,
         confidence: tempo?.confidence ?? 0,
         phase: tempo?.phase ?? null,
         downbeat: tempo?.downbeat ?? null,
+        alternatives: tempo?.alternatives ?? [],
+        beatPunch: tempo?.beatPunch ?? savedSummary.beatPunch ?? 0,
         key: key?.key ?? null,
         mode: key?.mode ?? null,
         keyConfidence: key?.keyConfidence ?? 0,
         modeConfidence: key?.modeConfidence ?? 0,
         loudness: powerFrames ? Math.round((powerSum / powerFrames) * 100) / 100 : null,
+        bassRatio,
+        trebleRatio,
+        loudnessSpread: spread,
+        sectionLoudness: buckets,
       };
     },
 
-    /** What is worth keeping across plays: the chroma totals (the tempo is re-learned each play). */
+    /** What is worth keeping across plays: chroma totals + compact spectral/dynamic summary (<=80 B extra). */
     snapshot() {
-      return { chroma: Array.from(chroma, (v) => Math.round(v * 10) / 10), chromaFrames, powerSum: Math.round(powerSum * 10) / 10, powerFrames };
+      const tempo = heardCells >= GRID_HZ * 12 ? tempoOf(novelty, mask, GRID_HZ) : null;
+      const { bassRatio, trebleRatio } = bandRatios();
+      const { spread } = computeLoudnessProfile();
+      const bp = tempo?.beatPunch ?? savedSummary.beatPunch;
+      const snap = {
+        chroma: Array.from(chroma, (v) => Math.round(v * 10) / 10),
+        chromaFrames,
+        powerSum: Math.round(powerSum * 10) / 10,
+        powerFrames,
+      };
+      if (bassRatio !== null) snap.br = bassRatio;
+      if (trebleRatio !== null) snap.tr = trebleRatio;
+      if (bp !== null && bp !== undefined) snap.bp = bp;
+      if (spread !== null) snap.ls = spread;
+      return snap;
     },
     restore(saved) {
       if (!saved?.chroma || saved.chroma.length !== 12) return;
@@ -344,6 +479,10 @@ export const createRhythm = ({ rate = null } = {}) => {
       chromaFrames += saved.chromaFrames ?? 0;
       powerSum += saved.powerSum ?? 0;
       powerFrames += saved.powerFrames ?? 0;
+      if (Number.isFinite(saved.br ?? saved.bassRatio)) savedSummary.bassRatio = Number(saved.br ?? saved.bassRatio);
+      if (Number.isFinite(saved.tr ?? saved.trebleRatio)) savedSummary.trebleRatio = Number(saved.tr ?? saved.trebleRatio);
+      if (Number.isFinite(saved.bp ?? saved.beatPunch)) savedSummary.beatPunch = Number(saved.bp ?? saved.beatPunch);
+      if (Number.isFinite(saved.ls ?? saved.loudnessSpread)) savedSummary.loudnessSpread = Number(saved.ls ?? saved.loudnessSpread);
     },
   };
 };

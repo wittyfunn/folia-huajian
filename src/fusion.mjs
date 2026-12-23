@@ -7,6 +7,7 @@
 
 import { clamp, easeSeptic, lerp, smootherstep, smoothstep } from './motion.mjs';
 import { createRandom, hashString } from './random.mjs';
+import { resolveParagraphScene, sanitizeScenePair } from './curator.mjs';
 
 export const FUSION_SCENES = ['hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'];
 export const FUSION_STYLES = ['auto', ...FUSION_SCENES];
@@ -41,7 +42,7 @@ export const FUSION_POOLS = {
     openers: ['opticalSnapIn', 'floodIn'],
     cuts: ['opticalSnapIn'],
     climaxOpener: 'opticalSnapIn',
-    transitions: [['inkFlood', 2.4], ['opticalSnap', 1.0]],
+    transitions: [['inkFlood', 3.2], ['opticalSnap', 1.0]],
   },
   diorama: {
     openers: ['corridorCraneIn', 'corridorPushIn'],
@@ -106,82 +107,43 @@ export const METAPHOR_FIGURES = ['orbit', 'starmap', 'lattice', 'feynman'];
 export const DIORAMA_FOCAL = 620;
 
 /**
- * Intelligent 5-Scene Director Router: maps song mood, paragraph structure, temperament,
- * vocal pace and layout to one of the 5 fused official Folia visual grammars, allowing
- * organic multi-scene narrative arcs across a single song while 100% protecting sad songs.
+ * Clean One-Song-One-Soul 5-Scene Router Adapter:
+ * Delegates strictly to the song-level `curation` (`primaryScene` + optional Gold Pair `contrastScene`),
+ * completely eradicating `previousFusion` ping-pong alternation and `energy >= 0.64 -> metaphor` contamination.
  */
 export const resolveFusionScene = ({
+  curation = null,
   calm = false,
   mood = { valence: 0.5, energy: 0.5, warmth: 0.5 },
   paragraph,
+  index = 0,
+  total = 1,
   pace = 'mid',
-  layout = null,
   fusionStyle = 'auto',
-  previousFusion = null,
+  curationDepth = 'auto',
 } = {}) => {
   const explicit = normalizeFusionStyle(fusionStyle);
   if (explicit !== 'auto') {
     if (calm && explicit === 'hanabi') return 'nebbia';
     return explicit;
   }
-
-  const valence = mood?.valence ?? 0.5;
-  const songEnergy = mood?.energy ?? 0.5;
-  const energy = paragraph?.energy ?? songEnergy;
-  const kind = paragraph?.kind ?? 'verse';
-  const temperament = paragraph?.temperament ?? 'lyrical';
-  const scene = paragraph?.scene ?? 'center';
-  const weather = paragraph?.weather ?? 'dust';
-
-  // 1. Calm / Sad songs (valence < 0.45 && energy < 0.65): strictly Nebbia rainy-night intimacy,
-  // weaving Lumiere stage lights-out / focus-pull on emotional chorus peaks.
-  if (calm) {
-    if ((kind === 'chorus' || kind === 'lift') && (paragraph?.climax || paragraph?.nth > 0 || energy >= 0.48)) {
-      return previousFusion === 'lumiere' ? 'nebbia' : 'lumiere';
-    }
-    return 'nebbia';
+  if (curation) {
+    return resolveParagraphScene(curation, paragraph, index, total, { calm, pace, fusionStyle, curationDepth });
   }
-
-  // 2. Dense Rap or 浮名 World sheet: Metaphor editorial geometry + Fume overview flight bridge.
-  if (pace === 'rap' || layout === 'world' || paragraph?.style === 'world') {
-    return 'metaphor';
-  }
-
-  // 3. Quiet Intros, Breaths, and Outros: Nebbia for melancholic/rainy tones, Lumiere for warm/ethereal openings.
-  if (kind === 'intro' || kind === 'breath' || kind === 'outro') {
-    if (valence < 0.48 || weather === 'rain' || weather === 'snow') return 'nebbia';
-    return 'lumiere';
-  }
-
-  // 4. Cold / Dark Driving / Dramatic Rock & High-Tension passages -> Metaphor (alternating Diorama on lifts).
-  if (
-    (temperament === 'dramatic' && (valence < 0.64 || energy >= 0.64 || paragraph?.motif === 'editorial'))
-    || (paragraph?.style === 'shards' && valence < 0.58)
-    || (valence < 0.5 && energy >= 0.64 && temperament === 'punchy')
-  ) {
-    if (kind === 'lift' && previousFusion === 'metaphor') return 'diorama';
-    return 'metaphor';
-  }
-
-  // 5. Joyful / Bright High-Energy / Summer Festival Climax -> Hanabi (weaving Diorama 2.5D on lifts & post-Hanabi verses).
-  if (valence >= 0.51 && (temperament === 'punchy' || energy >= 0.6 || paragraph?.accent === 'fireworks' || scene === 'collage')) {
-    if (kind === 'lift' && !paragraph?.climax) return 'diorama';
-    if (kind === 'verse' && (energy < 0.64 || previousFusion === 'hanabi')) {
-      return previousFusion === 'hanabi' ? 'diorama' : (valence >= 0.68 ? 'lumiere' : 'diorama');
-    }
-    return 'hanabi';
-  }
-
-  // 6. Grand Pop / Epic Chorus / Spatial Momentum -> Diorama 2.5D Corridor.
-  if (kind === 'chorus' || kind === 'lift' || scene === 'hero' || energy >= 0.55) {
-    if (valence >= 0.56 && (paragraph?.climax || energy >= 0.62)) return 'hanabi';
-    if (valence < 0.48 && temperament === 'dramatic') return 'metaphor';
-    return 'diorama';
-  }
-
-  // 7. Tender / Ethereal / Lyrical Verse -> Lumiere Stage Light (or Nebbia on rainy melancholy).
-  if (valence < 0.44 && (weather === 'rain' || temperament === 'gentle')) return 'nebbia';
-  return 'lumiere';
+  // Fallback when called stand-alone without a pre-computed SongCuration:
+  const v = mood?.valence ?? 0.5;
+  const e = paragraph?.energy ?? mood?.energy ?? 0.5;
+  let fallbackPrimary = calm
+    ? (v < 0.38 ? 'nebbia' : 'lumiere')
+    : pace === 'rap' || (v <= 0.44 && e >= 0.64)
+      ? 'metaphor'
+      : v >= 0.6 && e >= 0.6
+        ? 'hanabi'
+        : e >= 0.55
+          ? 'diorama'
+          : 'lumiere';
+  const safe = sanitizeScenePair(fallbackPrimary, null, mood, { curationDepth: 'pure' });
+  return safe.primaryScene;
 };
 
 /**
@@ -252,13 +214,19 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
       };
     }
 
-    // 5. Nebbia: in-place poetic mist dissolve & warm breath window cloud (zero corner drift!).
+    // 5. Nebbia: in-place poetic mist dissolve & warm breath window cloud (zero corner drift!),
+    // plus subtle 0.55x light breath condensation on long intra-paragraph pauses (`vocalGap >= 0.85s`).
     if (scene === 'nebbia') {
+      const next = i + 1 < shots.length ? shots[i + 1] : null;
+      const intraGap = next && next.paragraph === shot.paragraph ? (next.start - shot.sungEnd) : 0;
+      const lightIntraBreath = shot.transOut !== 'warmBreathOut' && intraGap >= 0.85;
       shot.nebbia = {
         leadSec: 0.08,
-        spreadDur: 0.5,
-        holdDur: 0.18,
-        clearDur: 0.78,
+        spreadDur: lightIntraBreath ? 0.44 : 0.5,
+        holdDur: lightIntraBreath ? 0.14 : 0.18,
+        clearDur: lightIntraBreath ? 0.66 : 0.78,
+        lightBreath: lightIntraBreath,
+        breathScale: lightIntraBreath ? 0.55 : 1,
       };
     }
   });
@@ -413,12 +381,16 @@ export const stepNebbiaSpot = (state, { targetX = 0, targetY = 0, targetR = 48, 
 };
 
 /**
- * Computes Hanabi chorus screen-bloom intensity (`0..1`) from active paragraph & beat pulse.
+ * Computes Hanabi screen-bloom intensity (`0..1`) from active paragraph & beat pulse:
+ * Pure/verse sections stay calmly converged (~0.27 -> alpha ~0.06), choruses bloom brightly (0.85..1.0 -> alpha ~0.22).
  */
 export const resolveHanabiBloom = ({ paragraph, plan, pulse = 0 }) => {
   if (!paragraph || plan?.calm || paragraph.fusionScene !== 'hanabi') return 0;
-  const chorusWeight = paragraph.climax ? 1 : paragraph.kind === 'chorus' ? 0.78 : paragraph.kind === 'lift' ? 0.45 : 0.22;
-  return clamp(chorusWeight * (0.48 + 0.52 * (paragraph.energy ?? 0.7)) + 0.28 * pulse, 0, 1);
+  if (paragraph.kind === 'intro' || paragraph.kind === 'verse' || paragraph.kind === 'breath' || paragraph.kind === 'outro') {
+    return clamp(0.24 + 0.08 * (paragraph.energy ?? 0.55) + 0.1 * pulse, 0, 0.36);
+  }
+  const chorusWeight = paragraph.climax ? 1 : paragraph.kind === 'chorus' ? 0.88 : 0.56;
+  return clamp(chorusWeight * (0.54 + 0.46 * (paragraph.energy ?? 0.75)) + 0.26 * pulse, 0, 1);
 };
 
 /**
@@ -497,19 +469,53 @@ export const resolveMetaphorFigureAnchor = ({
  */
 export const sampleFloodWaveAlpha = (u, v) => {
   if (u <= 0.035 || u >= 0.965 || v <= 0.03 || v >= 0.97) return 0;
-  const leadWave = 0.052 * Math.sin(v * Math.PI * 5 + 0.45)
-    + 0.026 * Math.sin(v * Math.PI * 11 + 1.85)
-    + 0.012 * Math.cos(v * Math.PI * 19 + 0.7);
-  const trailWave = 0.052 * Math.sin(v * Math.PI * 5 + 2.35)
-    + 0.026 * Math.cos(v * Math.PI * 9 + 1.05)
-    + 0.012 * Math.sin(v * Math.PI * 17 + 2.6);
-  const trailStart = 0.04 + (trailWave + 0.09) * 0.46;
+  const leadWave = 0.082 * Math.sin(v * Math.PI * 7 + 0.55)
+    + 0.042 * Math.sin(v * Math.PI * 15 + 1.85)
+    + 0.018 * Math.cos(v * Math.PI * 25 + 0.7);
+  const trailWave = 0.082 * Math.sin(v * Math.PI * 7 + 2.35)
+    + 0.042 * Math.cos(v * Math.PI * 13 + 1.05)
+    + 0.018 * Math.sin(v * Math.PI * 23 + 2.6);
+  const trailStart = 0.04 + (trailWave + 0.142) * 0.42;
   const trailEnd = trailStart + 0.21;
-  const leadEnd = 0.96 - (0.09 - leadWave) * 0.46;
+  const leadEnd = 0.96 - (0.142 - leadWave) * 0.42;
   const leadStart = leadEnd - 0.21;
   const inU = smootherstep(clamp((u - trailStart) / (trailEnd - trailStart)))
     * (1 - smootherstep(clamp((u - leadStart) / (leadEnd - leadStart))));
   const inV = smootherstep(clamp((v - 0.03) / 0.21))
     * (1 - smootherstep(clamp((v - 0.76) / 0.21)));
   return clamp(inU * inV);
+};
+
+/**
+ * Band-pass wave-ridge shimmer mask peaking strictly along the undulating contour (`alpha ~ 0.5`)
+ * of `sampleFloodWaveAlpha`, with exact `0` on all 4 outer borders and `0` inside the `1.0` core.
+ */
+export const sampleFloodCrestAlpha = (u, v) => {
+  const a = sampleFloodWaveAlpha(u, v);
+  if (a <= 0.015 || a >= 0.975) return 0;
+  return clamp(Math.pow(4 * a * (1 - a), 1.85));
+};
+
+/**
+ * Places Hanabi firework shell burst coordinates strictly in open sky / lateral negative space,
+ * repelling the central lyric bounding box (`x in [0.27..0.73], y in [0.19..0.82]`).
+ */
+export const pickFireworkSkyAnchor = (r1, r2, slot = 0) => {
+  const zone = ((slot % 3) + 3) % 3;
+  if (zone === 0) {
+    // Upper-left open sky wing
+    return { x: 0.11 + 0.13 * r1, y: 0.13 + 0.16 * r2, scaleMul: 1 };
+  }
+  if (zone === 1) {
+    // Upper-right wide open sky wing
+    return { x: 0.76 + 0.13 * r1, y: 0.12 + 0.16 * r2, scaleMul: 1 };
+  }
+  // Outer mid-flank negative space (alternating left/right far wings, well clear of center lyrics)
+  const rightWing = r1 >= 0.5;
+  const localR = rightWing ? (r1 - 0.5) * 2 : r1 * 2;
+  return {
+    x: rightWing ? (0.8 + 0.11 * localR) : (0.09 + 0.11 * localR),
+    y: 0.28 + 0.16 * r2,
+    scaleMul: 0.88,
+  };
 };

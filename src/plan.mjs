@@ -13,7 +13,8 @@ import { CALM, TEMPERAMENTS, isShutterShot, normalizeFastStyle, orderFor, poolsF
 import { EMBLEM_NAMES, QUIET_EMBLEMS, emblemsForMotif } from './emblems.mjs';
 import { MOVING_KINDS, pageStyleOf } from './layouts.mjs';
 import { sanitizePalette } from './color.mjs';
-import { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, planFusionTimeline, resolveFusionScene } from './fusion.mjs';
+import { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, pickFireworkSkyAnchor, planFusionTimeline } from './fusion.mjs';
+import { SCENE_PROFILES, curateFromDirection, normalizeCurationDepth, resolveParagraphScene } from './curator.mjs';
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
 export const LINE_LEAD = 0.45;
@@ -23,17 +24,23 @@ const ORNAMENT_LEAD = 0.3;
 const PARAGRAPH_TAIL = 0.9;
 
 const PALETTES = {
-  frost: ['#e4eef8', '#a8c2dc', '#7b99b8', '#ece5da'],
+  frost: ['#cfe0f5', '#96b1cf', '#f2dfc2', '#dce7f5'],
   mist: ['#e9e7f4', '#bebfd9', '#92a3be', '#dcd9ea'],
   dusk: ['#f5e3cf', '#e4bc96', '#d19882', '#f8efe4'],
   blush: ['#f9e6e8', '#e8bcc8', '#f3d7be', '#fff4ea'],
-  dawn: ['#fbe4b8', '#f2be96', '#d8c6ec', '#fff5e0'],
-  nocturne: ['#f0e6d8', '#e88b7d', '#86c5da', '#bfa8e6'],
-  fiesta: ['#ffd584', '#ff927e', '#86cfe8', '#c8aef2'],
+  dawn: ['#f5ebd6', '#d9c7ef', '#b8d4f2', '#fff7e8'],
+  nocturne: ['#e6ecf5', '#9aa8bc', '#d67070', '#c5d1e0'],
+  fiesta: ['#ffd269', '#ff8568', '#ff9ec4', '#82d8ff'],
+  monument: ['#e8dfd1', '#9ab8d4', '#d8b48a', '#c4d4e0'],
   celadon: ['#edf0ec', '#b7cfc7', '#8faeb0', '#e4d4b4'],
 };
 
-const pickPalette = ({ valence, energy, warmth }) => {
+const pickPalette = ({ valence, energy, warmth }, primaryScene = null) => {
+  if (primaryScene === 'hanabi') return PALETTES.fiesta;
+  if (primaryScene === 'metaphor') return PALETTES.nocturne;
+  if (primaryScene === 'diorama') return PALETTES.monument;
+  if (primaryScene === 'nebbia') return warmth < 0.5 ? PALETTES.frost : PALETTES.dusk;
+  if (primaryScene === 'lumiere') return warmth < 0.45 ? PALETTES.mist : PALETTES.dawn;
   if (valence < 0.4) {
     if (energy >= 0.68) return PALETTES.nocturne;
     return warmth < 0.48 ? PALETTES.frost : PALETTES.dusk;
@@ -144,15 +151,24 @@ const SHELL_TYPES = {
  * @param {{ bpm: number, confidence: number } | null} [input.tempo] what the stage has heard
  * @param {'auto' | 'shutter' | 'silk'} [input.fastStyle] dual-engine fast-song routing style
  */
-export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
+export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fastStyle = 'auto', fusionStyle = 'auto', curationDepth = 'auto' }) => {
   const resolvedFastStyle = normalizeFastStyle(fastStyle);
   const resolvedFusionStyle = normalizeFusionStyle(fusionStyle);
+  const resolvedCurationDepth = normalizeCurationDepth(curationDepth);
   const mood = { valence: direction.valence, energy: direction.energy, warmth: direction.warmth };
   // Sad and still: no collage, no bounce, whatever the direction says.
   const quietSad = mood.valence < 0.4 && mood.energy < 0.6;
   // A sad song (not a dark driving one): its words fade in and out without bounce, punch or flash.
   const calm = mood.valence < 0.45 && mood.energy < 0.65;
-  const palette = direction.palette?.length >= 2 ? sanitizePalette(direction.palette, mood) : pickPalette(mood);
+  const curation = curateFromDirection(direction, analysis, tempo, {
+    song,
+    fusionStyle: resolvedFusionStyle,
+    curationDepth: resolvedCurationDepth,
+  });
+  const primaryGamut = SCENE_PROFILES[curation.primaryScene]?.paletteGamut ?? null;
+  const palette = direction.palette?.length >= 2
+    ? sanitizePalette(direction.palette, mood, primaryGamut)
+    : pickPalette(mood, curation.primaryScene);
   const base = WEATHERS[direction.weather] ? direction.weather : 'dust';
   const sections = new Map((direction.sections ?? []).map((section) => [section.p, section]));
 
@@ -225,7 +241,9 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
       show,
       end,
       scene,
+      isAiChorus: ai?.scene === 'hero' || ai?.scene === 'collage',
       style: ai?.style ?? null,
+      aiUse: ai?.use ?? null,
       weather,
       accent,
       energy,
@@ -235,10 +253,6 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
       variant: random(),
     });
 
-    if (accent === 'sparkler') {
-      // Held cleanly at the outer margin, well outside the safe text box and its hairlines.
-      sparklers.push({ t0: show + 0.35, t1: end - 0.3, x: mirror ? 0.075 : 0.925, y: 0.48, intensity: burst });
-    }
     previous = scene;
   }
 
@@ -256,53 +270,91 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     p.nth = roots.slice(0, i).filter((root) => root === roots[i]).length;
     p.climax = p.kind === 'chorus' && p.nth > 0 && !roots.slice(i + 1).includes(roots[i]);
   });
+  // Fallback peak marker for songs whose final climax chorus changes lyrics (no exact text repeat):
+  if (!paragraphs.some((p) => p.climax)) {
+    let bestIdx = -1;
+    let bestScore = -1;
+    paragraphs.forEach((p, i) => {
+      if (p.kind === 'intro' || p.kind === 'breath' || p.kind === 'outro') return;
+      if (p.kind !== 'chorus' && !(p.isAiChorus && p.energy >= mood.energy + 0.12)) return;
+      const score = p.energy + (i >= Math.floor(paragraphs.length * 0.45) ? 0.08 : 0) + i * 0.005;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    });
+    if (bestIdx >= 0) paragraphs[bestIdx].isPeakSection = true;
+  }
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
   const motif = direction.motif ?? null;
-  let prevFusion = null;
-  for (const p of paragraphs) {
+  paragraphs.forEach((p, idx) => {
     const pPace = paceOf({ density: densityOf(analysis, p), bpm, calm });
-    const pLayout = (pPace === 'rap' || (!calm && p.style === 'world')) && p.kind !== 'chorus' && p.lines.length >= 2 && p.lines.length <= 12 ? 'world' : null;
-    p.fusionScene = resolveFusionScene({
+    p.fusionScene = resolveParagraphScene(curation, { ...p, motif }, idx, paragraphs.length, {
       calm,
-      mood,
-      paragraph: { ...p, motif },
       pace: pPace,
-      layout: pLayout,
       fusionStyle: resolvedFusionStyle,
-      previousFusion: prevFusion,
+      curationDepth: resolvedCurationDepth,
     });
-    prevFusion = p.fusionScene;
-    // Strict scene purity: celebratory firework shells & sparks belong ONLY to Hanabi (never cross-contaminating Metaphor, Diorama, Lumiere or Nebbia).
-    if (p.fusionScene !== 'hanabi' && p.accent === 'fireworks') {
-      p.accent = null;
+    const profile = SCENE_PROFILES[p.fusionScene] ?? SCENE_PROFILES.lumiere;
+
+    // Strict per-scene particle & accent discipline:
+    // 1. `fireworks` ONLY on Hanabi non-verse/non-intro/non-breath climax/chorus/lift passages!
+    const hanabiPeakAllowed = p.fusionScene === 'hanabi' && !calm && p.kind !== 'intro' && p.kind !== 'verse' && p.kind !== 'breath';
+    if (p.accent === 'fireworks' && !hanabiPeakAllowed) {
+      p.accent = (p.fusionScene === 'lumiere' || p.fusionScene === 'nebbia') && p.kind === 'chorus' && p.energy >= 0.48
+        ? 'sparkler'
+        : null;
+      if (!p.accent) p.burst = 0;
     }
-    if (p.fusionScene === 'hanabi' && !calm && p.accent === 'fireworks') {
+    // 2. Metaphor bans fireworks, sparklers, petals & fireflies completely.
+    if (p.fusionScene === 'metaphor') {
+      if (p.accent) {
+        p.accent = null;
+        p.burst = 0;
+      }
+      if (p.weather === 'petals' || p.weather === 'fireflies' || p.weather === 'rain' || p.weather === 'snow') {
+        p.weather = p.energy >= 0.68 ? 'embers' : 'dust';
+      }
+    } else if (profile.forbiddenWeathers.includes(p.weather)) {
+      if (p.fusionScene === 'hanabi') p.weather = mood.warmth >= 0.5 ? 'fireflies' : 'dust';
+      else if (p.fusionScene === 'diorama') p.weather = 'stars';
+      else if (p.fusionScene === 'nebbia') p.weather = base === 'snow' ? 'snow' : 'rain';
+      else p.weather = 'dust';
+    }
+
+    if (p.accent === 'sparkler') {
+      sparklers.push({ t0: p.show + 0.35, t1: p.end - 0.3, x: p.mirror ? 0.075 : 0.925, y: 0.48, intensity: p.burst || 0.55 });
+    }
+
+    if (hanabiPeakAllowed && p.accent === 'fireworks') {
       const pRand = createRandom((seed ^ hashString(`hb${p.index}`)) >>> 0);
       const types = mood.valence > 0.65 ? SHELL_TYPES.bright : mood.valence > 0.45 ? SHELL_TYPES.mid : SHELL_TYPES.dark;
+      const tHitFloor = (v) => v;
+      let shellSlot = 0;
       const addShell = (t0, rise, scaleMul = 1) => {
         if (shells.some((sh) => Math.abs(sh.t0 - tHitFloor(t0)) < 0.28)) return;
+        const anchor = pickFireworkSkyAnchor(pRand(), pRand(), shellSlot++);
         shells.push({
           t0,
-          x: 0.14 + 0.72 * pRand(),
-          y: 0.12 + 0.24 * pRand(),
+          x: anchor.x,
+          y: anchor.y,
           type: types[Math.floor(pRand() * types.length)],
           color: Math.floor(pRand() * 16),
-          scale: (0.8 + 0.45 * pRand() * (0.5 + p.burst)) * scaleMul,
+          scale: (0.8 + 0.42 * pRand() * (0.5 + p.burst)) * scaleMul * anchor.scaleMul,
           rise,
           seed: Math.floor(pRand() * 1e9),
         });
       };
-      const tHitFloor = (v) => v;
       const firstItem = analysis.items[p.lines[0]];
       const volley = 1 + Math.round(p.burst * 2);
       for (let k = 0; k < volley; k += 1) addShell(firstItem.start + 0.04 + k * 0.34, true);
-      for (const idx of p.lines.slice(1)) {
-        if (pRand() < Math.max(0.65, p.burst * 0.8)) addShell(analysis.items[idx].start + 0.04, true);
+      for (const lineIdx of p.lines.slice(1)) {
+        if (pRand() < Math.max(0.65, p.burst * 0.8)) addShell(analysis.items[lineIdx].start + 0.04, true);
       }
       if (p.keyword) addShell(p.keyword.start, true, 1.05);
     }
-  }
+  });
   const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif, fastStyle: resolvedFastStyle, fusionStyle: resolvedFusionStyle });
   const { wipes, floods, lightsOuts } = stageParagraphs({ paragraphs, shots, seed, calm });
   planFusionTimeline({ paragraphs, shots, seed, calm });
@@ -317,12 +369,14 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     source: direction.src,
     summary: direction.summary ?? '',
     mood,
+    curation,
     palette,
     weather: base,
     motif,
     calm,
     fastStyle: resolvedFastStyle,
     fusionStyle: resolvedFusionStyle,
+    curationDepth: resolvedCurationDepth,
     paragraphs,
     shots,
     wipes,
@@ -486,7 +540,6 @@ const groupLines = (analysis, paragraph, segment) => {
 const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
   const shots = [];
   const recipesByParagraph = new Map();
-  const emblemPool = emblemsForMotif(motif, calm);
   let previous = null;
   let earlier = null;
   let stanzaPaged = false;
@@ -495,19 +548,27 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     const temperament = paragraph.temperament;
     const source = paragraph.repeatOf !== undefined ? recipesByParagraph.get(paragraph.repeatOf) : null;
     const recipes = [];
+    const fusionScene = paragraph.fusionScene ?? (calm ? 'nebbia' : 'lumiere');
+    const profile = SCENE_PROFILES[fusionScene] ?? SCENE_PROFILES.lumiere;
+    const emblemPool = emblemsForMotif(motif, calm || fusionScene === 'nebbia', profile.emblemMotifs);
 
     // Only the first stanza of a song is a manuscript page: with every stanza a page, the verses read
     // line after line (the user found that monotonous). Later ones get word shots; a repeat keeps its page.
     const pace = paceOf({ density: densityOf(analysis, paragraph), bpm, calm });
     let page = pageFor(paragraph, analysis);
-    // A rapped verse (or an AI-directed lively 'world' verse): the whole paragraph on one 浮名 sheet.
-    if ((pace === 'rap' || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
+    if (page === 'vertical' && profile.forbiddenLayouts.includes('vertical')) {
+      page = profile.forbiddenLayouts.includes('page') ? null : 'page';
+    }
+    if (page === 'page' && profile.forbiddenLayouts.includes('page')) page = null;
+    // A rapped verse (when scene permits `world`) or an explicit AI-directed lively 'world' verse: one 浮名 sheet.
+    if (((pace === 'rap' && !profile.forbiddenLayouts.includes('world')) || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) {
+      page = 'world';
+    }
     if (page === 'page' && stanzaPaged && !source?.page) page = null;
     if (page === 'page') stanzaPaged = true;
 
     const fastEngine = resolveFastEngine({ calm, temperament, layout: page, pace, fastStyle });
     paragraph.fastEngine = fastEngine;
-    const fusionScene = paragraph.fusionScene ?? (calm ? 'nebbia' : 'lumiere');
     const fusionPool = FUSION_POOLS[fusionScene] ?? FUSION_POOLS.lumiere;
     const pools = poolsFor({ temperament, fastEngine, calm });
     // Strictly seal each scene to its own certified 60fps transition whitelist (never mix global OPENERS/CUTS).
@@ -591,34 +652,49 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
 
     const groups = groupLines(analysis, paragraph, segment);
     const chorusLike = paragraph.kind === 'chorus' || paragraph.climax;
-    const kindPool = SCENE_KINDS[paragraph.scene]
+    const baseKindPool = SCENE_KINDS[paragraph.scene]
       ?? (calm ? (chorusLike ? KINDS.calmChorus : KINDS.calm) : KINDS[temperament] ?? KINDS.lyrical);
+    const scenePreferred = paragraph.climax ? profile.climaxLayouts : profile.preferredLayouts;
+    const forbidden = new Set(profile.forbiddenLayouts);
     groups.forEach((group, k) => {
       const items = group.map((index) => analysis.items[index]);
       const base = source && !source.page ? source[k] : null;
       const words = group.reduce((n, index) => n + segment(analysis.items[index].line).filter((seg) => seg.isWordLike).length, 0);
-      // The pool for this shot: word kinds, a one-line layout for a single line, the climax's own.
-      let pool = paragraph.climax ? ['impact', 'scatter', 'orbit'] : kindPool;
-      if (calm) pool = pool.filter((kind) => kind !== 'scatter');
-      // A ribbon is one single short row: multi-line shots would shrink trailing lines into corner footnotes.
-      if (group.length > 1 || words > 6 || items.reduce((n, item) => n + visibleLength(item), 0) > 8) pool = pool.filter((kind) => kind !== 'ribbon');
-      if (group.length !== 2) pool = pool.filter((kind) => kind !== 'couplet');
-      if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
-      if (group.length === 1 && random() < 0.35) pool = [...pool, ...(calm ? SINGLE_LINE.calm : SINGLE_LINE.lively).filter((name) => layoutFits(name, items[0], paragraph))];
+      // Differentiated scene layout pool: strongly weights `SCENE_PROFILES[fusionScene]` signature layouts & strips forbidden ones.
+      let pool = paragraph.climax
+        ? [...scenePreferred, ...scenePreferred, 'orbit']
+        : [...scenePreferred, ...scenePreferred, ...baseKindPool];
+      if (group.length === 1 && random() < (fusionScene === 'metaphor' || fusionScene === 'diorama' ? 0.52 : 0.35)) {
+        const singleCandidates = fusionScene === 'diorama'
+          ? ['centerBig', 'hero']
+          : fusionScene === 'metaphor'
+            ? ['type', 'hero']
+            : (calm ? SINGLE_LINE.calm : SINGLE_LINE.lively);
+        pool = [...pool, ...singleCandidates];
+      }
       pool = [...pool, ...PACE_KINDS[pace]];
       if (paragraph.style === 'flowing') pool = [...pool, 'lyric', 'cloud', 'lyric', 'cloud'];
+      // Enforce scene forbidden layout blacklist before optional explicit AI `shards` override.
+      pool = pool.filter((kind) => !forbidden.has(kind));
       if (paragraph.style === 'shards' && !calm) pool = [...pool, 'shards', 'shards', 'shards'];
-      if (calm) pool = pool.filter((kind) => kind !== 'shards');
-      if (!pool.length) pool = ['orbit'];
+      if (calm) pool = pool.filter((kind) => kind !== 'scatter' && kind !== 'shards');
+      // A ribbon is one single short row: multi-line shots would shrink trailing lines into corner footnotes.
+      if (group.length > 1 || words > 6 || items.reduce((n, item) => n + visibleLength(item), 0) > 8) pool = pool.filter((kind) => kind !== 'ribbon');
+      if (group.length !== 2 && !(group.length === 1 && phraseCount(items[0]) >= 2)) pool = pool.filter((kind) => kind !== 'couplet');
+      if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
+      pool = pool.filter((kind) => (group.length > 1 ? !['type', 'hero', 'centerBig', 'stack'].includes(kind) : layoutFits(kind, items[0], paragraph)));
+      if (!pool.length) pool = [fusionScene === 'metaphor' ? 'split' : 'orbit'];
       // A returning chorus is set anew: another kind than the first time.
       const layout = pickAvoiding(random, pool, [previous?.layout, earlier?.layout, base?.layout]);
       const enter = base?.enter && pools.enter.includes(base.enter) ? base.enter : pickAvoiding(random, pools.enter, [previous?.enter]);
       const guides = calm ? GUIDES.calm : GUIDES.lively;
       const rawBg = BACKGROUND[layout] ?? 'emblem';
-      // Diorama uses true 2.5D perspective-converging portal wireframes; ban flat orthogonal 5×4 CAD grids (`mesh` / `guides` / `squares`).
+      // Diorama uses 2.5D architectural monolith portals; Metaphor bans closed 90° rectangular mesh boxes.
       const background = (fusionScene === 'diorama' && (rawBg === 'mesh' || rawBg === 'guides' || rawBg === 'squares'))
         ? 'emblem'
-        : rawBg;
+        : (fusionScene === 'metaphor' && rawBg === 'mesh')
+          ? 'squares'
+          : rawBg;
       const timingClass = items.length === 1 ? (items[0].timingClass ?? 'normal') : 'normal';
       // Mutual exclusion: mesh, staff, guides, couplet and micro shots stay clean without extra frames.
       const allowGuide = timingClass !== 'micro' && background !== 'mesh' && background !== 'staff' && background !== 'guides' && layout !== 'couplet';

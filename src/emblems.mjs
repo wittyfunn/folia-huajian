@@ -205,10 +205,24 @@ export const EMBLEM_MOTIFS = {
   editorial: ['viewfinder', 'radar', 'dial', 'diamond'],
 };
 
-/** Candidate emblems for a motif; a calm song always stays within QUIET_EMBLEMS. */
-export const emblemsForMotif = (motif, calm = false) => {
+/**
+ * Candidate emblems for a motif & optional scene-allowed motif whitelist;
+ * a calm song (or Nebbia) always stays strictly within QUIET_EMBLEMS.
+ */
+export const emblemsForMotif = (motif, calm = false, allowedMotifs = null) => {
   const base = calm ? QUIET_EMBLEMS : EMBLEM_NAMES;
-  const themed = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif) ? EMBLEM_MOTIFS[motif] : null;
+  const hasMotif = typeof motif === 'string' && Object.hasOwn(EMBLEM_MOTIFS, motif);
+  let themed = null;
+  if (Array.isArray(allowedMotifs) && allowedMotifs.length > 0) {
+    if (hasMotif && allowedMotifs.includes(motif)) {
+      themed = EMBLEM_MOTIFS[motif];
+    } else {
+      const union = [...new Set(allowedMotifs.flatMap((m) => (Object.hasOwn(EMBLEM_MOTIFS, m) ? EMBLEM_MOTIFS[m] : [])))];
+      themed = union.length ? union : null;
+    }
+  } else if (hasMotif) {
+    themed = EMBLEM_MOTIFS[motif];
+  }
   if (!themed) return base;
   if (!calm) return themed;
   const quiet = themed.filter((name) => QUIET_EMBLEMS.includes(name));

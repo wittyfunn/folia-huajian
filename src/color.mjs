@@ -77,22 +77,27 @@ const fromHsl = ({ h, s, l }) => {
 };
 
 /**
- * Gently lifts muddy dark browns and softens harsh neon primaries in cached or AI-generated
- * palettes without touching storage, so every song renders in a clean filmic gamut.
+ * Gently lifts muddy dark browns and tunes saturation/lightness to each scene's filmic gamut
+ * (e.g. vivid warm clarity for Hanabi, cool restrained silver-slate for Metaphor, misty blue for Nebbia)
+ * without touching storage.
  */
-export const sanitizePalette = (list, mood = { valence: 0.5, energy: 0.5 }) => {
+export const sanitizePalette = (list, mood = { valence: 0.5, energy: 0.5 }, gamut = null) => {
   const lively = (mood?.energy ?? 0.5) >= 0.72 && (mood?.valence ?? 0.5) >= 0.55;
-  const maxSat = lively ? 0.76 : 0.58;
+  const minL = gamut?.minL ?? 0.62;
+  const maxL = gamut?.maxL ?? 0.9;
+  const maxSat = gamut?.maxSat ?? (lively ? 0.76 : 0.58);
+  const minSat = gamut?.minSat ?? 0;
   return (Array.isArray(list) ? list : []).map((css) => {
     const hsl = toHsl(parseColor(css));
     // Muddy dark yellow/brown on dark stages looks like rust stains: lift into clean apricot/ivory.
     if (hsl.l < 0.5 && hsl.h >= 18 && hsl.h <= 65) {
-      hsl.l = clamp(hsl.l + 0.24, 0.64, 0.84);
-      hsl.s = Math.min(hsl.s, 0.48);
+      hsl.l = clamp(hsl.l + 0.24, Math.max(0.64, minL), Math.min(0.86, maxL));
+      hsl.s = Math.min(hsl.s, Math.min(0.48, maxSat));
     } else {
-      hsl.l = clamp(hsl.l, 0.62, 0.9);
+      hsl.l = clamp(hsl.l, minL, maxL);
     }
     if (hsl.s > maxSat) hsl.s = maxSat;
+    else if (minSat > 0 && hsl.s > 0.05 && hsl.s < minSat) hsl.s = Math.min(minSat, hsl.s + 0.14);
     return toHex(fromHsl(hsl));
   });
 };

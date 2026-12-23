@@ -382,7 +382,19 @@ const wrapBalanced = (chars, phrases, size, font, maxWidth, tracking) => {
  * @param {boolean} [input.calm] a sad song: word shots enter without travel
  * @returns {{ glyphs: object[], pieces: object[] }}
  */
-export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, calm = false }) => {
+export const layoutShot = ({
+  lines,
+  layout,
+  m,
+  font,
+  keyword,
+  variant,
+  mirror,
+  calm = false,
+  heroScaleMul = 1,
+  tracking = null,
+  heroTracking = null,
+}) => {
   const { W, H, fs } = m;
   const kSafe = Math.min(1, Math.min(W / 960, H / 540));
   const defaultPadX = Math.max(W * 0.085, 64 * kSafe);
@@ -408,9 +420,10 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
   const side = mirror ? -1 : 1;
 
   /* Adds a row of characters as one piece, anchored by `align` at (x, y). */
-  const addPiece = (lineIndex, start, end, { x, y, size, align = 'center', rotation = 0, role = 'support', tracking = 0 }) => {
+  const addPiece = (lineIndex, start, end, { x, y, size, align = 'center', rotation = 0, role = 'support', tracking: pieceTrack = 0 }) => {
     const { chars } = lines[lineIndex];
-    const row = setRow(chars, start, end, size, font, tracking);
+    const rowFont = (sz) => font(sz, role);
+    const row = setRow(chars, start, end, size, rowFont, pieceTrack);
     const spanW = align === 'center' ? row.opticalWidth : row.width;
     const left = align === 'center' ? -spanW / 2 : align === 'right' ? -spanW : 0;
     const cos = Math.cos(rotation);
@@ -629,14 +642,17 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
       }
     }
     const h0 = units[hero];
-    const [heroScale, otherScale, kindScale] = WORD_SCALES[kind];
+    const [rawHeroScale, otherScale, kindScale] = WORD_SCALES[kind];
+    const heroScale = clamp(rawHeroScale * heroScaleMul, otherScale * 1.16, 3.55);
+    const supportTrack = tracking !== null ? tracking : (calm ? 0.038 : 0);
+    const effHeroTrack = heroTracking !== null ? heroTracking : supportTrack;
     const maxZoom = calm ? 1.05 : 1.15;
     const fitW = (safe.w * 0.9) / maxZoom;
     const fitH = (safe.h * 0.84) / maxZoom;
     const userScale = fs / clamp(Math.min(W, H) * 0.066, 18, 124);
     // Support floor protects secondary phrases from collapsing into tiny crumbs; golden WORD_SCALES
     // keep hero/support hierarchy balanced inside the safe viewport.
-    const heroRun = setRow(lines[h0.li].chars, h0.start, h0.end, 100, font, 0).width;
+    const heroRun = setRow(lines[h0.li].chars, h0.start, h0.end, 100, (sz) => font(sz, 'hero'), effHeroTrack).width;
     const heroBase = (fitW * 0.74 * 100) / Math.max(1, heroRun * heroScale);
     const supportFloor = Math.max(fs * 0.56, 22 * kSafe);
     const base = Math.max(supportFloor, Math.min(clamp((fitW / Math.max(6.2, units.length * 1.85)) * kindScale, 24, 104) * userScale, heroBase));
@@ -646,8 +662,11 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
     /* Sets a unit, shrunk if it alone would not fit inside the safe region. */
     const measureUnit = (u, scale) => {
       u.size = base * scale;
+      const isHeroUnit = u === h0 || Boolean(u.hero);
+      const uFont = (sz) => font(sz, isHeroUnit ? 'hero' : 'support');
+      const uTrack = isHeroUnit ? effHeroTrack : supportTrack;
       const calc = () => {
-        [u.w, u.h] = [setRow(lines[u.li].chars, u.start, u.end, u.size, font, 0).width, u.size * 1.2];
+        [u.w, u.h] = [setRow(lines[u.li].chars, u.start, u.end, u.size, uFont, uTrack).width, u.size * 1.2];
       };
       calc();
       const k = Math.min(1, (fitW * (u === h0 ? 0.74 : 0.88)) / Math.max(1, u.w), (fitH * 0.54) / Math.max(1, u.h));
@@ -873,13 +892,15 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
         break;
       }
       case 'couplet': {
-        // 诗笺对句: art-film poetic couplet for 2-line gentle/sad passages, gently offset left and right.
-        const rows = packByLine(phrases, limit);
+        // 诗笺对句: art-film poetic couplet for 2-line gentle/sad passages (or 1-line multi-phrase breath couplets), gently offset left and right.
+        const rows = lines.length === 1 && phrases.length >= 2
+          ? phrases.map((p) => [...p.units])
+          : packByLine(phrases, limit);
         stackRows(
           rows,
           (k, w, _heroAt, row) => {
-            const li = row[0]?.li ?? 0;
-            const shift = (li % 2 === 0 ? -1 : 1) * side * fitW * 0.046;
+            const idx = lines.length === 1 ? k : (row[0]?.li ?? k);
+            const shift = (idx % 2 === 0 ? -1 : 1) * side * fitW * 0.048;
             return -w / 2 + shift;
           },
           () => [0, 12],
@@ -941,16 +962,16 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
     const k = Math.min(1, fitW / Math.max(1, right - left), fitH / Math.max(1, bottom - top));
     const cx = (left + right) / 2;
     const cy = (top + bottom) / 2;
-    const track = calm ? 0.038 : 0;
     units.forEach((u, i) => {
+      const isHeroUnit = u === h0 || Boolean(u.hero);
       const piece = addPiece(u.li, u.start, u.end, {
         x: offX + duetShift + (u.x - cx) * k,
         y: offY + (u.y - cy) * k,
         size: u.size * k,
-        role: u === h0 || u.hero ? 'hero' : 'support',
+        role: isHeroUnit ? 'hero' : 'support',
         align: 'center',
         rotation: u.rot ?? 0,
-        tracking: track,
+        tracking: isHeroUnit ? effHeroTrack : supportTrack,
       });
       piece.enterX = (u.enterX ?? 0) * k;
       piece.enterY = (u.enterY ?? 0) * k;
@@ -1080,7 +1101,7 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
       break;
     }
     case 'centerBig':
-      flowing({ size: fs * 1.38, align: 'center', x: offX + duetShift, y: offY, maxWidth: safe.w * 0.9, tracking: 0, lineGap: 1.24 });
+      flowing({ size: fs * 1.38, align: 'center', x: offX + duetShift, y: offY, maxWidth: safe.w * 0.9, tracking: tracking ?? 0, lineGap: 1.24 });
       break;
     case 'stack': {
       const items = posterItems(1.9, 1);
@@ -1126,18 +1147,21 @@ export const layoutShot = ({ lines, layout, m, font, keyword, variant, mirror, c
       const phrases = phrasesOf(chars, segments, 3);
       const hero = heroOf(li, phrases);
       const heroPhrase = phrases[hero];
-      const heroWidth = setRow(chars, heroPhrase.start, heroPhrase.end, 100, font).width;
-      const heroSize = clamp((safe.w * 0.84 * 100) / Math.max(1, heroWidth), fs * 1.25, Math.min(fs * 2.75, safe.h * 0.34, 184));
+      const hTrack = heroTracking ?? tracking ?? 0;
+      const heroWidth = setRow(chars, heroPhrase.start, heroPhrase.end, 100, (sz) => font(sz, 'hero'), hTrack).width;
+      const rawHeroSize = clamp((safe.w * 0.84 * 100) / Math.max(1, heroWidth), fs * 1.25, Math.min(fs * 2.75 * clamp(heroScaleMul, 0.88, 1.18), safe.h * 0.35, 192));
+      const heroSize = Math.min(rawHeroSize, (safe.w * 0.86 * 100) / Math.max(1, heroWidth));
       const heroY = offY - safe.h * 0.04;
-      addPiece(li, heroPhrase.start, heroPhrase.end, { x: offX + duetShift, y: heroY, size: heroSize, role: 'hero' });
+      addPiece(li, heroPhrase.start, heroPhrase.end, { x: offX + duetShift, y: heroY, size: heroSize, role: 'hero', tracking: hTrack });
       const rest = phrases.filter((_, i) => i !== hero);
       if (rest.length) {
         const smallSize = Math.max(fs * 0.62, 22 * kSafe);
+        const sTrack = tracking !== null ? Math.max(tracking, 0.06) : 0.1;
         const restY = heroY + heroSize * 0.76 + smallSize * 0.42;
         const before = rest.filter((p) => p.start < heroPhrase.start);
         const after = rest.filter((p) => p.start > heroPhrase.start);
-        if (before.length) addPiece(li, before[0].start, before[before.length - 1].end, { x: offX + duetShift, y: heroY - heroSize * 0.76 - smallSize * 0.24, size: smallSize, role: 'support', tracking: 0.1 });
-        if (after.length) addPiece(li, after[0].start, after[after.length - 1].end, { x: offX + duetShift, y: restY, size: smallSize, role: 'support', tracking: 0.1 });
+        if (before.length) addPiece(li, before[0].start, before[before.length - 1].end, { x: offX + duetShift, y: heroY - heroSize * 0.76 - smallSize * 0.24, size: smallSize, role: 'support', tracking: sTrack });
+        if (after.length) addPiece(li, after[0].start, after[after.length - 1].end, { x: offX + duetShift, y: restY, size: smallSize, role: 'support', tracking: sTrack });
       }
       break;
     }

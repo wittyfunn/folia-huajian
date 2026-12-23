@@ -336,6 +336,178 @@ export const EXTRA_SONGS = {
       },
     ],
   },
+
+  cur_nebbia: build({
+    id: 'cur_nebbia',
+    title: '雨巷空城',
+    artist: '花笺五景展演',
+    duration: 46,
+    bpm: 68,
+    theme: { name: '冷雨街灯', description: '雨夜思念，冷青与旧街灯暖金交织', backgroundColor: '#090d14', primaryColor: '#eef2f7', accentColor: '#e8cfa6', secondaryColor: '#90a6c2', fontStyle: 'sans', animationIntensity: 'calm', isDaylight: false },
+    lines: [
+      [3.0, '窗外细雨 淋湿旧街灯'],
+      [8.2, '伞下留白 等不到归人'],
+      [15.0, '长巷尽头 冷风吹散从前'],
+      [21.4, '玻璃起雾 模糊了思念'],
+      [28.5, '雨夜无声 慢一点遗忘'],
+      [34.2, '灯影微凉 替我把你藏'],
+    ],
+    ai: {
+      summary: '雨夜街灯下的静默独白与哈气留白',
+      primaryScene: 'nebbia',
+      contrastScene: null,
+      moodArc: '全程沉浸湿冷雨夜与街灯留白',
+      valence: 0.16, energy: 0.28, warmth: 0.34,
+      palette: ['#c7dbf6', '#97b2d4', '#f4e1c4'],
+      weather: 'rain', motif: 'celestial',
+      byKind: {
+        intro: { scene: 'stanza', motion: 'gentle', weather: 'rain', energy: 0.22, burst: 0 },
+        verse: { scene: 'center', motion: 'gentle', weather: 'rain', energy: 0.28, burst: 0 },
+        chorus: { scene: 'center', motion: 'gentle', weather: 'rain', energy: 0.34, burst: 0 },
+        outro: { scene: 'whisper', motion: 'gentle', weather: 'rain', energy: 0.2, burst: 0 },
+      },
+    },
+  }),
+
+  cur_lumiere: build({
+    id: 'cur_lumiere',
+    title: '微光与风的诗',
+    artist: '花笺五景展演',
+    duration: 48,
+    bpm: 80,
+    tagged: [4, 5, 6, 7],
+    theme: { name: '晨曦微光', description: '空灵治愈，丁达尔体积光束与对角双星芒', backgroundColor: '#0c101b', primaryColor: '#faf4ea', accentColor: '#f4c987', secondaryColor: '#b5c7e3', fontStyle: 'sans', animationIntensity: 'normal', isDaylight: false },
+    lines: [
+      [3.0, '微风吹落 透明的花瓣'],
+      [7.8, '月色停在 安静的窗台'],
+      [12.6, '每次呼吸 都被温柔照亮'],
+      [17.4, '沉睡的梦 慢慢醒过来'],
+      [24.0, '微光穿云 拥抱整片星海'],
+      [29.2, '牵你的手 走向纯白未来'],
+      [34.4, '微光入眼 化作永恒期待'],
+      [39.6, '在风怀里 自由盛开'],
+    ],
+    ai: {
+      summary: '穿过晨雾的丁达尔体积光束与温柔诗行',
+      primaryScene: 'lumiere',
+      contrastScene: null,
+      moodArc: '主歌微光轻抚，副歌体积光柱与星芒盛放',
+      valence: 0.58, energy: 0.45, warmth: 0.68,
+      palette: ['#fff1d6', '#f4c587', '#c5dcff'],
+      weather: 'petals', motif: 'botanical',
+      byKind: {
+        intro: { scene: 'stanza', motion: 'gentle', weather: 'petals', energy: 0.36, burst: 0 },
+        verse: { scene: 'center', motion: 'lyrical', weather: 'petals', energy: 0.42, burst: 0 },
+        chorus: { scene: 'hero', motion: 'lyrical', weather: 'sparkler', energy: 0.6, burst: 0.65, keyword: '微光' },
+        outro: { scene: 'whisper', motion: 'gentle', weather: 'stars', energy: 0.32, burst: 0 },
+      },
+    },
+  }),
+
+  cur_hanabi: build({
+    id: 'cur_hanabi',
+    title: '夏夜花火祭',
+    artist: '花笺五景展演',
+    duration: 42,
+    bpm: 134,
+    tagged: [4, 5, 6, 7],
+    theme: { name: '盛夏花火', description: '明快热烈的夏夜祭典与胶片色彩', backgroundColor: '#160b14', primaryColor: '#fff9ef', accentColor: '#ffad54', secondaryColor: '#e0b8c8', fontStyle: 'sans', animationIntensity: 'chaotic', isDaylight: false },
+    lines: [
+      [3.0, '汽水气泡 在夏夜里跳动'],
+      [6.6, '橘色晚风 吹过热闹街头'],
+      [10.2, '胶片定格 你灿烂的笑容'],
+      [13.8, '倒数三秒 心跳开始失重'],
+      [19.0, '花火升空 照亮整个盛夏！'],
+      [22.8, '我们奔跑 在金色星空下！'],
+      [26.6, '花火绽放 把黑夜都融化！'],
+      [30.4, '这刻欢呼 永远不落下！'],
+    ],
+    ai: {
+      summary: '夏夜祭典胶片记忆与漫天绚烂花火',
+      primaryScene: 'hanabi',
+      contrastScene: null,
+      moodArc: '主歌胶片微光跃动，副歌双层晚霞与花火齐绽',
+      valence: 0.88, energy: 0.84, warmth: 0.84,
+      palette: ['#ffd464', '#ff7b6b', '#73d8ff', '#ff9ed2'],
+      weather: 'fireflies', motif: 'celestial',
+      byKind: {
+        intro: { scene: 'center', motion: 'lyrical', weather: 'fireflies', energy: 0.6, burst: 0 },
+        verse: { scene: 'center', motion: 'lyrical', weather: 'fireflies', energy: 0.62, burst: 0 },
+        chorus: { scene: 'collage', motion: 'punchy', weather: 'fireworks', energy: 0.95, burst: 0.95, keyword: '花火' },
+        outro: { scene: 'hero', motion: 'punchy', weather: 'fireworks', energy: 0.82, burst: 0.7 },
+      },
+    },
+  }),
+
+  cur_metaphor: build({
+    id: 'cur_metaphor',
+    title: '黑曜石公理',
+    artist: '花笺五景展演',
+    duration: 42,
+    bpm: 138,
+    tagged: [4, 5, 6, 7],
+    theme: { name: '黑曜石秩序', description: '冷峻高对比暗黑解构与科学草稿', backgroundColor: '#05080e', primaryColor: '#f2f6fc', accentColor: '#7eb6ed', secondaryColor: '#8d9cb3', fontStyle: 'sans', animationIntensity: 'chaotic', isDaylight: false },
+    lines: [
+      [3.0, '深渊法则 切割沉默象限'],
+      [6.8, '冷银刻度 锁定坍缩奇点'],
+      [10.4, '打破虚伪 秩序重新改写'],
+      [13.8, '黑曜石面 映出锋利边界'],
+      [18.2, '重构公理 撕裂暗夜枷锁！'],
+      [23.6, '钢铁脉搏 风暴中心觉醒！'],
+      [27.6, '绝对零度 审判荒谬迷宫！'],
+      [31.6, '向着奇点 引爆最后轰鸣！'],
+    ],
+    ai: {
+      summary: '冷银刀刻黑体海报与精密科学手稿解构',
+      primaryScene: 'metaphor',
+      contrastScene: null,
+      moodArc: '全程冷峻黑曜石张力与玄墨潮切场',
+      valence: 0.26, energy: 0.86, warmth: 0.18,
+      palette: ['#e6eef8', '#79b2ea', '#9aa9be'],
+      weather: 'embers', motif: 'editorial',
+      byKind: {
+        intro: { scene: 'hero', motion: 'dramatic', weather: 'dust', energy: 0.8, burst: 0, keyword: '深渊' },
+        verse: { scene: 'hero', motion: 'dramatic', weather: 'embers', energy: 0.84, burst: 0, keyword: '奇点' },
+        chorus: { scene: 'collage', motion: 'dramatic', weather: 'embers', energy: 0.92, burst: 0, keyword: '公理' },
+        outro: { scene: 'center', motion: 'dramatic', weather: 'dust', energy: 0.76, burst: 0 },
+      },
+    },
+  }),
+
+  cur_diorama: build({
+    id: 'cur_diorama',
+    title: '苍穹回廊',
+    artist: '花笺五景展演',
+    duration: 46,
+    bpm: 112,
+    tagged: [4, 5, 6, 7],
+    theme: { name: '苍穹纪念碑', description: '史诗中轴建筑透视回廊与灭点天光', backgroundColor: '#070f1c', primaryColor: '#f4f7fc', accentColor: '#e6c387', secondaryColor: '#8eb1d9', fontStyle: 'sans', animationIntensity: 'normal', isDaylight: false },
+    lines: [
+      [3.0, '远方天际 升起古老晨星'],
+      [7.2, '长廊石柱 回荡时代呼吸'],
+      [11.4, '一步一步 丈量山海距离'],
+      [15.6, '静默拱门 望见辽阔天际'],
+      [21.6, '跨越苍穹 奔赴无垠星海！'],
+      [26.0, '穿越光年 直抵世界尽头！'],
+      [30.4, '荣耀之巅 听见万物回响！'],
+      [34.8, '永恒天光 照耀命运征途！'],
+    ],
+    ai: {
+      summary: '穿越三层建筑回廊奔赴天际灭点天光',
+      primaryScene: 'diorama',
+      contrastScene: null,
+      moodArc: '主歌沉稳中轴叙事，副歌三层透视门廊与天光全开',
+      valence: 0.58, energy: 0.68, warmth: 0.5,
+      palette: ['#eef4ff', '#8bc2fa', '#ecc786'],
+      weather: 'stars', motif: 'geometric',
+      byKind: {
+        intro: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.52, burst: 0 },
+        verse: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.54, burst: 0 },
+        chorus: { scene: 'hero', motion: 'dramatic', weather: 'stars', energy: 0.84, burst: 0, keyword: '苍穹' },
+        outro: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.5, burst: 0 },
+      },
+    },
+  }),
 };
 
 /** A stand-in for the AI: reads the paragraph list in the prompt and answers as the fixture says. */
@@ -348,7 +520,7 @@ export const fakeAiAnswer = (fixture, prompt) => {
     const pick = fixture.ai.byKind[kind] ?? fixture.ai.byKind.verse;
     const block = prompt.slice(match.index).split('\n').slice(1, 2)[0]?.trim() ?? '';
     // Like a model would: the first real word of the chorus (here, the first space-separated phrase).
-    const keyword = kind === 'chorus' || kind === 'outro' ? (block.split(/\s+/)[0] ?? '') : '';
+    const keyword = pick.keyword ?? (kind === 'chorus' || kind === 'outro' ? (block.split(/\s+/)[0] ?? '') : '');
     sections.push({ p: Number(match[1]), ...pick, keyword });
   }
   const { byKind, ...song } = fixture.ai;
