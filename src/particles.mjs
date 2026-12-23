@@ -50,6 +50,7 @@ export const createParticles = (atlas) => {
   let rainTint = 0xbfd0e6;
   let budget = 1;
   let cap = 2600;
+  let isDaylight = false;
   const runtimeShells = [];
   const glyphBursts = new Map();
   let pulse = 0;
@@ -107,7 +108,8 @@ export const createParticles = (atlas) => {
       const y = wrap(hash01(i, 6) * H * 1.2 + t * vy, H * 1.2) - H * 0.1;
       const twinkle = 0.62 + 0.38 * Math.sin(t * (0.4 + 0.9 * hash01(i, 8)) + hash01(i, 4) * TAU);
       const size = bokeh ? (26 + 38 * hash01(i, 9)) * k : (3 + 9 * depth * depth) * k;
-      const alpha = level * (bokeh ? 0.05 + 0.06 * hash01(i, 9) : 0.1 + 0.34 * depth) * twinkle * (1 + pulse * 0.6);
+      const dayScale = isDaylight ? 0.68 : 1;
+      const alpha = level * dayScale * (bokeh ? 0.05 + 0.06 * hash01(i, 9) : 0.1 + 0.34 * depth) * twinkle * (1 + pulse * 0.6);
       put(back, bokeh ? atlas.ring : atlas.dot, x, y, size, size, alpha, tintOf(i));
     }
   };
@@ -117,6 +119,7 @@ export const createParticles = (atlas) => {
     const angle = 0.2;
     const slope = Math.tan(angle);
     const travel = H * 1.3;
+    const dayScale = isDaylight ? 0.62 : 1;
     for (let i = 0; i < n; i += 1) {
       const depth = 0.3 + 0.7 * hash01(i, 11);
       const speed = H * (1.05 + 0.9 * depth);
@@ -124,7 +127,7 @@ export const createParticles = (atlas) => {
       const x = hash01(i, 13) * (W + H * 0.5) - H * 0.3 + (y + H * 0.15) * slope;
       const length = (34 + 74 * depth) * k;
       const width = (3 + 2.5 * depth) * k;
-      put(back, atlas.streak, x, y, width, length, level * (0.07 + 0.22 * depth), rainTint, -angle);
+      put(back, atlas.streak, x, y, width, length, level * dayScale * (0.07 + 0.22 * depth), rainTint, -angle);
     }
   };
 
@@ -167,9 +170,9 @@ export const createParticles = (atlas) => {
         + Math.cos(t * (0.37 + 0.2 * hash01(i, 59)) + hash01(i, 53) * 3) * 10 * k;
       const blink = smoothstep(0.15, 0.95, Math.sin(t * (0.55 + 0.8 * hash01(i, 60)) + hash01(i, 61) * TAU) * 0.5 + 0.5);
       const alpha = level * blink * (0.55 + 0.45 * hash01(i, 62));
-      const halo = (26 + 20 * hash01(i, 62)) * k;
-      put(back, atlas.dot, x, y, halo, halo, alpha * 0.32, warm);
-      put(back, atlas.core, x, y, 5 * k, 5 * k, alpha, hot);
+      const halo = (isDaylight ? 20 + 14 * hash01(i, 62) : 26 + 20 * hash01(i, 62)) * k;
+      put(back, atlas.dot, x, y, halo, halo, alpha * (isDaylight ? 0.2 : 0.32), warm);
+      put(back, atlas.core, x, y, (isDaylight ? 3.6 : 5) * k, (isDaylight ? 3.6 : 5) * k, alpha * (isDaylight ? 0.72 : 1), hot);
     }
   };
 
@@ -430,6 +433,7 @@ export const createParticles = (atlas) => {
 
     /** Additive light vanishes on a light background: there particles are painted normally. */
     setDaylight(daylight) {
+      isDaylight = Boolean(daylight);
       back.container.blendMode = daylight ? 'normal' : 'add';
       front.container.blendMode = daylight ? 'normal' : 'add';
     },

@@ -9,21 +9,19 @@
 // a push-through or a dissolve is just two containers moving at once.
 
 import * as PIXI from './vendor/pixi.min.mjs';
-import { charTimings } from './lyrics.mjs';
+import { charTimings, wideShare } from './lyrics.mjs';
 import { GLOW_RES, createGlyphAtlas, createLabelTexture } from './textures.mjs';
 import { drawEmblem } from './emblems.mjs';
-import { MOVING_KINDS, layoutShot } from './layouts.mjs';
-import { ENTER, EXIT, SING, TEMPERAMENTS, blank, fitStagger, ranks, resetTransform } from './kinetic.mjs';
+import { MOVING_KINDS, PAGES, layoutShot } from './layouts.mjs';
+import { ENTER, EXIT, SING, blank, computeGlyphOpticalState, computePieceMotion, computeShotCameraPose, fitStagger, glowDensityScaleFor, isShutterShot, isSilkShot, poolsFor, ranks, resetTransform, revealDurationFor, worldEdgeMask } from './kinetic.mjs';
 import { hash01, hashString } from './random.mjs';
-import { bump, clamp, easeInCubic, easeInOutCubic, easeOutBack, easeOutCubic, easeOutExpo, lerp, progress, smoothstep } from './motion.mjs';
+import { bump, clamp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeSeptic, easeShutter, easeSwing, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } from './motion.mjs';
+import { CONTAINER_OWNED_OUTS, OUT_DURATION_BY_KIND, resolveMetaphorFigureAnchor, sampleFloodWaveAlpha } from './fusion.mjs';
 
-const SCRAMBLE = Array.from('#%&@*+=/<>?!$01ΔΣΩ※◇');
 // Shots are built this far ahead, one per frame, so a frame never pays for two builds and the
 // texture uploads happen in a quiet frame instead of the one where the line appears.
 const BUILD_AHEAD = 2.2;
 const ATLAS_CACHE = 10;
-const easeOutQuart = (t) => 1 - (1 - t) ** 4;
-const easeInQuart = (t) => t ** 4;
 
 const whiteSprite = (container) => {
   const sprite = new PIXI.Sprite(PIXI.Texture.WHITE);
@@ -58,6 +56,7 @@ const mixNumber = (a, b, t) => {
 
 export const createShots = (env) => {
   const live = new Map();
+  const wanted = new Map();
   let plan = null;
   let analysis = null;
   let song = null;
@@ -65,94 +64,147 @@ export const createShots = (env) => {
 
   const fonts = () => env.fonts();
   const fontAt = (weight) => (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${fonts().family}`;
+  const safeOf = () => {
+    const m = env.metrics();
+    return m.safe ?? {
+      left: m.W * 0.085,
+      right: m.W * 0.915,
+      top: m.H * 0.095,
+      bottom: m.H * 0.84,
+      w: m.W * 0.83,
+      h: m.H * 0.745,
+      cx: m.W * 0.5,
+      cy: m.H * 0.455,
+    };
+  };
 
   // ---------------------------------------------------------------- decorations
-  // Each returns update(t, s) and draws in the shot's own coordinates (0,0 = shot center).
+  // Each returns update(t, s, frame) and draws in the shot's own coordinates (0,0 = stage center).
 
-  /* A guide drawn around the main word: it grows in from small and turns a little over the shot. */
-  const guide = (s, g, { turn = 0.15, alpha = 0.6 } = {}) => {
+  /* Peripheral architectural beat pulse: strictly active ONLY in Engine B (`shutter`); 0 in Silk and Calm/Slow. */
+  const beatPulseOf = (s, t, frame) => {
+    if (!s.isShutter) return 0;
+    const livePulse = clamp(frame?.pulse ?? 0, 0, 1.15);
+    let cadence = 0;
+    for (const w of s.wordInfo) {
+      const dt = t - w.at;
+      if (dt >= 0 && dt < 0.36) cadence = Math.max(cadence, Math.exp(-dt / 0.12) * 0.45);
+    }
+    return clamp(Math.max(livePulse, cadence), 0, 1.15);
+  };
+
+  /* A guide drawn around the main word: grows in gently, turns subtly, and breathes cleanly on shutter beats. */
+  const guide = (s, g, { turn = 0.1, alpha = 0.28 } = {}) => {
     const piece = s.heroPiece;
     const spin = (hash01(hashString(s.shot.id), 53) - 0.5) * turn;
-    return (t) => {
+    return (t, _s, frame) => {
+      const bp = beatPulseOf(s, t, frame);
       const grow = easeOutExpo(progress(t, s.shot.show + 0.15, 0.9));
-      g.alpha = alpha * s.presence(t) * grow;
+      g.alpha = Math.min(0.85, alpha * (1 + 0.52 * bp) * s.presence(t) * grow);
       g.visible = g.alpha > 0.003;
       if (!g.visible) return;
       g.position.set(piece.x, piece.y);
-      g.scale.set(0.7 + 0.3 * grow);
+      g.scale.set((0.78 + 0.22 * grow) * (1 + 0.032 * bp));
       g.rotation = piece.rotation + spin * progress(t, s.shot.show, Math.max(1, s.exitEnd - s.shot.show));
     };
   };
 
   const DECOR = {
-    /* A line-art emblem behind the main word (after 商籁): grows in, then turns slowly. */
+    /* Fine watermark emblem behind the main word (viewport-safe anchored on `world` sheets; breath dash on `couplet`). */
     emblem(s, { colors, W, H }) {
+      const safe = safeOf();
       const seed = hashString(s.shot.id);
-      const g = drawEmblem(s.shot.emblem, new PIXI.Graphics(), Math.min(W, H) * 0.36, seed);
+      const radius = Math.min(safe.w, safe.h) * 0.32;
+      const g = drawEmblem(s.shot.emblem, new PIXI.Graphics(), radius, seed);
       g.tint = colors.ink;
       s.back.addChild(g);
-      // On a page the emblem sits in the open half, away from the text; elsewhere behind the main word.
-      const page = s.shot.layout === 'page' || s.shot.layout === 'vertical';
+      const page = s.shot.layout === 'page' || s.shot.layout === 'vertical' || s.shot.layout === 'world';
       const away = (s.shot.mirror ? -1 : 1) * (s.shot.layout === 'vertical' ? -1 : 1);
-      const piece = page ? { x: away * W * 0.26, y: 0 } : s.heroPiece;
+      const offX = safe.cx - W * 0.5;
+      const offY = safe.cy - H * 0.5;
+      const piece = page ? { x: offX + away * safe.w * 0.25, y: offY } : s.heroPiece;
       const turn0 = hash01(seed, 52) * Math.PI * 2;
-      const spin = (hash01(seed, 51) - 0.5) * (s.shot.calm ? 0.12 : 0.35);
-      const swing = s.shot.calm ? 0 : 0.35;
-      const base = (colors.daylight ? 0.5 : 0.42) * (s.shot.calm ? 0.75 : 1);
-      return (t) => {
+      const spin = (hash01(seed, 51) - 0.5) * (s.shot.calm ? 0.1 : 0.28);
+      const swing = s.shot.calm ? 0 : 0.24;
+      const base = (colors.daylight ? 0.12 : (s.shot.calm ? 0.11 : 0.15)) * (s.shot.layout === 'couplet' ? 0.52 : 1);
+      const breathBar = s.shot.layout === 'couplet' ? whiteSprite(s.back) : null;
+      const isWorld = s.shot.layout === 'world';
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
         const grow = easeOutCubic(progress(t, s.shot.show, s.shot.calm ? 2 : 1.2));
         const life = progress(t, s.shot.show, Math.max(1, s.exitEnd - s.shot.show));
-        g.alpha = base * s.presence(t) * (0.3 + 0.7 * grow);
+        const pres = s.presence(t);
+        g.alpha = base * (1 + 0.55 * bp) * pres * (0.35 + 0.65 * grow);
         g.visible = g.alpha > 0.003;
-        if (!g.visible) return;
-        g.position.set(piece.x, piece.y);
-        g.scale.set(0.84 + 0.16 * grow + 0.04 * life);
-        g.rotation = turn0 + spin * life + (1 - grow) * swing;
+        if (g.visible) {
+          const inv = isWorld ? 1 / Math.max(0.5, s.root.scale.x) : 1;
+          const ox = isWorld ? (W / 2 - s.root.position.x) * inv : 0;
+          const oy = isWorld ? (H / 2 - s.root.position.y) * inv : 0;
+          g.position.set(ox + piece.x * inv, oy + piece.y * inv);
+          g.scale.set((0.88 + 0.12 * grow + 0.03 * life) * (1 + 0.028 * bp) * inv);
+          g.rotation = turn0 + spin * life + (1 - grow) * swing;
+        }
+        if (breathBar) {
+          const midY = s.lineInfo.length >= 2 ? (s.lineInfo[0].y + s.lineInfo[1].y) * 0.5 : offY;
+          poseBar(breathBar, offX, midY, 28 * grow * (1 + 0.35 * bp), 1, (colors.daylight ? 0.22 : 0.28) * (1 + 0.4 * bp) * pres, colors.accentNumber);
+        }
       };
     },
 
-    /* A magazine grid over the frame and a heavy inset frame (商籁's editorial column). */
+    /* Editorial hairline grid + 1px safe-rect inset frame (never cuts across lyrics). */
     mesh(s, { colors, W, H }) {
+      const safe = safeOf();
+      const left = safe.left - W / 2 + safe.w * 0.015;
+      const top = safe.top - H / 2 + safe.h * 0.02;
+      const mw = safe.w * 0.97;
+      const mh = safe.h * 0.96;
       const g = new PIXI.Graphics();
-      for (let k = 1; k <= 6; k += 1) g.moveTo(-W / 2 + (k / 7) * W, -H / 2).lineTo(-W / 2 + (k / 7) * W, H / 2);
-      for (let k = 1; k <= 4; k += 1) g.moveTo(-W / 2, -H / 2 + (k / 5) * H).lineTo(W / 2, -H / 2 + (k / 5) * H);
-      g.stroke({ color: 0xffffff, width: 1, alpha: 0.12 });
-      g.rect(-W * 0.3, -H * 0.3, W * 0.6, H * 0.6).stroke({ color: 0xffffff, width: 3, alpha: 0.38 });
+      for (let k = 1; k <= 5; k += 1) g.moveTo(left + (k / 6) * mw, top).lineTo(left + (k / 6) * mw, top + mh);
+      for (let k = 1; k <= 3; k += 1) g.moveTo(left, top + (k / 4) * mh).lineTo(left + mw, top + (k / 4) * mh);
+      g.stroke({ color: 0xffffff, width: 1, alpha: colors.daylight ? 0.042 : 0.055 });
+      g.rect(left, top, mw, mh).stroke({ color: 0xffffff, width: 1, alpha: colors.daylight ? 0.11 : 0.14 });
       g.tint = colors.ink;
       s.back.addChild(g);
-      return (t) => {
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
         const d = easeOutExpo(progress(t, s.shot.show, 1.2));
-        g.alpha = s.presence(t) * (0.4 + 0.6 * d);
+        g.alpha = s.presence(t) * (0.45 + 0.55 * d) * (1 + 0.48 * bp);
         g.visible = g.alpha > 0.003;
-        g.scale.set(1.05 - 0.05 * d);
+        g.scale.set(1.02 - 0.02 * d);
       };
     },
 
-    /* A five-line staff under a ribbon of words, a note for each word lighting as it is sung. */
-    staff(s, { colors, W }) {
+    /* A five-line staff below the text bounding box, clearing upward note stems from all glyphs. */
+    staff(s, { colors, W, H }) {
+      const safe = safeOf();
       const piece = s.heroPiece;
-      const step = Math.max(7, piece.size * 0.11);
-      const width = W * 0.86;
+      const textBottom = Math.max(s.bounds?.bottom ?? (piece.y + piece.h * 0.5), piece.y + piece.h * 0.5);
+      const safeLimit = safe.bottom - H * 0.5;
+      const roomBelow = Math.max(36, safeLimit - textBottom);
+      const step = clamp(Math.min(piece.size * 0.088, (roomBelow - 16) / 5.4), 4.8, 9.5);
+      const width = Math.min(safe.w * 0.82, Math.max((s.bounds?.w ?? safe.w * 0.56) * 1.06, safe.w * 0.54));
+      const cx = safe.cx - W * 0.5;
+      const staffY = Math.max(textBottom + step * 3.2 + 14, Math.min(textBottom + step * 3.8 + 18, safeLimit - step * 2.2));
       const g = new PIXI.Graphics();
       for (let k = 0; k < 5; k += 1) g.moveTo(-width / 2, (k - 2) * step).lineTo(width / 2, (k - 2) * step);
-      g.stroke({ color: 0xffffff, width: 1.5, alpha: 0.3 });
-      for (let k = 1; k < 4; k += 1) g.moveTo(-width / 2 + (k / 4) * width, -2 * step).lineTo(-width / 2 + (k / 4) * width, 2 * step);
       g.stroke({ color: 0xffffff, width: 1, alpha: 0.16 });
-      g.moveTo(-width / 2 + 6, -2 * step).lineTo(-width / 2 + 6, 2 * step).stroke({ color: 0xffffff, width: 4, alpha: 0.45 });
-      g.moveTo(width / 2 - 8, -2 * step).lineTo(width / 2 - 8, 2 * step).stroke({ color: 0xffffff, width: 1.5, alpha: 0.45 });
-      g.moveTo(width / 2 - 2, -2 * step).lineTo(width / 2 - 2, 2 * step).stroke({ color: 0xffffff, width: 5, alpha: 0.45 });
+      for (let k = 1; k < 4; k += 1) g.moveTo(-width / 2 + (k / 4) * width, -2 * step).lineTo(-width / 2 + (k / 4) * width, 2 * step);
+      g.stroke({ color: 0xffffff, width: 1, alpha: 0.1 });
+      g.moveTo(-width / 2 + 5, -2 * step).lineTo(-width / 2 + 5, 2 * step).stroke({ color: 0xffffff, width: 2, alpha: 0.25 });
+      g.moveTo(width / 2 - 6, -2 * step).lineTo(width / 2 - 6, 2 * step).stroke({ color: 0xffffff, width: 1, alpha: 0.25 });
+      g.moveTo(width / 2 - 2, -2 * step).lineTo(width / 2 - 2, 2 * step).stroke({ color: 0xffffff, width: 2.4, alpha: 0.25 });
       g.tint = colors.ink;
       const root = new PIXI.Container();
       root.addChild(g);
       const seed = hashString(s.shot.id);
       const notes = s.wordInfo.map((word, k) => {
         const note = new PIXI.Graphics();
-        const line = Math.floor(hash01(seed, k, 71) * 9) - 4;
+        const line = Math.floor(hash01(seed, k, 71) * 7) - 3;
         const up = line < 0;
-        note.ellipse(0, 0, step * 0.62, step * 0.44).fill({ color: 0xffffff });
-        note.moveTo(up ? -step * 0.58 : step * 0.58, 0).lineTo(up ? -step * 0.58 : step * 0.58, up ? step * 3.2 : -step * 3.2).stroke({ color: 0xffffff, width: 1.5 });
-        note.position.set(-width / 2 + ((k + 0.5) / s.wordInfo.length) * width * 0.92 + width * 0.04, (line * step) / 2);
-        note.rotation = -0.3;
+        note.ellipse(0, 0, step * 0.52, step * 0.38).fill({ color: 0xffffff });
+        note.moveTo(up ? -step * 0.48 : step * 0.48, 0).lineTo(up ? -step * 0.48 : step * 0.48, up ? step * 2.25 : -step * 2.25).stroke({ color: 0xffffff, width: 1.1 });
+        note.position.set(-width / 2 + ((k + 0.5) / Math.max(1, s.wordInfo.length)) * width * 0.88 + width * 0.06, (line * step) / 2);
+        note.rotation = -0.24;
         note.tint = colors.accentNumber;
         root.addChild(note);
         return { note, at: word.at };
@@ -162,169 +214,250 @@ export const createShots = (env) => {
         const a = s.presence(t);
         root.visible = a > 0.003;
         if (!root.visible) return;
-        root.position.set(0, piece.y + piece.h * 0.7);
+        root.position.set(cx, staffY);
         g.alpha = a * easeOutExpo(progress(t, s.shot.show, 1));
         for (const { note, at } of notes) {
-          const lit = t >= at ? 1 : 0;
-          const pop = lit ? Math.exp(-(t - at) / 0.25) : 0;
-          note.alpha = a * (0.25 + 0.65 * lit);
-          note.scale.set(1 + 0.35 * pop);
+          const lit = smoothstep(at - 0.08, at + 0.18, t);
+          const pop = Math.sin(Math.PI * progress(t, at - 0.04, 0.36));
+          note.alpha = a * (0.18 + 0.5 * lit);
+          note.scale.set(1 + 0.18 * pop);
         }
       };
     },
 
-    /* A few small squares set about the frame, appearing one after another (商籁's quiet tableau). */
+    /* Delicate corner micro-marks placed strictly in the negative space outside the text bounding box. */
     squares(s, { colors, W, H }) {
+      const safe = safeOf();
       const seed = hashString(s.shot.id);
-      const marks = Array.from({ length: 5 }, (_, k) => ({
-        sprite: whiteSprite(s.back),
-        x: (hash01(seed, k, 61) - 0.5) * W * 0.7,
-        y: (hash01(seed, k, 62) - 0.5) * H * 0.6,
-        size: 7 + 9 * hash01(seed, k, 63),
-        at: s.shot.show + 0.2 + k * 0.18,
-      }));
-      return (t) => {
-        for (const m of marks) poseBar(m.sprite, m.x, m.y, m.size, m.size, 0.4 * s.presence(t) * smoothstep(m.at, m.at + 0.6, t), colors.accentNumber);
+      const b = s.bounds ?? { left: -120, right: 120, top: -60, bottom: 60 };
+      const pad = 28;
+      const sLeft = safe.left - W / 2 + 12;
+      const sRight = safe.right - W / 2 - 12;
+      const sTop = safe.top - H / 2 + 12;
+      const sBottom = safe.bottom - H / 2 - 12;
+      const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+      const marks = corners.map(([cx, cy], k) => {
+        let x = cx < 0
+          ? lerp(sLeft, Math.max(sLeft + 8, b.left - pad), 0.25 + 0.6 * hash01(seed, k, 61))
+          : lerp(Math.min(sRight - 8, b.right + pad), sRight, 0.15 + 0.6 * hash01(seed, k, 61));
+        let y = cy < 0
+          ? lerp(sTop, Math.max(sTop + 8, b.top - pad), 0.25 + 0.6 * hash01(seed, k, 62))
+          : lerp(Math.min(sBottom - 8, b.bottom + pad), sBottom, 0.15 + 0.6 * hash01(seed, k, 62));
+        // Double-guard: if text fills almost to the safe edge on one axis, push the mark into the corner margin.
+        if (x > b.left - pad && x < b.right + pad && y > b.top - pad && y < b.bottom + pad) {
+          x = cx < 0 ? sLeft + 4 : sRight - 4;
+          y = cy < 0 ? sTop + 4 : sBottom - 4;
+        }
+        return {
+          sprite: whiteSprite(s.back),
+          x,
+          y,
+          size: 3.6 + 2.6 * hash01(seed, k, 63),
+          rot: k % 2 === 0 ? Math.PI / 4 : 0,
+          at: s.shot.show + 0.22 + k * 0.18,
+        };
+      });
+      const baseAlpha = colors.daylight ? 0.18 : 0.22;
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
+        for (const m of marks) {
+          const w = m.size * (1 + 1.65 * bp);
+          const h = lerp(m.size, 1.5, clamp(bp * 0.55));
+          poseBar(m.sprite, m.x, m.y, w, h, baseAlpha * (1 + 0.65 * bp) * s.presence(t) * smoothstep(m.at, m.at + 0.6, t), colors.accentNumber, 0.5, 0.5, m.rot);
+        }
       };
     },
 
     /* 云阶's hair lines: a thin rule beside each block, drawn out as the block is sung. */
     guides(s, { colors }) {
       const marks = s.pieces.map((piece) => ({ piece, bar: whiteSprite(s.back), left: (piece.order ?? piece.index) % 2 === 0 }));
-      return (t) => {
+      const baseAlpha = colors.daylight ? 0.26 : 0.34;
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
         for (const { piece, bar, left } of marks) {
           const grow = easeOutCubic(progress(t, piece.first - 0.2, 0.4));
-          const x = piece.x + (left ? -1 : 1) * (piece.w / 2 + piece.size * 0.35);
-          poseBar(bar, x, piece.y, 1.2, piece.h * 0.9 * grow, 0.5 * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
+          const x = piece.x + (left ? -1 : 1) * (piece.w / 2 + piece.size * 0.36);
+          poseBar(bar, x, piece.y, 1, piece.h * 0.84 * grow * (1 + 0.22 * bp), baseAlpha * (1 + 0.45 * bp) * s.presence(t), colors.accentNumber, 0.5, 0.5, piece.rotation);
         }
       };
     },
 
-    /* A ring with a crosshair through the main word. */
+    /* A ring with a crosshair behind the main word, strictly clamped inside safeRect height. */
     crosshair(s, { colors }) {
+      const safe = safeOf();
       const piece = s.heroPiece;
-      const r = Math.max(piece.w, piece.h) * 0.6;
+      const r = Math.min(Math.max(piece.w, piece.h) * 0.46, safe.h * 0.35, safe.w * 0.35);
       const g = new PIXI.Graphics();
-      g.circle(0, 0, r).stroke({ color: 0xffffff, width: 1.5, alpha: 0.7 });
-      g.circle(0, 0, r * 1.07).stroke({ color: 0xffffff, width: 1, alpha: 0.3 });
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) g.moveTo(dx * r * 0.85, dy * r * 0.85).lineTo(dx * r * 1.35, dy * r * 1.35);
-      g.stroke({ color: 0xffffff, width: 1.5, alpha: 0.7 });
+      g.circle(0, 0, r).stroke({ color: 0xffffff, width: 1.1, alpha: 0.58 });
+      g.circle(0, 0, r * 1.07).stroke({ color: 0xffffff, width: 0.8, alpha: 0.24 });
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) g.moveTo(dx * r * 0.86, dy * r * 0.86).lineTo(dx * r * 1.24, dy * r * 1.24);
+      g.stroke({ color: 0xffffff, width: 1, alpha: 0.52 });
       g.tint = colors.accentNumber;
       s.back.addChild(g);
-      return guide(s, g, { turn: 0.5 });
+      return guide(s, g, { turn: 0.36, alpha: colors.daylight ? 0.22 : 0.28 });
     },
 
-    /* A square frame turned to a diamond around the main word. */
+    /* A diamond hairline frame around the main word, clamped so vertices never poke adjacent rows or clip. */
     diamondFrame(s, { colors }) {
+      const safe = safeOf();
       const piece = s.heroPiece;
-      const side = Math.max(piece.w, piece.h) * 0.92;
+      const side = Math.min(Math.max(piece.w, piece.h) * 0.68, safe.h * 0.48, safe.w * 0.48);
       const g = new PIXI.Graphics();
-      g.rect(-side / 2, -side / 2, side, side).stroke({ color: 0xffffff, width: 1.5, alpha: 0.6 });
-      g.rect(-side * 0.46, -side * 0.46, side * 0.92, side * 0.92).stroke({ color: 0xffffff, width: 1, alpha: 0.25 });
+      g.rect(-side / 2, -side / 2, side, side).stroke({ color: 0xffffff, width: 1.1, alpha: 0.52 });
+      g.rect(-side * 0.45, -side * 0.45, side * 0.9, side * 0.9).stroke({ color: 0xffffff, width: 0.8, alpha: 0.22 });
       const wrap = new PIXI.Container();
       g.rotation = Math.PI / 4;
       wrap.addChild(g);
       g.tint = colors.ink;
       s.back.addChild(wrap);
-      return guide(s, wrap, { turn: 0.3, alpha: 0.7 });
+      return guide(s, wrap, { turn: 0.22, alpha: colors.daylight ? 0.22 : 0.28 });
     },
 
-    /* Two arches, one over and one under the main word. */
+    /* Two delicate arches over and under the main word, clamped inside safeRect. */
     arches(s, { colors }) {
+      const safe = safeOf();
       const piece = s.heroPiece;
-      const r = Math.max(piece.w, piece.h) * 0.55;
-      const off = Math.min(piece.w, piece.h) * 0.62;
+      const r = Math.min(Math.max(piece.w, piece.h) * 0.45, safe.h * 0.32, safe.w * 0.35);
+      const off = Math.min(Math.min(piece.w, piece.h) * 0.56, safe.h * 0.16);
       const g = new PIXI.Graphics();
-      g.arc(0, -off, r, Math.PI, Math.PI * 2).stroke({ color: 0xffffff, width: 1.5, alpha: 0.6 });
-      g.arc(0, off, r, 0, Math.PI).stroke({ color: 0xffffff, width: 1.5, alpha: 0.6 });
-      g.arc(0, -off, r * 1.08, Math.PI * 1.1, Math.PI * 1.9).stroke({ color: 0xffffff, width: 1, alpha: 0.25 });
+      g.arc(0, -off, r, Math.PI * 1.08, Math.PI * 1.92).stroke({ color: 0xffffff, width: 1.1, alpha: 0.52 });
+      g.arc(0, off, r, Math.PI * 0.08, Math.PI * 0.92).stroke({ color: 0xffffff, width: 1.1, alpha: 0.52 });
+      g.arc(0, -off, r * 1.07, Math.PI * 1.16, Math.PI * 1.84).stroke({ color: 0xffffff, width: 0.8, alpha: 0.22 });
       g.tint = colors.ink;
       s.back.addChild(g);
-      return guide(s, g, { turn: 0.08, alpha: 0.65 });
+      return guide(s, g, { turn: 0.06, alpha: colors.daylight ? 0.22 : 0.28 });
     },
 
     underline(s, { colors }) {
       const piece = s.heroPiece;
       const bar = whiteSprite(s.front);
-      const glyphs = s.glyphs.filter((g) => g.g.piece === piece.index);
-      const first = Math.min(...glyphs.map((g) => g.timing.start));
-      const last = Math.max(...glyphs.map((g) => g.timing.end));
-      return (t) => {
-        const sung = easeOutCubic(progress(t, first, Math.max(0.3, last - first)));
-        const out = easeInCubic(progress(t, s.exitStart, 0.4));
-        poseBar(bar, piece.x - piece.w / 2, piece.y + piece.h * 0.52, piece.w * sung * (1 - out), Math.max(1.5, piece.size * 0.035), 0.85 * s.presence(t), colors.accentNumber, 0, 0.5, piece.rotation);
+      const first = piece.first;
+      const last = piece.last;
+      const thickness = clamp(piece.size * 0.022, 1, 2);
+      const baseAlpha = colors.daylight ? 0.46 : 0.58;
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
+        const sung = easeOutCubic(progress(t, first - 0.06, Math.max(0.28, last - first)));
+        const out = easeInCubic(progress(t, s.exitStart, 0.2));
+        const bokehFade = 1 - smoothstep(0.1, 0.42, t > s.shot.start ? (s.transBlur ?? 0) : 0);
+        const ext = piece.size * 0.24 * bp * sung;
+        const cos = Math.cos(piece.rotation);
+        const sin = Math.sin(piece.rotation);
+        const ux = piece.x - (piece.w / 2 + ext * 0.5) * cos - piece.h * 0.52 * sin;
+        const uy = piece.y - (piece.w / 2 + ext * 0.5) * sin + piece.h * 0.52 * cos;
+        poseBar(bar, ux, uy, (piece.w * sung + ext) * (1 - out), thickness, Math.min(0.92, baseAlpha * (1 + 0.45 * bp) * s.presence(t) * bokehFade), colors.accentNumber, 0, 0.5, piece.rotation);
       };
     },
 
-    frame(s, { colors }) {
+    frame(s, { colors, W }) {
       const piece = s.heroPiece;
+      // Semantic protection: if heroPiece shares its horizontal row with another word, never slice
+      // a vertical box edge through the middle of the sentence — gracefully use an underline instead.
+      const sharesRow = s.pieces.some((p) => p !== piece && Math.abs(p.y - piece.y) < Math.max(p.h, piece.h) * 0.62);
+      if (sharesRow) return DECOR.underline(s, { colors });
+
+      const safe = safeOf();
       const variant = Math.floor(hash01(hashString(s.shot.id), 41) * 3);
-      const pad = piece.size * 0.32;
-      const w = piece.w + pad * 2;
-      const h = piece.h + pad * 0.8;
+      const pad = Math.min(piece.size * 0.19, 20);
+      const maxHalfW = Math.max(
+        piece.w * 0.5 + 4,
+        Math.min(piece.x - (safe.left - W / 2) - 6, (safe.right - W / 2) - piece.x - 6),
+      );
+      const w = Math.min(piece.w + pad * 2, maxHalfW * 2);
+      const h = piece.h + pad * 0.72;
       const cos = Math.cos(piece.rotation);
       const sin = Math.sin(piece.rotation);
       const at = (dx, dy) => [piece.x + dx * cos - dy * sin, piece.y + dx * sin + dy * cos];
+      const baseAlpha = colors.daylight ? 0.22 : 0.28;
+
       if (variant === 0) {
-        // Corner brackets, growing out of each corner.
+        // 1px corner hairlines growing subtly from the four corners and extending cleanly on shutter beats.
         const bars = Array.from({ length: 8 }, () => whiteSprite(s.front));
         const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-        return (t) => {
-          const draw = easeOutExpo(progress(t, s.shot.show + 0.2, 0.7));
-          const arm = Math.min(w, h) * 0.3 * draw;
-          const a = 0.7 * s.presence(t);
+        return (t, _s, frame) => {
+          const bp = beatPulseOf(s, t, frame);
+          const draw = easeOutExpo(progress(t, s.shot.show + 0.18, 0.7));
+          const arm = Math.min(w, h) * 0.26 * draw * (1 + 0.34 * bp);
+          const a = baseAlpha * (1 + 0.52 * bp) * s.presence(t);
+          const tint = mixNumber(colors.ink, colors.accentNumber, clamp(bp * 0.65));
           corners.forEach(([sx, sy], c) => {
             const [x, y] = at((sx * w) / 2, (sy * h) / 2);
-            poseBar(bars[c * 2], x, y, arm, 1.2, a, colors.ink, sx < 0 ? 0 : 1, 0.5, piece.rotation);
-            poseBar(bars[c * 2 + 1], x, y, 1.2, arm, a, colors.ink, 0.5, sy < 0 ? 0 : 1, piece.rotation);
+            poseBar(bars[c * 2], x, y, arm, 1, a, tint, sx < 0 ? 0 : 1, 0.5, piece.rotation);
+            poseBar(bars[c * 2 + 1], x, y, 1, arm, a, tint, 0.5, sy < 0 ? 0 : 1, piece.rotation);
           });
         };
       }
-      // A box drawn edge by edge (solid) or in dashes.
-      const dashed = variant === 2;
+
+      if (variant === 2) {
+        // Editorial dual hairlines: two crisp 1px horizontal rules with beat-synced axial extension.
+        const topBar = whiteSprite(s.front);
+        const botBar = whiteSprite(s.front);
+        return (t, _s, frame) => {
+          const bp = beatPulseOf(s, t, frame);
+          const draw = easeOutExpo(progress(t, s.shot.show + 0.16, 0.75));
+          const span = Math.min(w, piece.w * 0.58 * draw * (1 + 0.32 * bp));
+          const a = baseAlpha * 0.95 * (1 + 0.52 * bp) * s.presence(t);
+          const tint = mixNumber(colors.ink, colors.accentNumber, clamp(bp * 0.65));
+          const [tx, ty] = at(0, -h / 2);
+          const [bx, by] = at(0, h / 2);
+          poseBar(topBar, tx, ty, span, 1, a, tint, 0.5, 0.5, piece.rotation);
+          poseBar(botBar, bx, by, span, 1, a, tint, 0.5, 0.5, piece.rotation);
+        };
+      }
+
+      // Sleek 1px editorial hairline box.
       const edges = [[-w / 2, -h / 2, w / 2, -h / 2], [w / 2, -h / 2, w / 2, h / 2], [w / 2, h / 2, -w / 2, h / 2], [-w / 2, h / 2, -w / 2, -h / 2]];
-      const dash = piece.size * 0.18;
-      const segments = [];
-      edges.forEach(([x0, y0, x1, y1], e) => {
-        const length = Math.hypot(x1 - x0, y1 - y0);
-        const count = dashed ? Math.max(1, Math.floor(length / (dash * 1.7))) : 1;
-        for (let k = 0; k < count; k += 1) {
-          const f0 = dashed ? k / count : 0;
-          const f1 = dashed ? f0 + (dash / length) : 1;
-          segments.push({ e, f0, f1, x0, y0, x1, y1, bar: whiteSprite(s.front) });
-        }
-      });
-      return (t) => {
-        const a = 0.6 * s.presence(t);
+      const segments = edges.map(([x0, y0, x1, y1], e) => ({ e, x0, y0, x1, y1, bar: whiteSprite(s.front) }));
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
+        const a = baseAlpha * 0.88 * (1 + 0.5 * bp) * s.presence(t);
+        const tint = mixNumber(colors.ink, colors.accentNumber, clamp(bp * 0.6));
         for (const seg of segments) {
-          const local = clamp(progress(t, s.shot.show + 0.15 + seg.e * 0.12, 0.35));
-          const reach = clamp((local - seg.f0) / Math.max(1e-3, seg.f1 - seg.f0));
-          const fx = seg.x0 + (seg.x1 - seg.x0) * seg.f0;
-          const fy = seg.y0 + (seg.y1 - seg.y0) * seg.f0;
-          const len = Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) * (seg.f1 - seg.f0) * reach;
+          const reach = clamp(progress(t, s.shot.show + 0.15 + seg.e * 0.11, 0.35));
+          const len = Math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) * reach;
           const angle = Math.atan2(seg.y1 - seg.y0, seg.x1 - seg.x0) + piece.rotation;
-          const [x, y] = at(fx, fy);
-          poseBar(seg.bar, x, y, len, 1.2, a, colors.ink, 0, 0.5, angle);
+          const [x, y] = at(seg.x0, seg.y0);
+          poseBar(seg.bar, x, y, len, 1, a, tint, 0, 0.5, angle);
         }
       };
     },
 
-    /* A manuscript margin: a rule down the page, a tick on it as each line arrives. */
-    margin(s, { colors }) {
-      const right = s.shot.mirror;
+    /* Manuscript margin rule (or duet dialogue side-ticks when two singers alternate on a page). */
+    margin(s, { colors, W }) {
+      const safe = safeOf();
       const size = s.pieces[0].size;
-      const edge = right ? Math.max(...s.pieces.map((p) => p.x + p.w / 2)) + size * 0.8 : Math.min(...s.pieces.map((p) => p.x - p.w / 2)) - size * 0.8;
-      const top = Math.min(...s.pieces.map((p) => p.y - p.h / 2)) - size * 0.2;
-      const bottom = Math.max(...s.pieces.map((p) => p.y + p.h / 2)) + size * 0.2;
+      if (s.hasDuetLines) {
+        const ticks = s.lineInfo.map((line) => ({ ...line, bar: whiteSprite(s.front) }));
+        return (t) => {
+          const a = s.presence(t);
+          for (const tick of ticks) {
+            if (!tick.singer) continue;
+            const rightSide = tick.singer === 2;
+            const edgeX = rightSide
+              ? Math.min(safe.right - W / 2 - 4, tick.maxX + size * 0.55)
+              : Math.max(safe.left - W / 2 + 4, tick.minX - size * 0.55);
+            const p = easeOutCubic(progress(t, tick.enterAt, 0.45));
+            const now = t < tick.pastAt ? 1 : 1 - 0.6 * smoothstep(tick.pastAt, tick.pastAt + 0.6, t);
+            poseBar(tick.bar, edgeX, tick.y, size * 0.36 * p, 1, 0.36 * a * now, rightSide ? (colors.secondaryNumber ?? colors.accentNumber) : colors.accentNumber, rightSide ? 0 : 1, 0.5);
+          }
+        };
+      }
+      const right = s.shot.mirror;
+      const rawEdge = right
+        ? Math.max(...s.pieces.map((p) => p.x + p.w / 2)) + size * 0.72
+        : Math.min(...s.pieces.map((p) => p.x - p.w / 2)) - size * 0.72;
+      const edge = clamp(rawEdge, safe.left - W / 2 + 6, safe.right - W / 2 - 6);
+      const top = Math.min(...s.pieces.map((p) => p.y - p.h / 2)) - size * 0.18;
+      const bottom = Math.max(...s.pieces.map((p) => p.y + p.h / 2)) + size * 0.18;
       const rule = whiteSprite(s.front);
       const ticks = s.lineInfo.map((line) => ({ ...line, bar: whiteSprite(s.front) }));
       return (t) => {
         const a = s.presence(t);
-        poseBar(rule, edge, top, 1, (bottom - top) * easeOutExpo(progress(t, s.shot.show, 1.8)), 0.3 * a, colors.ink, 0.5, 0);
+        poseBar(rule, edge, top, 1, (bottom - top) * easeOutExpo(progress(t, s.shot.show, 1.8)), 0.24 * a, colors.ink, 0.5, 0);
         for (const tick of ticks) {
           const p = easeOutCubic(progress(t, tick.enterAt, 0.5));
           const now = t < tick.pastAt ? 1 : 1 - 0.6 * smoothstep(tick.pastAt, tick.pastAt + 0.6, t);
-          poseBar(tick.bar, edge, tick.y, size * 0.45 * p, 1.3, 0.75 * a * now, colors.accentNumber, right ? 0 : 1, 0.5);
+          poseBar(tick.bar, edge, tick.y, size * 0.4 * p, 1.1, 0.58 * a * now, colors.accentNumber, right ? 0 : 1, 0.5);
         }
       };
     },
@@ -352,9 +485,69 @@ export const createShots = (env) => {
       const right = s.shot.mirror;
       const x = right ? piece.x + piece.w / 2 + piece.size * 0.7 : piece.x - piece.w / 2 - piece.size * 0.7;
       const bar = whiteSprite(s.front);
-      return (t) => {
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
         const draw = easeOutExpo(progress(t, s.shot.show, 1.2));
-        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.46 * draw, 0.35 * s.presence(t), colors.ink, 0.5, 1);
+        poseBar(bar, x, piece.y + piece.size * 0.7, 1, H * 0.46 * draw * (1 + 0.14 * bp), 0.35 * (1 + 0.45 * bp) * s.presence(t), colors.ink, 0.5, 1);
+      };
+    },
+
+    /* Montage Shutter (Engine B v2) peripheral 1px champagne-gold beat caliper rails: strictly in outer safe margins. */
+    shutterRail(s, { colors, W, H }) {
+      const safe = safeOf();
+      const b = s.bounds ?? { top: -80, bottom: 80 };
+      const isWorld = s.shot.layout === 'world';
+      const leftX = safe.left - W / 2 + 8;
+      const rightX = safe.right - W / 2 - 8;
+      const topY = isWorld
+        ? safe.top - H / 2 + 10
+        : clamp(Math.min(safe.top - H / 2 + 6, b.top - 22), -H / 2 + 22, H / 2 - 28);
+      const botY = isWorld
+        ? safe.bottom - H / 2 - 10
+        : clamp(Math.max(safe.bottom - H / 2 - 6, b.bottom + 22), -H / 2 + 28, H / 2 - 22);
+      const baseSpan = clamp(safe.w * 0.088, 56, 96);
+      const topRail = whiteSprite(s.back);
+      const topSub = whiteSprite(s.back);
+      const topTick = whiteSprite(s.back);
+      const topNode = whiteSprite(s.back);
+      const botRail = whiteSprite(s.back);
+      const botSub = whiteSprite(s.back);
+      const botTick = whiteSprite(s.back);
+      const botNode = whiteSprite(s.back);
+      const baseAlpha = colors.daylight ? 0.25 : 0.29;
+      const restTint = mixNumber(colors.ink, colors.accentNumber, 0.45);
+      const warmPeak = colors.daylight
+        ? colors.accentNumber
+        : mixNumber(colors.accentNumber, colors.hot ?? 0xfff2da, 0.2);
+      return (t, _s, frame) => {
+        const bp = beatPulseOf(s, t, frame);
+        const pres = s.presence(t);
+        const enter = easeShutter(progress(t, s.shot.show + 0.04, 0.32));
+        const span = baseSpan * enter * (1 + 1.05 * bp);
+        const subSpan = baseSpan * 0.46 * enter * (1 + 0.65 * bp);
+        const a = Math.min(0.94, baseAlpha * (1 + 1.72 * bp) * pres);
+        const tint = mixNumber(restTint, warmPeak, clamp(bp * 1.15));
+        const subTint = mixNumber(colors.ink, warmPeak, clamp(bp * 0.72));
+        const inv = isWorld ? 1 / Math.max(0.5, s.root.scale.x) : 1;
+        const ox = isWorld ? (W / 2 - s.root.position.x) * inv : 0;
+        const oy = isWorld ? (H / 2 - s.root.position.y) * inv : 0;
+        const lx = ox + leftX * inv;
+        const rx = ox + rightX * inv;
+        const ty = oy + topY * inv;
+        const by = oy + botY * inv;
+        const sp = span * inv;
+        const ssp = subSpan * inv;
+        const h1 = 1.3 * inv;
+        const tickH = 7 * inv;
+        const nodeS = (3.2 + 1.8 * bp) * inv;
+        poseBar(topRail, lx, ty, sp, h1, a, tint, 0, 0.5);
+        poseBar(topSub, lx, ty + 4.5 * inv, ssp, 0.95 * inv, a * (0.58 + 0.2 * bp), subTint, 0, 0.5);
+        poseBar(topTick, lx, ty, h1, tickH, Math.min(0.98, a * 1.14), tint, 0.5, 0.5);
+        poseBar(topNode, lx + sp, ty, nodeS, nodeS, Math.min(1, a * (0.9 + 0.55 * bp)), warmPeak, 0.5, 0.5, Math.PI / 4);
+        poseBar(botRail, rx, by, sp, h1, a, tint, 1, 0.5);
+        poseBar(botSub, rx, by - 4.5 * inv, ssp, 0.95 * inv, a * (0.58 + 0.2 * bp), subTint, 1, 0.5);
+        poseBar(botTick, rx, by, h1, tickH, Math.min(0.98, a * 1.14), tint, 0.5, 0.5);
+        poseBar(botNode, rx - sp, by, nodeS, nodeS, Math.min(1, a * (0.9 + 0.55 * bp)), warmPeak, 0.5, 0.5, Math.PI / 4);
       };
     },
 
@@ -373,12 +566,320 @@ export const createShots = (env) => {
         sprite.alpha = (colors.daylight ? 0.12 : 0.22) * bump(p);
       };
     },
+
+    /* Gene 1 (Hanabi): restrained editorial 35mm film-perforation & pastel collage rule in outer safe margin. */
+    hanabiStrip(s, { colors, W, H }) {
+      const safe = safeOf();
+      const side = s.shot.mirror ? 1 : -1;
+      const stripX = side < 0 ? (safe.left - W / 2 + 10) : (safe.right - W / 2 - 10);
+      const spanH = Math.min(safe.h * 0.54, 260);
+      const rail = whiteSprite(s.back);
+      const accentBar = whiteSprite(s.back);
+      const holes = Array.from({ length: 7 }, () => whiteSprite(s.back));
+      const tintA = colors.particle(s.shot.paragraph);
+      const tintB = colors.particle(s.shot.paragraph + 1);
+      const baseA = colors.daylight ? 0.22 : 0.28;
+      return (t) => {
+        const pres = s.presence(t);
+        const grow = easeOutExpo(progress(t, s.shot.show + 0.05, 0.55));
+        poseBar(rail, stripX, 0, 1.2, spanH * grow, baseA * pres, tintA);
+        poseBar(accentBar, stripX + side * -5, -spanH * 0.18, 1.8, spanH * 0.36 * grow, baseA * 1.15 * pres, tintB);
+        holes.forEach((hole, idx) => {
+          const hy = ((idx - 3) / 3.4) * (spanH * 0.44);
+          const appear = smoothstep(s.shot.show + 0.06 + idx * 0.035, s.shot.show + 0.28 + idx * 0.035, t);
+          poseBar(hole, stripX + side * 4.5, hy, 3.6, 2.2, baseA * 0.92 * pres * appear, colors.accentNumber);
+        });
+      };
+    },
+
+    /* Gene 2 (Lumiere): delicate 4-ray cross-star flare + outward-curving geometric arc strictly outside text bounds. */
+    lumiereStar(s, { colors, W, H }) {
+      const safe = safeOf();
+      const b = s.bounds ?? { left: -120, right: 120, top: -60, bottom: 60 };
+      const side = s.shot.mirror ? -1 : 1;
+      const sx = clamp(
+        side > 0 ? Math.min(b.right + 68, safe.right - W / 2 - 22) : Math.max(b.left - 68, safe.left - W / 2 + 22),
+        safe.left - W / 2 + 22,
+        safe.right - W / 2 - 22,
+      );
+      const sy = clamp(b.top - 34, safe.top - H / 2 + 22, safe.bottom - H / 2 - 24);
+      const arcR = clamp(Math.min(safe.w, safe.h) * 0.095, 28, 52);
+      const arc = new PIXI.Graphics();
+      arc.arc(0, 0, arcR, side > 0 ? -Math.PI * 0.68 : Math.PI * 0.92, side > 0 ? Math.PI * 0.08 : Math.PI * 1.68)
+        .stroke({ color: 0xffffff, width: 1, alpha: 0.42 });
+      arc.tint = colors.accentNumber;
+      arc.position.set(sx, sy);
+      s.back.addChild(arc);
+      const hRay = whiteSprite(s.front);
+      const vRay = whiteSprite(s.front);
+      const d1 = whiteSprite(s.front);
+      const d2 = whiteSprite(s.front);
+      const halo = centered(s.back, env.radial);
+      halo.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
+      halo.tint = colors.glow ?? colors.accentNumber;
+      const starTint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, 0xffffff, 0.55);
+      return (t) => {
+        const pres = s.presence(t);
+        const grow = smootherstep(progress(t, s.shot.show + 0.08, 0.85));
+        const twinkle = 0.78 + 0.22 * Math.sin(t * 2.6 + s.shot.paragraph * 1.7);
+        const a = (colors.daylight ? 0.34 : 0.56) * pres * grow * twinkle;
+        arc.alpha = pres * grow * (colors.daylight ? 0.38 : 0.52);
+        arc.visible = arc.alpha > 0.003;
+        arc.scale.set(0.86 + 0.14 * grow);
+        const span = (28 + 14 * grow) * twinkle;
+        poseBar(hRay, sx, sy, span, 1.15, a, starTint, 0.5, 0.5, 0);
+        poseBar(vRay, sx, sy, 1.15, span * 0.92, a, starTint, 0.5, 0.5, 0);
+        poseBar(d1, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, Math.PI / 4);
+        poseBar(d2, sx, sy, span * 0.42, 0.9, a * 0.62, starTint, 0.5, 0.5, -Math.PI / 4);
+        halo.visible = a > 0.01;
+        if (halo.visible) {
+          halo.position.set(sx, sy);
+          halo.width = span * 2.1;
+          halo.height = span * 2.1;
+          halo.alpha = a * (colors.daylight ? 0.18 : 0.3);
+        }
+      };
+    },
+
+    /* Gene 3 (Metaphor): minimalist scientific/celestial/lattice draft figures anchored in open negative space (>= 44px gap). */
+    metaphorFigure(s, { colors, W, H }) {
+      const safe = safeOf();
+      const isWorld = s.shot.layout === 'world';
+      const b = s.bounds ?? { left: -140, right: 140, top: -70, bottom: 70 };
+      const kind = s.shot.metaphor?.figure ?? 'orbit';
+      const baseRadius = clamp(Math.min(safe.w, safe.h) * 0.175, 62, 102);
+      const placedAnchor = resolveMetaphorFigureAnchor({
+        bounds: b,
+        safe,
+        radius: baseRadius,
+        mirror: s.shot.mirror,
+        isWorld,
+        W,
+        H,
+        minGap: 44,
+      });
+      const { anchorX, anchorY, radius } = placedAnchor;
+      const strokeTint = colors.daylight
+        ? mixNumber(colors.ink, colors.accentNumber, 0.3)
+        : mixNumber(0xeef3fc, colors.accentNumber, 0.34);
+      const strokes = [];
+      const addStroke = (drawFn, accent = false) => {
+        const g = new PIXI.Graphics();
+        drawFn(g);
+        g.tint = accent ? mixNumber(strokeTint, colors.accentNumber, 0.42) : strokeTint;
+        s.back.addChild(g);
+        const born = s.shot.show + 0.06 + Math.floor(strokes.length / 2) * 0.15;
+        strokes.push({ g, born });
+        return g;
+      };
+      let orbiter = null;
+      if (kind === 'orbit') {
+        addStroke((g) => g.circle(0, 0, 3.4).fill({ color: 0xffffff, alpha: 0.78 }), true);
+        [0.42, 0.72, 1.0].forEach((k, idx) => {
+          addStroke((g) => g.circle(0, 0, radius * k).stroke({ color: 0xffffff, width: 1.15, alpha: 0.48 - idx * 0.07 }));
+        });
+        addStroke((g) => g.moveTo(0, 0).lineTo(radius * 0.84, -radius * 0.54).stroke({ color: 0xffffff, width: 1.1, alpha: 0.52 }), true);
+        orbiter = addStroke((g) => g.circle(0, 0, 2.8).fill({ color: 0xffffff, alpha: 0.88 }), true);
+      } else if (kind === 'starmap') {
+        const pts = [[-0.78, 0.32], [-0.36, -0.24], [0.06, 0.14], [0.46, -0.44], [0.82, -0.12]];
+        pts.forEach(([px, py], idx) => {
+          addStroke((g) => {
+            g.circle(px * radius, py * radius, idx === 1 ? 3 : 2.2).fill({ color: 0xffffff, alpha: 0.78 });
+            if (idx > 0) {
+              g.moveTo(pts[idx - 1][0] * radius, pts[idx - 1][1] * radius)
+                .lineTo(px * radius, py * radius)
+                .stroke({ color: 0xffffff, width: 1.1, alpha: 0.48 });
+            }
+          }, idx === 1);
+        });
+        addStroke((g) => g.circle(pts[1][0] * radius, pts[1][1] * radius, 9.5).stroke({ color: 0xffffff, width: 1.1, alpha: 0.55 }), true);
+        addStroke((g) => g.arc(0, 0, radius * 1.02, 0.45, 1.42).stroke({ color: 0xffffff, width: 1.05, alpha: 0.42 }));
+      } else if (kind === 'lattice') {
+        const pitch = radius * 0.48;
+        const shear = pitch * 0.36;
+        for (let r = -1; r <= 1; r += 1) {
+          addStroke((g) => {
+            g.moveTo(-pitch + r * shear, r * pitch * 0.78).lineTo(pitch + r * shear, r * pitch * 0.78).stroke({ color: 0xffffff, width: 1.05, alpha: 0.44 });
+            for (let c = -1; c <= 1; c += 1) g.circle(c * pitch + r * shear, r * pitch * 0.78, 2.3).fill({ color: 0xffffff, alpha: 0.7 });
+          });
+        }
+        addStroke((g) => {
+          g.moveTo(-pitch, 0).lineTo(0, 0).lineTo(shear, -pitch * 0.78).stroke({ color: 0xffffff, width: 1.6, alpha: 0.62 });
+        }, true);
+      } else {
+        // Feynman one-loop propagator diagram: incoming/outgoing fermion legs + virtual fermion loop + sinusoidal photon waves + vertices.
+        addStroke((g) => {
+          g.moveTo(-radius * 0.88, -radius * 0.54).lineTo(-radius * 0.46, 0).lineTo(-radius * 0.88, radius * 0.54)
+            .stroke({ color: 0xffffff, width: 1.15, alpha: 0.54 });
+          g.circle(-radius * 0.46, 0, 2.4).fill({ color: 0xffffff, alpha: 0.82 });
+        });
+        addStroke((g) => {
+          g.moveTo(-radius * 0.46, 0);
+          for (let k = 1; k <= 10; k += 1) {
+            const u = k / 10;
+            g.lineTo(lerp(-radius * 0.46, -radius * 0.18, u), Math.sin(u * Math.PI * 3) * radius * 0.1);
+          }
+          g.moveTo(radius * 0.18, 0);
+          for (let k = 1; k <= 10; k += 1) {
+            const u = k / 10;
+            g.lineTo(lerp(radius * 0.18, radius * 0.46, u), Math.sin(u * Math.PI * 3) * radius * 0.1);
+          }
+          g.stroke({ color: 0xffffff, width: 1.15, alpha: 0.62 });
+          g.circle(0, 0, radius * 0.18).stroke({ color: 0xffffff, width: 1.15, alpha: 0.58 });
+        }, true);
+        addStroke((g) => {
+          g.moveTo(radius * 0.88, -radius * 0.54).lineTo(radius * 0.46, 0).lineTo(radius * 0.88, radius * 0.54)
+            .stroke({ color: 0xffffff, width: 1.15, alpha: 0.54 });
+          g.circle(radius * 0.46, 0, 2.4).fill({ color: 0xffffff, alpha: 0.82 });
+        });
+      }
+      const baseA = colors.daylight ? 0.56 : 0.64;
+      return (t) => {
+        const pres = s.presence(t);
+        const inv = isWorld ? 1 / Math.max(0.45, s.root.scale.x) : 1;
+        const ox = isWorld ? (W / 2 - s.root.position.x) * inv : 0;
+        const oy = isWorld ? (H / 2 - s.root.position.y) * inv : 0;
+        const cx = ox + anchorX * inv;
+        const cy = oy + anchorY * inv;
+        for (const item of strokes) {
+          const a = baseA * pres * smoothstep(item.born, item.born + 0.16, t);
+          item.g.visible = a > 0.004;
+          if (!item.g.visible) continue;
+          item.g.alpha = a;
+          item.g.scale.set(inv);
+          if (item.g === orbiter) {
+            const ang = t * 0.55 + s.shot.paragraph;
+            item.g.position.set(cx + Math.cos(ang) * radius * 0.72 * inv, cy + Math.sin(ang) * radius * 0.72 * inv);
+          } else {
+            item.g.position.set(cx, cy);
+          }
+        }
+      };
+    },
+
+    /* Gene 4 (Diorama 2.5D): perspective architectural depth portal with inverse Z-parallax against camera movement. */
+    dioramaPortal(s, { colors, W, H }) {
+      const safe = safeOf();
+      const move = s.shot.diorama?.move ?? 'orbit';
+      const pw = Math.min(safe.w * 0.86, (s.bounds?.w ?? safe.w * 0.5) + 216);
+      const ph = Math.min(safe.h * 0.78, (s.bounds?.h ?? safe.h * 0.36) + 174);
+      const g = new PIXI.Graphics();
+      if (move === 'orbit' || move === 'spiral') {
+        const r = Math.min(pw, ph) * 0.54;
+        g.ellipse(0, 0, r * 1.28, r * 0.62).stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
+        g.ellipse(0, 0, r * 1.04, r * 0.48).stroke({ color: 0xffffff, width: 0.85, alpha: 0.16 });
+      } else {
+        // Architectural corridor portal pillars & lintel arch with generous 3% corner clearance
+        g.moveTo(-pw / 2, ph * 0.48).lineTo(-pw / 2, -ph * 0.42).lineTo(-pw * 0.4, -ph * 0.5)
+          .moveTo(pw / 2, ph * 0.48).lineTo(pw / 2, -ph * 0.42).lineTo(pw * 0.4, -ph * 0.5)
+          .stroke({ color: 0xffffff, width: 1.15, alpha: 0.28 });
+        g.moveTo(-pw * 0.62, ph * 0.52).lineTo(-pw * 0.62, -ph * 0.46)
+          .moveTo(pw * 0.62, ph * 0.52).lineTo(pw * 0.62, -ph * 0.46)
+          .stroke({ color: 0xffffff, width: 0.85, alpha: 0.15 });
+      }
+      g.tint = mixNumber(colors.ink, colors.accentNumber, 0.32);
+      s.back.addChild(g);
+      return (t) => {
+        const pres = s.presence(t);
+        const grow = smootherstep(progress(t, s.shot.show, 0.72));
+        g.alpha = pres * grow * (colors.daylight ? 0.55 : 0.72);
+        g.visible = g.alpha > 0.004;
+        if (!g.visible) return;
+        // True 2.5D inverse depth parallax: background portal sits deeper in Z than text plane!
+        const camDx = s.root.position.x - W / 2;
+        const camDy = s.root.position.y - H / 2;
+        const invScale = 1 / Math.max(0.45, s.root.scale.x);
+        g.position.set(-camDx * 0.34 * invScale, -camDy * 0.28 * invScale);
+        g.scale.set(0.84 + 0.16 * grow * clamp(0.88 + (s.root.scale.x - 1) * -0.22, 0.68, 1.24));
+      };
+    },
+
+    /* Gene 5 (Nebbia): in-place physical rain-window warm breath condensation cloud blooming over the outgoing line's original center. */
+    nebbiaBreath(s, { colors, W, H }) {
+      if (s.shot.transOut !== 'warmBreathOut') return null;
+      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78 };
+      const b = s.bounds ?? { left: -140, right: 140, top: -48, bottom: 48, w: 280, h: 96 };
+      const cx = ((b.left ?? -120) + (b.right ?? 120)) * 0.5;
+      const cy = ((b.top ?? -45) + (b.bottom ?? 45)) * 0.5;
+      // Mounted on env.layers.text immediately above s.root (and below later incoming shots) so the warm breath cloud
+      // envelops the stationary outgoing line and lingers softly as the new paragraph emerges crystal-clear above it.
+      const breathRoot = new PIXI.Container();
+      breathRoot.visible = false;
+      s.breathRoot = breathRoot;
+      s.disposables.push({ destroy: () => breathRoot.destroy({ children: true }) });
+
+      const veilTint = colors.daylight
+        ? mixNumber(0xffffff, colors.ink, 0.04)
+        : mixNumber(0xdce8fb, colors.glow ?? 0xffffff, 0.36);
+      const coreTint = colors.daylight ? 0xffffff : 0xf3f8ff;
+      const veil = centered(breathRoot, env.radial);
+      veil.blendMode = 'normal';
+      veil.tint = veilTint;
+      const puffs = [
+        { ox: -0.34, oy: -0.09, sx: 0.7, sy: 0.74, delay: 0.04, core: false },
+        { ox: -0.14, oy: 0.08, sx: 0.78, sy: 0.84, delay: 0.01, core: true },
+        { ox: 0.03, oy: -0.04, sx: 0.88, sy: 0.92, delay: 0, core: true },
+        { ox: 0.21, oy: 0.06, sx: 0.76, sy: 0.8, delay: 0.03, core: false },
+        { ox: 0.35, oy: -0.07, sx: 0.64, sy: 0.7, delay: 0.06, core: false },
+      ].map((cfg) => {
+        const sp = centered(breathRoot, env.radial);
+        sp.blendMode = 'normal';
+        sp.tint = cfg.core ? coreTint : veilTint;
+        return { ...cfg, sp };
+      });
+      const t0 = s.shot.outAt ?? s.shot.exitStart;
+      const leadSec = nb.leadSec ?? 0.08;
+      const spreadDur = nb.spreadDur ?? 0.5;
+      const holdDur = nb.holdDur ?? 0.18;
+      const clearDur = nb.clearDur ?? 0.78;
+      const totalSpan = spreadDur + holdDur + clearDur;
+      return (t) => {
+        const since = t - (t0 - leadSec);
+        if (since <= 0 || since >= totalSpan) {
+          breathRoot.visible = false;
+          return;
+        }
+        const spread = smootherstep(clamp(since / spreadDur));
+        const fade = 1 - smootherstep(clamp((since - spreadDur - holdDur) / clearDur));
+        const peak = (colors.daylight ? 0.41 : 0.34) * spread * fade;
+        if (peak <= 0.004) {
+          breathRoot.visible = false;
+          return;
+        }
+        breathRoot.visible = true;
+        const screenCx = W / 2 + cx;
+        const screenCy = H / 2 + cy;
+        const cloudW = Math.max(320, (b.w ?? 280) * 1.56);
+        const cloudH = Math.max(176, (b.h ?? 96) * 2.18);
+        veil.position.set(screenCx, screenCy - 4 * spread);
+        veil.width = cloudW * (0.94 + 0.36 * spread);
+        veil.height = cloudH * (0.94 + 0.36 * spread);
+        veil.alpha = peak * 0.72;
+        for (const p of puffs) {
+          const local = smootherstep(clamp((since - p.delay) / Math.max(0.24, spreadDur * 0.88)));
+          p.sp.visible = peak * local > 0.004;
+          if (!p.sp.visible) continue;
+          p.sp.position.set(
+            screenCx + p.ox * cloudW * (0.62 + 0.38 * local),
+            screenCy + p.oy * cloudH * (0.6 + 0.4 * local) - 6 * local,
+          );
+          p.sp.width = cloudW * p.sx * (0.68 + 0.44 * local);
+          p.sp.height = cloudH * p.sy * (0.72 + 0.44 * local);
+          p.sp.alpha = peak * local * (p.core ? 0.76 : 0.58);
+        }
+      };
+    },
   };
 
   // ---------------------------------------------------------------- atlases
 
-  /** When a shot is gone for good: its exit plus the longest possible stagger. */
-  const endOf = (shot) => shot.exitStart + (EXIT[shot.exit]?.dur ?? 1) + 0.45;
+  /** When a shot is gone for good: its single-origin container exit (plus warmBreath clearing tail) or final solo fade. */
+  const endOf = (shot) => {
+    const t0 = shot.outAt ?? shot.exitStart;
+    if (shot.transOut === 'warmBreathOut') return t0 + 1.55;
+    if (CONTAINER_OWNED_OUTS.has(shot.transOut)) return t0 + (OUT_DURATION_BY_KIND[shot.transOut] ?? 0.56) + 0.25;
+    return shot.exitStart + (EXIT[shot.exit]?.dur ?? 1) + 0.45;
+  };
 
   /* Glyph atlases by font, size and characters: a returning chorus reuses its glyphs. */
   const atlases = new Map();
@@ -434,9 +935,12 @@ export const createShots = (env) => {
   /* Builds a shot step by step (a generator): the scheduler runs a few milliseconds of it per frame.
    * `job` collects what to clean up if the build is abandoned half way. */
   const buildShotSteps = function* (shot, shotIndexInParagraph, job) {
-    const { W, H, fs, dpr } = env.metrics();
+    const metrics = env.metrics();
+    const { W, H, fs, dpr } = metrics;
     const colors = env.colors();
-    const pools = TEMPERAMENTS[shot.temperament] ?? TEMPERAMENTS.lyrical;
+    const isShutter = isShutterShot(shot);
+    const isSilk = isSilkShot(shot);
+    const pools = poolsFor({ temperament: shot.temperament, fastEngine: shot.fastEngine, calm: shot.calm });
     const lines = (shot.items ?? [shot.item]).map((index) => {
       const item = analysis.items[index];
       const chars = Array.from(String(item.line.fullText ?? ''));
@@ -454,18 +958,34 @@ export const createShots = (env) => {
       mark?.push([name, performance.now()]);
       job.label = `after ${name}`;
     };
-    // A sad song keeps the regular weight; a loud passage sets its words bold.
-    const bold = !shot.calm && (shot.temperament === 'punchy' || (shot.temperament === 'dramatic' && shot.layout !== 'vertical'));
-    const weight = bold ? Math.max(fonts().weight, 700) : fonts().weight;
-    // Vertical columns are set in the book face (Song), as a scroll would be.
+    // Calm songs keep airy regular weight; dramatic/punchy lift to semi-bold/bold.
+    const weight = shot.calm
+      ? fonts().weight
+      : shot.temperament === 'punchy'
+        ? Math.max(fonts().weight, 700)
+        : shot.temperament === 'dramatic' && shot.layout !== 'vertical'
+          ? Math.max(fonts().weight, 600)
+          : fonts().weight;
     const family = shot.layout === 'vertical' ? fonts().display : fonts().family;
     const font = (size) => `${weight} ${Math.max(1, size).toFixed(2)}px ${family}`;
-    const { glyphs: placed, pieces } = layoutShot({ lines, layout: shot.layout, m: { W, H, fs }, font, keyword: shot.keyword, variant: shot.variant, mirror: shot.mirror, calm: shot.calm });
+    const { glyphs: placed, pieces, rubies: placedRubies = [], bounds } = layoutShot({
+      lines,
+      layout: shot.layout,
+      m: metrics,
+      font,
+      keyword: shot.keyword,
+      variant: shot.variant,
+      mirror: shot.mirror,
+      calm: shot.calm,
+    });
 
     lap('layout');
     yield;
     const root = new PIXI.Container();
     job.root = root;
+    // Strict layer hierarchy: backlightLayer sits strictly below back, shadowLayer, glowLayer, rgbLayer,
+    // sharpLayer and front so Engine A's anamorphicSweep never washes over sharp glyph counters.
+    const backlightLayer = new PIXI.Container();
     const back = new PIXI.Container();
     const shadowLayer = new PIXI.Container();
     const glowLayer = new PIXI.Container();
@@ -475,48 +995,151 @@ export const createShots = (env) => {
     const softBlend = colors.daylight || colors.transparent;
     glowLayer.blendMode = softBlend ? 'normal' : 'add';
     rgbLayer.blendMode = softBlend ? 'normal' : 'add';
-    root.addChild(back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
-    // Set type (凝彩) carries a print shadow; transparent OBS surfaces also shadow text for legibility.
-    const shadowed = shot.layout === 'type' || colors.transparent;
+    root.addChild(backlightLayer, back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front);
+    const shadowed = shot.layout === 'type' || colors.transparent || (isSilk && !colors.daylight);
 
-    // Two glyph sheets: the large words drawn at their own size (sharp even at 340 px), the rest at
-    // theirs, so a word shot's few huge characters do not make every small one a huge texture.
+    // Two glyph sheets: large hero glyphs at full size, smaller support glyphs on a compact sheet.
     const largest = Math.max(fs, ...placed.map((g) => g.size));
     const bigCut = largest * 0.6;
     const bigSize = Math.min(340, largest);
     const smallSize = Math.min(200, Math.max(fs * 0.5, ...placed.filter((g) => g.size <= bigCut).map((g) => g.size)));
-    const extra = shot.enter === 'scramble' ? SCRAMBLE : [];
     const bigChars = placed.filter((g) => g.size > bigCut).map((g) => g.char);
     const smallChars = placed.filter((g) => g.size <= bigCut).map((g) => g.char);
     const disposables = [];
     job.disposables = disposables;
-    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars.concat(extra), font, bigSize, dpr) : null;
+    const bigAtlas = bigChars.length ? yield* acquireAtlas(bigChars, font, bigSize, dpr) : null;
     if (bigAtlas) disposables.push({ destroy: () => releaseAtlas(bigAtlas) });
-    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars.concat(extra), font, smallSize, dpr) : null;
+    const smallAtlas = smallChars.length ? yield* acquireAtlas(smallChars, font, smallSize, dpr) : null;
     if (smallAtlas) disposables.push({ destroy: () => releaseAtlas(smallAtlas) });
     lap('atlas');
 
-    // Each line comes in on its own time (a page holds several): its order, stagger and lead.
+    // Pre-compute raw character timings, piece spans, and whole-word Latin metadata so Latin words
+    // enter, breathe, tilt, and leave as cohesive typographic units (never tearing words into fragments).
+    const rawTimings = placed.map((g) => {
+      const line = lines[g.line];
+      return line.timings[g.ci] ?? { start: line.item.start, end: line.item.end, emptyBeat: 0, wordIndex: 0 };
+    });
+    for (const piece of pieces) {
+      const own = piece.glyphs.map((idx) => rawTimings[idx]);
+      piece.first = own.length ? Math.min(...own.map((tm) => tm.start)) : shot.start;
+      piece.last = own.length ? Math.max(...own.map((tm) => tm.end)) : shot.sungEnd;
+    }
+
+    const timingClass = shot.timingClass ?? 'normal';
+    const timeScale = timingClass === 'micro' ? 0.55 : timingClass === 'short' ? 0.78 : 1;
+    const staggerScale = timingClass === 'micro' ? 0 : timingClass === 'short' ? 0.5 : 1;
+    const enterDuration = isShutter
+      ? clamp((ENTER[shot.enter]?.dur ?? 0.34) * timeScale, 0.18, 0.38)
+      : Math.max(0.48, (ENTER[shot.enter]?.dur ?? 0.78) * timeScale);
+    const revealDuration = revealDurationFor(shot, enterDuration, timeScale);
+    const isPage = PAGES.includes(shot.layout);
+
     const byLine = lines.map(() => []);
     placed.forEach((g, i) => byLine[g.line].push(i));
-    const lineShow = lines.map(({ item }) => Math.max(shot.show, item.start - pools.lead));
+    // Sort strictly by true character index `ci` so out-of-order piece insertion (hero/drop/scatter)
+    // never makes trailing support phrases emerge ahead of the opening/hero words.
+    for (const list of byLine) list.sort((a, b) => placed[a].ci - placed[b].ci);
+    const lineShow = lines.map(({ item }, li) => (
+      isPage
+        ? Math.max(shot.show + li * 0.16, item.start - Math.max(pools.lead, 0.82))
+        : Math.min(Math.max(shot.show, item.start - pools.lead), shot.show + li * 0.24)
+    ));
     const rankOf = new Array(placed.length).fill(0);
     const staggerOf = lines.map((line, li) => {
-      const order = ranks(shot.order, byLine[li].length, hashString(shot.id) + li);
+      const order = ranks('forward', byLine[li].length, hashString(shot.id) + li);
       byLine[li].forEach((index, k) => {
         rankOf[index] = order[k];
       });
-      return fitStagger(shot.enter, Math.max(0, ...order), pools.stagger, line.item.start - lineShow[li] + 0.35).stagger;
+      const maxRank = Math.max(0, ...order);
+      const windowSec = isShutter
+        ? Math.max(0.05, line.item.start - lineShow[li] - 0.02)
+        : Math.max(enterDuration + 0.14, line.item.start - lineShow[li] + 0.32);
+      const fitted = fitStagger(shot.enter, maxRank, pools.stagger * staggerScale, windowSec).stagger;
+      // Tight reading-order mist wave: on high-speed axial `opticalSnapIn`, hold near-simultaneous 16ms
+      // line cohesion so left/right sub-phrases never tear in brightness or kerning mid-snap.
+      const maxSpread = shot.transIn === 'opticalSnapIn'
+        ? 0.016
+        : (isShutter ? 0.065 : (shot.calm || shot.temperament === 'gentle') ? 0.13 : 0.09);
+      return maxRank > 0 ? Math.min(fitted, maxSpread / maxRank) : 0;
     });
-    const enterDuration = ENTER[shot.enter]?.dur ?? 0.6;
-    // On a page, a line steps back once the next one starts.
-    const pastAt = lines.map((_, li) => (li < lines.length - 1 ? lines[li + 1].item.start - 0.15 : Infinity));
-    const exitRank = lines.length > 1 ? placed.map((_, i) => i) : rankOf;
+
+    // Build shared whole-word metadata for contiguous Latin words (`g.wordGroup`).
+    const wordGroups = new Map();
+    placed.forEach((g, i) => {
+      if (!g.wordGroup) return;
+      let wg = wordGroups.get(g.wordGroup);
+      if (!wg) {
+        const seedKey = hashString(`${shot.id}:${g.wordGroup}`);
+        wg = {
+          indices: [],
+          first: Infinity,
+          last: -Infinity,
+          emptyBeat: 0,
+          minX: Infinity,
+          maxX: -Infinity,
+          sumY: 0,
+          rank: rankOf[i],
+          id: seedKey | 0,
+          r1: hash01(seedKey, 11, 1),
+          r2: hash01(seedKey, 11, 2),
+          r3: hash01(seedKey, 11, 3),
+        };
+        wordGroups.set(g.wordGroup, wg);
+      }
+      wg.indices.push(i);
+      const tm = rawTimings[i];
+      wg.first = Math.min(wg.first, tm.start);
+      wg.last = Math.max(wg.last, tm.end);
+      wg.emptyBeat = Math.max(wg.emptyBeat, tm.emptyBeat ?? 0);
+      wg.minX = Math.min(wg.minX, g.x - g.size * 0.25);
+      wg.maxX = Math.max(wg.maxX, g.x + g.size * 0.25);
+      wg.sumY += g.y;
+      wg.rank = Math.min(wg.rank, rankOf[i]);
+    });
+    for (const wg of wordGroups.values()) {
+      wg.x = (wg.minX + wg.maxX) * 0.5;
+      wg.y = wg.sumY / Math.max(1, wg.indices.length);
+    }
+
+    // Every multi-line shot recedes completed earlier lines once the next line starts singing.
+    const isWorldLayout = shot.layout === 'world';
+    const pastAt = lines.map((line, li) => (
+      li < lines.length - 1
+        ? (isWorldLayout && isShutter
+          ? Math.max(line.item.end + 0.04, lines[li + 1].item.start - 0.46)
+          : lines[li + 1].item.start - 0.1)
+        : Infinity
+    ));
+    const containerOwnedExit = CONTAINER_OWNED_OUTS.has(shot.transOut);
+    const centerExitOrder = containerOwnedExit ? null : ranks('center', placed.length, 0);
+    const exitRank = containerOwnedExit
+      ? placed.map(() => 0)
+      : placed.map((g, i) => (g.wordGroup ? centerExitOrder[wordGroups.get(g.wordGroup).indices[0]] : centerExitOrder[i]));
     const maxExitRank = Math.max(0, ...exitRank);
     const exitSpec = EXIT[shot.exit] ?? EXIT.dissolve;
-    const exitStagger = Math.min(0.035, 0.4 / Math.max(1, maxExitRank));
-    const useRgb = shot.enter === 'glitch' || shot.enter === 'scramble';
-    const useGhost = shot.enter === 'slide' || shot.enter === 'stretch' || shot.exit === 'slide';
+    const exitDur = containerOwnedExit
+      ? (OUT_DURATION_BY_KIND[shot.transOut] ?? 0.48)
+      : exitSpec.dur * (timingClass === 'micro' ? 0.48 : timingClass === 'short' ? 0.72 : 1);
+    const exitStagger = containerOwnedExit ? 0 : Math.min(0.008, 0.12 / Math.max(1, maxExitRank)) * staggerScale;
+    const useRgb = false;
+    const useGhost = false;
+    let anamorphicSweep = null;
+    if (isSilk) {
+      const halo = centered(backlightLayer, env.radial);
+      const core = centered(backlightLayer, env.radial);
+      halo.blendMode = softBlend ? 'normal' : 'add';
+      core.blendMode = softBlend ? 'normal' : 'add';
+      // Warm cinema amber-gold ribbon strictly on backlightLayer (never near-white colors.hot).
+      halo.tint = colors.daylight ? colors.accentNumber : mixNumber(colors.warm, colors.accentNumber, 0.52);
+      core.tint = colors.daylight ? colors.accentNumber : mixNumber(colors.accentNumber, colors.warm, 0.36);
+      halo.visible = false;
+      core.visible = false;
+      anamorphicSweep = { halo, core };
+    }
+
+    const coolInk = colors.coolInk ?? colors.ink;
+    const paperInk = colors.paperInk ?? colors.ink;
+    const secondaryTint = colors.secondaryNumber ?? coolInk;
 
     const glyphs = placed.map((g, i) => {
       const line = lines[g.line];
@@ -525,43 +1148,97 @@ export const createShots = (env) => {
       const entry = atlas.get(g.char);
       const glow = centered(glowLayer, entry.glow);
       const sharp = centered(sharpLayer, entry.sharp);
-      // Keyword colour: Folia's own (the theme's wordColors) when the theme has them, as every
-      // builtin mode shows them; otherwise the director's keyword in the accent colour.
       const ranged = line.colorRanges?.find((range) => line.offsets[g.ci] >= range.start && line.offsets[g.ci] < range.end);
-      const isKeyword = line.colorRanges ? Boolean(ranged) : shot.keyword && g.line === shot.keyword.line && g.ci >= shot.keyword.charIndex && g.ci < shot.keyword.charIndex + shot.keyword.length;
+      const isKeyword = line.colorRanges
+        ? Boolean(ranged)
+        : Boolean(shot.keyword && g.line === shot.keyword.line && g.ci >= shot.keyword.charIndex && g.ci < shot.keyword.charIndex + shot.keyword.length);
       const piece = pieces[g.piece];
-      const timing = line.timings[g.ci] ?? { start: line.item.start, end: line.item.end };
+      const timing = rawTimings[i];
+      const wordMeta = g.wordGroup ? wordGroups.get(g.wordGroup) : null;
+      const singer = line.item?.singer ?? 0;
+      const voiceInk = analysis.duet && singer === 2
+        ? mixNumber(colors.ink, secondaryTint, colors.daylight ? 0.28 : 0.24)
+        : colors.ink;
+      const baseTint = ranged ? ranged.color : isKeyword ? colors.accentNumber : voiceInk;
+      const isHeroGlyph = Boolean(isKeyword || g.role === 'hero');
+
+      // Keep unsung typography (especially hero/keyword headlines) in clean, luminous moonlit silver-ivory on
+      // dark backgrounds so warm orange/ochre accents never turn into muddy brown/charcoal stains before singing.
+      const unsungTint = colors.transparent
+        ? (colors.daylight ? voiceInk : mixNumber(voiceInk, 0xf6f8ff, isHeroGlyph ? 0.26 : 0.14))
+        : colors.daylight
+          ? voiceInk
+          : mixNumber(voiceInk, 0xf5f8ff, isHeroGlyph ? 0.3 : 0.16);
+      const activeTint = isShutter
+        ? (isKeyword ? (colors.daylight ? baseTint : mixNumber(baseTint, 0xffffff, 0.18)) : (colors.daylight ? baseTint : mixNumber(baseTint, 0xffffff, 0.26)))
+        : (isKeyword ? (colors.daylight ? baseTint : mixNumber(baseTint, 0xfffaf2, 0.16)) : (colors.daylight ? baseTint : mixNumber(baseTint, 0xffffff, 0.14)));
+      const afterTint = colors.transparent
+        ? baseTint
+        : colors.daylight
+          ? mixNumber(baseTint, paperInk, isShutter ? 0.24 : 0.14)
+          : mixNumber(baseTint, coolInk, isShutter ? 0.3 : 0.18);
+      const pastTint = colors.transparent
+        ? baseTint
+        : colors.daylight
+          ? mixNumber(baseTint, paperInk, isWorldLayout && isShutter ? 0.43 : (isShutter ? 0.38 : 0.26))
+          : isWorldLayout && isShutter
+            ? mixNumber(mixNumber(baseTint, coolInk, 0.52), 0x10141c, 0.07)
+            : mixNumber(baseTint, coolInk, isShutter ? 0.46 : 0.34);
+
+      const rawRank = wordMeta ? wordMeta.rank : rankOf[i];
+      // Hero / keyword headlines never lag behind trailing support words; opening hero words lead at rank 0.
+      const maxHeroDelaySec = isShutter ? 0.03 : 0.045;
+      const lineStagger = staggerOf[g.line];
+      const effectiveRank = isHeroGlyph && lineStagger > 0
+        ? Math.min(rawRank, maxHeroDelaySec / lineStagger)
+        : rawRank;
+      const starlightGlowTint = colors.daylight
+        ? colors.glow
+        : mixNumber(colors.glow, 0xf4f7ff, shot.calm ? 0.42 : 0.24);
+      const activeGlowTint = isKeyword && !colors.daylight ? mixNumber(colors.glow, baseTint, 0.35) : starlightGlowTint;
+      const mistGlowTint = colors.daylight ? colors.glow : mixNumber(colors.ink, 0xf6f8ff, 0.36);
       const glyph = {
         g,
         sharp,
         glow,
         timing,
-        id: (hashString(shot.id) + i * 7919) | 0,
-        r1: hash01(hashString(shot.id), i, 1),
-        r2: hash01(hashString(shot.id), i, 2),
-        r3: hash01(hashString(shot.id), i, 3),
-        cx: (piece.x - g.x) / g.size,
-        cy: (piece.y - g.y) / g.size,
-        rank: rankOf[i],
-        baseTint: ranged ? ranged.color : isKeyword ? colors.accentNumber : colors.ink,
-        glowTint: colors.glow,
-        dim: pools.dim,
-        glowScale: isKeyword ? 1.1 : 0.85,
+        wordMeta,
+        isKeyword,
+        isHeroGlyph,
+        id: wordMeta ? wordMeta.id : ((hashString(shot.id) + i * 7919) | 0),
+        r1: wordMeta ? wordMeta.r1 : hash01(hashString(shot.id), i, 1),
+        r2: wordMeta ? wordMeta.r2 : hash01(hashString(shot.id), i, 2),
+        r3: wordMeta ? wordMeta.r3 : hash01(hashString(shot.id), i, 3),
+        cx: ((piece.x - (wordMeta ? wordMeta.x : g.x)) / g.size),
+        cy: ((piece.y - (wordMeta ? wordMeta.y : g.y)) / g.size),
+        rank: effectiveRank,
+        baseTint,
+        unsungTint,
+        activeTint,
+        afterTint,
+        pastTint,
+        glowTint: activeGlowTint,
+        mistGlowTint,
+        glowScale: isSilk ? (isKeyword ? 1.06 : 0.82) : (isKeyword ? 1.12 : 0.84),
+        densityDamp: glowDensityScaleFor({ layout: shot.layout, lineChars: byLine[g.line].length, pieceChars: piece.glyphs.length }),
         scaleBase: g.size / (big ? bigSize : smallSize),
         pastAt: pastAt[g.line],
-        pastFade: shot.pastFade,
       };
-      // A word shot's word travels in from its own side as it settles (商籁).
-      glyph.offX = piece.enterX ?? 0;
-      glyph.offY = piece.enterY ?? 0;
+      const travelScale = isShutter ? 0.5 : 0.68;
+      glyph.offX = (piece.enterX ?? 0) * travelScale;
+      glyph.offY = (piece.enterY ?? 0) * travelScale;
       if (shadowed) {
         glyph.shadow = centered(shadowLayer, entry.sharp);
         glyph.shadow.tint = colors.daylight && !colors.transparent ? colors.ink : 0x000000;
       }
-      glyph.enterAt = shot.mode === 'sung' ? Math.max(lineShow[g.line], timing.start - enterDuration * 0.55) : lineShow[g.line] + glyph.rank * staggerOf[g.line];
-      glyph.exitAt = shot.exitStart + exitRank[i] * exitStagger;
-      glow.tint = colors.glow;
-      sharp.tint = glyph.baseTint;
+      const vocalAt = wordMeta ? wordMeta.first : timing.start;
+      const shotT0 = shot.outAt ?? shot.exitStart;
+      glyph.enterAt = lineShow[g.line] + effectiveRank * staggerOf[g.line];
+      glyph.enterDur = isShutter ? clamp(vocalAt - glyph.enterAt - 0.005, 0.09, enterDuration) : enterDuration;
+      glyph.revealDur = revealDuration;
+      glyph.exitAt = shotT0 + exitRank[i] * exitStagger;
+      glow.tint = glyph.mistGlowTint;
+      sharp.tint = unsungTint;
       if (useRgb) {
         glyph.red = centered(rgbLayer, entry.sharp);
         glyph.blue = centered(rgbLayer, entry.sharp);
@@ -570,67 +1247,127 @@ export const createShots = (env) => {
       }
       if (useGhost) {
         glyph.ghosts = [centered(rgbLayer, entry.sharp), centered(rgbLayer, entry.sharp)];
-        for (const ghost of glyph.ghosts) ghost.tint = glyph.baseTint;
+        for (const ghost of glyph.ghosts) ghost.tint = baseTint;
       }
-      glyph.scrambleTextures = shot.enter === 'scramble' ? SCRAMBLE.map((c) => atlas.get(c)?.sharp).filter(Boolean) : null;
+      glyph.scrambleTextures = null;
       glyph.sharpTexture = entry.sharp;
       return glyph;
     });
 
+    // Furigana ruby annotations (Folia 0.8 `word.syllables[].ruby`), crisp weight 400 with zero blur halo.
+    const rubyFont = (px) => `400 ${Math.max(1, px).toFixed(2)}px ${family}`;
+    const rubies = placedRubies.map((r) => {
+      const tex = createLabelTexture(r.text, {
+        font: rubyFont(r.size),
+        size: r.size,
+        dpr,
+        letterSpacing: r.size * 0.04,
+        vertical: r.vertical,
+      });
+      disposables.push(tex);
+      env.upload(tex.source);
+      const sprite = centered(sharpLayer, tex);
+      const line = lines[r.line];
+      const singer = line?.item?.singer ?? 0;
+      const tint = r.role === 'hero' && shot.keyword && shot.keyword.line === r.line
+        ? colors.accentNumber
+        : analysis.duet && singer === 2
+          ? mixNumber(colors.ink, secondaryTint, colors.daylight ? 0.28 : 0.24)
+          : colors.ink;
+      sprite.tint = tint;
+      const spanGlyphs = glyphs.filter((gl) => gl.g.line === r.line && gl.g.ci >= r.startChar && gl.g.ci < r.endChar);
+      const enterAt = spanGlyphs.length ? Math.min(...spanGlyphs.map((gl) => gl.enterAt)) : lineShow[r.line];
+      const enterDur = spanGlyphs.length ? Math.max(...spanGlyphs.map((gl) => gl.enterDur)) : enterDuration;
+      const revealDur = spanGlyphs.length ? Math.max(...spanGlyphs.map((gl) => gl.revealDur)) : revealDuration;
+      const shotT0 = shot.outAt ?? shot.exitStart;
+      const exitAt = spanGlyphs.length ? Math.max(...spanGlyphs.map((gl) => gl.exitAt)) : shotT0;
+      return { ...r, sprite, tint, enterAt, enterDur, revealDur, exitAt, hostGlyphs: spanGlyphs, pastAt: pastAt[r.line] };
+    });
+
     lap('sprites');
     yield;
-    const exitEnd = shot.exitStart + maxExitRank * exitStagger + exitSpec.dur;
+    const shotT0 = shot.outAt ?? shot.exitStart;
+    const exitEnd = shotT0 + maxExitRank * exitStagger + exitDur;
     const heroPiece = pieces.find((p) => p.role === 'hero') ?? pieces[0];
     const mainPiece = pieces[0];
-    // Per line: where it sits (the page camera follows it) and when it arrives and steps back.
-    let last = { x: 0, y: 0 };
+    let last = { x: 0, y: 0, minX: -60, maxX: 60 };
     const lineInfo = lines.map((line, li) => {
       const own = pieces.filter((p) => p.line === li);
-      if (own.length) last = { x: own.reduce((sum, p) => sum + p.x, 0) / own.length, y: own[0].y };
+      if (own.length) {
+        last = {
+          x: own.reduce((sum, p) => sum + p.x, 0) / own.length,
+          y: own[0].y,
+          minX: Math.min(...own.map((p) => p.x - p.w / 2)),
+          maxX: Math.max(...own.map((p) => p.x + p.w / 2)),
+        };
+      }
       const enterAt = Math.min(Infinity, ...byLine[li].map((index) => glyphs[index].enterAt));
-      return { ...last, at: line.item.start, enterAt: Number.isFinite(enterAt) ? enterAt : lineShow[li], pastAt: pastAt[li] };
+      return { ...last, singer: line.item?.singer ?? 0, at: line.item.start, enterAt: Number.isFinite(enterAt) ? enterAt : lineShow[li], pastAt: pastAt[li] };
     });
-    for (const piece of pieces) {
-      const own = piece.glyphs.map((index) => glyphs[index].timing);
-      piece.first = Math.min(...own.map((timing) => timing.start));
-      piece.last = Math.max(...own.map((timing) => timing.end));
-    }
-    // Each word's centre and the moment it is first sung, in order: the staff's notes use them.
     const wordInfo = pieces
-      .map((p) => ({ x: p.x, y: p.y, at: Math.min(...p.glyphs.map((index) => glyphs[index].timing.start)) }))
+      .map((p) => ({ x: p.x, y: p.y, at: p.first }))
       .sort((a, b) => a.at - b.at);
     const s = {
       shot,
       key: shot.id,
       wordInfo,
+      bounds,
+      hasDuetLines: lines.some((l) => (l.item?.singer ?? 0) > 0),
       root,
+      backlightLayer,
       back,
       front,
       glyphs,
+      rubies,
       pieces,
       heroPiece,
       mainPiece,
       disposables,
       exitStart: shot.exitStart,
       exitEnd,
+      exitDur,
       enterDuration,
+      revealDuration,
       lineInfo,
       shotIndexInParagraph,
-      presence: (t) => smoothstep(shot.show, shot.show + 0.45, t) * (1 - smoothstep(shot.exitStart, shot.exitStart + 0.45, t)),
+      isShutter,
+      isSilk,
+      anamorphicSweep,
+      containerOwnedExit,
+      presence: (t) => softReveal(progress(t, shot.show, 0.58))
+        * (shot.transOut === 'floodOut'
+          ? (t >= (shot.floodOutAt ?? shotT0) ? 0 : 1)
+          : (1 - smootherstep(progress(t, shotT0, Math.max(0.18, exitDur * 0.85))))),
       decor: [],
     };
     if (env.settings().ornaments && heroPiece) {
       const ctx = { colors, fs, dpr, W, H };
-      const kinds = [...shot.decor];
+      const kinds = shot.fusionScene === 'diorama'
+        ? shot.decor.filter((d) => d !== 'mesh' && d !== 'guides' && d !== 'squares' && d !== 'frame')
+        : [...shot.decor];
       if (shot.transIn === 'leak') kinds.push('leak');
+      // Strict engine boundary: shutterRail mounts ONLY in Engine B (`shutter`), never in Silk or Calm/Slow.
+      if (isShutter) kinds.push('shutterRail');
+      // Five-Scene Fusion signature visual layers (preserving shot.decor[0] backdrop invariant):
+      if (shot.fusionScene === 'hanabi') kinds.push('hanabiStrip');
+      else if (shot.fusionScene === 'lumiere') kinds.push('lumiereStar');
+      else if (shot.fusionScene === 'metaphor') kinds.push('metaphorFigure');
+      else if (shot.fusionScene === 'diorama') kinds.push('dioramaPortal');
+      if (shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') kinds.push('nebbiaBreath');
       for (const kind of kinds) {
         const update = DECOR[kind]?.(s, ctx);
         if (update) s.decor.push(update);
         yield;
       }
     }
+    // Physical Nebbia breath-mist yielding mounts even if ornaments are toggled off, since it's a lyric transition.
+    if (!env.settings().ornaments && shot.fusionScene === 'nebbia' && shot.transOut === 'warmBreathOut') {
+      const update = DECOR.nebbiaBreath(s, { colors, fs, dpr, W, H });
+      if (update) s.decor.push(update);
+    }
     lap('decor');
     env.layers.text.addChild(root);
+    if (s.breathRoot) env.layers.text.addChild(s.breathRoot);
     registerBursts(s);
     if (mark) (globalThis.__huajianLaps ??= []).push([shot.id, shot.layout, ...mark.slice(1).map(([n, at], i) => `${n} ${(at - mark[i][1]).toFixed(1)}`)]);
     return s;
@@ -678,9 +1415,161 @@ export const createShots = (env) => {
     band.stripe.tint = colors.particle(wipe.tone + 1);
   };
 
+  /* Resident 2-slot pre-warmed low-cost BlurFilter pool (quality: 2, resolution: 0.5):
+   * 13.5x lower fill/convolution cost than DPR quality:3, zero tap-grid banding, detached (`filters = null`) on settled frames. */
+  const blurPool = [
+    new PIXI.BlurFilter({ strength: 0, quality: 2, resolution: 0.5 }),
+    new PIXI.BlurFilter({ strength: 0, quality: 2, resolution: 0.5 }),
+  ];
+  const blurOwners = [null, null];
+  const acquireBlurSlot = (owner, strength) => {
+    let idx = blurOwners.indexOf(owner);
+    if (idx < 0) idx = blurOwners.indexOf(null);
+    if (idx < 0) {
+      const weakerIdx = (blurOwners[0]?.blurPx ?? Infinity) <= (blurOwners[1]?.blurPx ?? Infinity) ? 0 : 1;
+      if (blurOwners[weakerIdx]?.root) blurOwners[weakerIdx].root.filters = null;
+      idx = weakerIdx;
+    }
+    blurOwners[idx] = owner;
+    const filter = blurPool[idx];
+    filter.strength = strength;
+    return filter;
+  };
+  const releaseBlurSlot = (owner) => {
+    const idx = blurOwners.indexOf(owner);
+    if (idx >= 0) {
+      blurOwners[idx] = null;
+      blurPool[idx].strength = 0;
+    }
+    if (owner?.root?.filters) owner.root.filters = null;
+  };
+  const resetBlurPool = () => {
+    for (let i = 0; i < blurPool.length; i += 1) {
+      if (blurOwners[i]?.root) blurOwners[i].root.filters = null;
+      blurOwners[i] = null;
+      blurPool[i].strength = 0;
+    }
+  };
+
+  /* Gene 3 (Metaphor) `inkFlood` transition: pre-baked borderless organic sumi-ink wave (or luminous Xuan-paper
+   * rice-mist in daylight mode) sweeps across the stage with 0.44s rush-in and 0.56s cubic recession.
+   * All 4 outer borders of the wave texture feather smoothly across >= 20.5% margins to exact alpha === 0,
+   * and 4 interleaved overscanned wave layers render deep obsidian midnight sumi-ink (0x060b16 / 0x0a1324)
+   * without any 90° rectangular cut edge or bright center radial blob! */
+  let floodTexture = null;
+  let floodWave = null;
+  let warmDummies = null;
+  const FLOOD_IN_SEC = 0.44;
+  const FLOOD_OUT_SEC = 0.56;
+  const createOrganicWaveTexture = () => {
+    const cw = 384;
+    const ch = 320;
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const g = canvas.getContext('2d');
+    const img = g.createImageData(cw, ch);
+    const data = img.data;
+    for (let py = 0; py < ch; py += 1) {
+      const v = py / (ch - 1);
+      for (let px = 0; px < cw; px += 1) {
+        const u = px / (cw - 1);
+        const a = Math.round(sampleFloodWaveAlpha(u, v) * 255);
+        const idx = (py * cw + px) * 4;
+        data[idx] = 255;
+        data[idx + 1] = 255;
+        data[idx + 2] = 255;
+        data[idx + 3] = a;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    return PIXI.Texture.from(canvas);
+  };
+  const ensureFloodTexture = () => {
+    if (!floodTexture) {
+      floodTexture = createOrganicWaveTexture();
+      env.upload(floodTexture.source);
+    }
+    return floodTexture;
+  };
+  const poseFlood = (t) => {
+    const flood = plan.floods?.find((f) => t > f.t - FLOOD_IN_SEC && t < f.t + FLOOD_OUT_SEC);
+    if (!flood) {
+      if (floodWave) floodWave.root.visible = false;
+      return;
+    }
+    const { W, H } = env.metrics();
+    const colors = env.colors();
+    const diag = Math.hypot(W, H);
+    if (!floodWave) {
+      const tex = ensureFloodTexture();
+      const root = new PIXI.Container();
+      // Child order strictly places leading/trailing mist washes UNDER the dense obsidian ink core (`body`),
+      // eliminating any pale/white spot in the middle of the ink tide!
+      const fringeLead = centered(root, tex);
+      const fringeTrail = centered(root, tex);
+      const undertow = centered(root, tex);
+      const body = centered(root, tex);
+      env.layers.overlay.addChild(root);
+      floodWave = { root, fringeLead, fringeTrail, undertow, body };
+    }
+    const { root, fringeLead, fringeTrail, undertow, body } = floodWave;
+    const isIn = t <= flood.t;
+    const u = isIn
+      ? ((t - (flood.t - FLOOD_IN_SEC)) / FLOOD_IN_SEC) ** 2
+      : 1 + easeOutCubic((t - flood.t) / FLOOD_OUT_SEC);
+    // Calibrated overscan travel: undulating wave front visibly surges across the frame in rush-in,
+    // opaque 0x060b16 interior core covers 100% of stage at u = 1, and trailing ink tendrils recede cleanly by u = 2.
+    const travel = (u - 1) * diag * 1.54;
+    const [dx, dy] = along(flood.angle);
+    const coreTint = colors.daylight
+      ? mixNumber(0xf2e9d8, colors.particle(flood.tone), 0.2)
+      : 0x060b16;
+    const undertowTint = colors.daylight
+      ? mixNumber(0xe7dac3, colors.particle(flood.tone), 0.26)
+      : 0x0a1324;
+    const leadEdgeTint = colors.daylight
+      ? mixNumber(0xd8c3a2, colors.accentNumber, 0.34)
+      : 0x264268;
+    const trailEdgeTint = colors.daylight
+      ? mixNumber(0xdfd0b6, colors.accentNumber, 0.24)
+      : 0x1b3150;
+
+    const spanW = diag * 2.38;
+    const spanH = diag * 2.48;
+    const drift = Math.sin(t * 2.1) * diag * 0.04;
+    root.visible = true;
+    root.position.set(W / 2 + dx * travel, H / 2 + dy * travel);
+    root.rotation = flood.angle;
+
+    fringeLead.position.set(diag * 0.135, drift);
+    fringeLead.width = spanW;
+    fringeLead.height = spanH;
+    fringeLead.tint = leadEdgeTint;
+    fringeLead.alpha = colors.daylight ? 0.56 : 0.46;
+
+    fringeTrail.position.set(-diag * 0.115, -drift * 0.85);
+    fringeTrail.width = spanW;
+    fringeTrail.height = spanH;
+    fringeTrail.tint = trailEdgeTint;
+    fringeTrail.alpha = colors.daylight ? 0.48 : 0.38;
+
+    undertow.position.set(diag * 0.055, diag * 0.085 - drift * 0.5);
+    undertow.width = spanW * 1.03;
+    undertow.height = spanH;
+    undertow.tint = undertowTint;
+    undertow.alpha = colors.daylight ? 0.88 : 0.96;
+
+    body.position.set(-diag * 0.02, -diag * 0.035);
+    body.width = spanW;
+    body.height = spanH;
+    body.tint = coreTint;
+    body.alpha = 0.996;
+  };
+
   /* The light leaving a line's characters, registered with its exact time and places. */
   const registerBursts = (s) => {
-    const style = s.shot.accentWeather === 'fireworks' ? 'sparks'
+    const style = (s.shot.accentWeather === 'fireworks' && s.shot.fusionScene === 'hanabi') ? 'sparks'
       : s.shot.accentWeather === 'sparkler' || s.shot.weather === 'embers' ? 'embers'
         : s.shot.weather === 'none' ? null : 'motes';
     if (!style || s.shot.transOut === 'cutOut') return;
@@ -699,45 +1588,6 @@ export const createShots = (env) => {
 
   // ---------------------------------------------------------------- posing
 
-  /*
-   * How a piece of a 流光, 云阶 or 心象 shot moves as a whole (after Folia's classic, partita and
-   * cadenza): a turn, a scale, a shift and an alpha, around the piece's centre. A sad song keeps a
-   * third of each motion.
-   */
-  const pieceMotion = (shot, piece, t, out) => {
-    const k = (shot.calm ? 0.3 : 1);
-    const size = piece.size;
-    const i = piece.order ?? piece.index;
-    const sung = smoothstep(piece.first - 0.05, piece.first + 0.15, t);
-    const passed = smoothstep(piece.last, piece.last + 0.6, t);
-    out.rot = 0;
-    out.scale = 1;
-    out.dx = 0;
-    out.dy = 0;
-    out.alpha = 1;
-    if (shot.layout === 'lyric') {
-      // 流光: the line breathes; a unit lights up a little as it is sung and turns once it has been.
-      out.dy = Math.sin(t * 1.1 + i * 1.7) * size * 0.035 * k;
-      out.scale = 1 + 0.07 * k * bump(progress(t, piece.first - 0.05, Math.max(0.3, piece.last - piece.first + 0.3)));
-      out.rot = (i % 2 === 0 ? 1 : -1) * 0.2 * k * passed;
-    } else if (shot.layout === 'cloud') {
-      // 云阶: a block waits small and faint, grows to full when sung, then tilts aside, odd and even in turn.
-      const grow = shot.calm ? easeOutCubic(sung) : easeOutBack(sung, 1.4);
-      out.scale = 0.85 + 0.15 * grow;
-      out.alpha = 0.55 + 0.45 * sung;
-      out.rot = (i % 2 === 0 ? 1 : -1) * 0.1 * k * passed;
-    } else if (shot.layout === 'shards') {
-      // 心象: a fragment waits turned aside, swells as it is sung, then drifts off; all of them swim.
-      // Drifting off upward, a little to either side, so a fragment does not run into its neighbour.
-      const angle = -Math.PI / 2 + ((i * 0.61) % 1.2 - 0.6);
-      out.rot = 0.35 * k * (1 - sung);
-      out.scale = (0.9 + 0.1 * sung) * (1 + 0.3 * k * bump(progress(t, piece.first - 0.05, Math.max(0.35, piece.last - piece.first + 0.3))));
-      out.dx = Math.cos(angle) * size * 0.25 * passed * k + Math.sin(t * 1.2 + i) * size * 0.05 * k;
-      out.dy = Math.sin(angle) * size * 0.25 * passed * k + Math.cos(t * 1.5 + i * 1.3) * size * 0.05 * k;
-      out.alpha = 1 - 0.3 * passed;
-    }
-    return out;
-  };
   const motionOut = { rot: 0, scale: 1, dx: 0, dy: 0, alpha: 1 };
 
   const hideGlyph = (glyph) => {
@@ -759,169 +1609,83 @@ export const createShots = (env) => {
   };
 
   const poseCamera = (s, t, W, H) => {
-    const { shot } = s;
-    const life = progress(t, shot.show, Math.max(0.6, s.exitEnd - shot.show));
-    const side = shot.mirror ? -1 : 1;
-    s.transBlur = 0;
-    let x = W / 2;
-    let y = H / 2;
-    let scale = 1;
-    let rotation = 0;
-    let alpha = 1;
-    switch (shot.camera) {
-      case 'drift': x += lerp(-1, 1, life) * W * 0.014 * side; y += lerp(1, -1, life) * H * 0.008; break;
-      case 'push': scale *= 1 + 0.08 * easeInOutCubic(life); break;
-      case 'pull': scale *= 1.1 - 0.1 * easeOutCubic(life); break;
-      case 'pan': x += lerp(1, -1, easeInOutCubic(life)) * W * 0.035 * side; break;
-      case 'rise': y += lerp(1, -1, easeInOutCubic(life)) * H * 0.035; break;
-      case 'roll': rotation = lerp(-1, 1, easeInOutCubic(life)) * 0.035 * side; scale *= 1.03; break;
-      case 'punch': {
-        const hit = t >= shot.start - 0.03 ? 1 - easeOutExpo(progress(t, shot.start - 0.03, 0.5)) : 0;
-        scale *= 1 + 0.13 * hit + 0.04 * life;
-        break;
-      }
-      case 'focus':
-        // A word shot: the camera sits a little close and pushes in slowly; it does not chase words.
-        scale *= (shot.zoom ?? 1.04) + 0.03 * easeInOutCubic(life);
-        x += lerp(-1, 1, life) * W * 0.006 * side;
-        rotation += (shot.tilt ?? 0) * (1 - 0.5 * life);
-        break;
-      case 'fly': {
-        // 浮名: the sheet is larger than the frame; the camera flies to each line as it is sung.
-        const lines = s.lineInfo;
-        let fx = lines[0].x;
-        let fy = lines[0].y;
-        for (let k = 1; k < lines.length; k += 1) {
-          const e = easeInOutCubic(progress(t, lines[k].at - 0.45, 0.6));
-          fx += (lines[k].x - fx) * e;
-          fy += (lines[k].y - fy) * e;
-        }
-        scale *= 1.08;
-        x -= fx * scale;
-        y -= fy * scale;
-        rotation += (shot.mirror ? -1 : 1) * 0.015 * Math.sin(life * Math.PI);
-        break;
-      }
-      case 'track': {
-        // A page: the view eases toward the line being sung and closes in slowly over the page.
-        const lines = s.lineInfo;
-        let fx = lines[0].x;
-        let fy = lines[0].y;
-        for (let k = 1; k < lines.length; k += 1) {
-          const e = easeInOutCubic(progress(t, lines[k].at - 1, 1.8));
-          fx += (lines[k].x - fx) * e;
-          fy += (lines[k].y - fy) * e;
-        }
-        const vertical = shot.layout === 'vertical';
-        // Only a drift toward the line being sung, slow enough not to read as the frame moving.
-        x -= fx * (vertical ? 0.08 : 0.03);
-        y -= fy * (vertical ? 0.02 : 0.08);
-        scale *= 1 + 0.045 * easeInOutCubic(life);
-        break;
-      }
-      default: break;
-    }
-    const enterP = progress(t, shot.show, 0.6);
-    switch (shot.transIn) {
-      case 'pushIn': scale *= 0.86 + 0.14 * easeOutCubic(enterP); break;
-      case 'zoomIn': scale *= 1.4 - 0.4 * easeOutExpo(enterP); break;
-      case 'whipIn': {
-        const k = 1 - easeOutQuart(progress(t, shot.show, 0.42));
-        x += shot.dir.x * W * 0.45 * k;
-        y += shot.dir.y * H * 0.45 * k;
-        break;
-      }
-      case 'drift': x += side * W * 0.06 * (1 - easeOutCubic(enterP)); break;
-      case 'panIn': {
-        // The whole frame pans: the new paragraph slides in from where the old one slid away.
-        const k = 1 - easeInOutCubic(progress(t, shot.show, 0.7));
-        const [ax, ay] = along(shot.angle);
-        x += ax * W * k;
-        y += ay * H * k;
-        alpha *= smoothstep(0, 0.15, 1 - k);
-        break;
-      }
-      case 'blurIn': {
-        const e = easeOutCubic(progress(t, shot.show, 0.6));
-        const [ax, ay] = along(shot.angle);
-        x -= ax * W * 0.04 * (1 - e);
-        y -= ay * H * 0.04 * (1 - e);
-        scale *= 1 + 0.06 * (1 - e);
-        s.transBlur = Math.max(s.transBlur, 1 - e);
-        break;
-      }
-      case 'wipeIn': if (t < shot.wipeAt) alpha = 0; break;
-      case 'flick': {
-        // 商籁's quick blur: a fifth of a second from soft to sharp.
-        const e = easeOutCubic(progress(t, shot.show, 0.22));
-        s.transBlur = Math.max(s.transBlur, 1 - e);
-        scale *= 1 + 0.05 * (1 - e);
-        alpha *= 0.25 + 0.75 * e;
-        break;
-      }
-      default: break;
-    }
-    const outP = progress(t, shot.exitStart, 0.5);
-    switch (shot.transOut) {
-      case 'pushOut': scale *= 1 + 0.4 * easeInCubic(outP); alpha *= 1 - easeInCubic(outP); break;
-      case 'whipOut': {
-        const k = easeInQuart(progress(t, shot.exitStart, 0.38));
-        x -= shot.nextDir.x * W * 0.45 * k;
-        y -= shot.nextDir.y * H * 0.45 * k;
-        break;
-      }
-      case 'cutOut': if (t > shot.exitStart + 0.03) alpha = 0; break;
-      case 'panOut': {
-        const k = easeInOutCubic(progress(t, shot.exitStart, 0.7));
-        const [ax, ay] = along(shot.angle);
-        x -= ax * W * k;
-        y -= ay * H * k;
-        alpha *= 1 - smoothstep(0.85, 1, k);
-        break;
-      }
-      case 'blurOut': {
-        const e = easeInCubic(progress(t, shot.exitStart, 0.5));
-        const [ax, ay] = along(shot.angle);
-        x += ax * W * 0.04 * e;
-        y += ay * H * 0.04 * e;
-        scale *= 1 + 0.06 * e;
-        alpha *= 1 - smoothstep(0.55, 1, e);
-        s.transBlur = Math.max(s.transBlur, e);
-        break;
-      }
-      case 'wipeOut': if (t >= shot.wipeAt) alpha = 0; break;
-      case 'flickOut': {
-        const e = easeInCubic(progress(t, shot.exitStart, 0.22));
-        s.transBlur = Math.max(s.transBlur, e);
-        alpha *= 1 - e;
-        break;
-      }
-      default: break;
-    }
-    s.root.position.set(x, y);
-    s.root.scale.set(scale);
-    s.root.rotation = rotation;
-    s.root.alpha = alpha;
-    s.root.visible = alpha > 0.003;
+    const pose = computeShotCameraPose({
+      shot: s.shot,
+      exitEnd: s.exitEnd,
+      lineInfo: s.lineInfo,
+      safe: s.shot.camera === 'fly' ? safeOf() : null,
+      t,
+      W,
+      H,
+    });
+    s.lastPose = pose;
+    s.blurPx = pose.blurPx ?? 0;
+    s.transBlur = pose.transBlur;
+    s.root.position.set(pose.x, pose.y);
+    s.root.scale.set(pose.scale);
+    s.root.rotation = pose.rotation;
+    s.root.alpha = pose.alpha;
+    s.root.visible = pose.alpha > 0.003;
   };
 
   const poseShot = (s, t, frame) => {
     const { W, H } = env.metrics();
     if (t < s.shot.show - 0.05) {
+      releaseBlurSlot(s);
       s.root.visible = false;
+      if (s.breathRoot) s.breathRoot.visible = false;
       return;
     }
     poseCamera(s, t, W, H);
-    if (!s.root.visible) return;
-    const { shot } = s;
+    if (!s.root.visible) {
+      releaseBlurSlot(s);
+      for (const update of s.decor) update(t, s, frame);
+      return;
+    }
+    // Resident 2-slot low-cost optical Gaussian bokeh (`quality: 1, resolution: 0.5`),
+    // smoothly gated at `blurAmt > 0.08` and completely detached (`filters = null`, 0.00ms cost) during singing dwell!
+    const blurAmt = s.blurPx ?? 0;
+    if (blurAmt > 0.08) {
+      const filter = acquireBlurSlot(s, blurAmt);
+      if (filter && (!s.root.filters || s.root.filters[0] !== filter)) {
+        s.root.filters = [filter];
+      }
+    } else {
+      releaseBlurSlot(s);
+    }
+    const { shot, isShutter, isSilk } = s;
     const enterSpec = ENTER[shot.enter] ?? ENTER.rise;
     const exitSpec = EXIT[shot.exit] ?? EXIT.dissolve;
     const sing = SING[shot.sing] ?? SING.glow;
-    const daylight = env.colors().daylight;
-    const glowScale = daylight ? 0.3 : 1;
+    const colors = env.colors();
+    const daylight = colors.daylight;
+    const transparent = colors.transparent;
     const motion = frame.motion;
     const g = { t, id: 0, r1: 0, r2: 0, r3: 0, cx: 0, cy: 0, dirX: shot.dir.x, dirY: shot.dir.y };
-    const moving = MOVING_KINDS.includes(shot.layout);
+    const moving = MOVING_KINDS.includes(shot.layout) && !isShutter;
+    const isWorld = shot.layout === 'world';
+    const safe = isWorld ? safeOf() : null;
+    const cosRoot = Math.cos(s.root.rotation);
+    const sinRoot = Math.sin(s.root.rotation);
+    // Universal top-viewport soft-fade safety mask across ALL scenes (preventing top-edge glyph head guillotine) + world sheet edge mask.
+    const viewportEdgeFade = (localX, localY, glyphSize = 0) => {
+      const screenY = s.root.position.y + (localX * sinRoot + localY * cosRoot) * s.root.scale.y;
+      const topEdge = screenY - glyphSize * 0.55 * s.root.scale.y;
+      const topGuard = smoothstep(H * 0.035, H * 0.115, topEdge);
+      if (!isWorld) return topGuard;
+      return topGuard * worldEdgeMask({ localY, glyphSize, rootY: s.root.position.y, rootScaleY: s.root.scale.y, H, safeTop: safe.top, safeBottom: safe.bottom });
+    };
+    const timingClass = shot.timingClass ?? 'normal';
+    const baseTailChar = shot.calm ? 0.68 : timingClass === 'micro' ? 0.18 : timingClass === 'short' ? 0.3 : 0.48;
+    const baseTailUnit = shot.calm ? 0.9 : (timingClass === 'micro' || timingClass === 'short') ? 0.32 : 0.65;
+    const exitDur = s.exitDur ?? exitSpec.dur;
+    let sweepWeight = 0;
+    let sweepX = 0;
+    let sweepY = 0;
+    let sweepSize = 0;
+    let sweepRot = 0;
+    let sweepDensitySum = 0;
+
     for (const glyph of s.glyphs) {
       const o = resetTransform(tmp);
       g.id = glyph.id;
@@ -930,45 +1694,135 @@ export const createShots = (env) => {
       g.r3 = glyph.r3;
       g.cx = glyph.cx;
       g.cy = glyph.cy;
-      let sungness = 0;
-      const enterP = (t - glyph.enterAt) / s.enterDuration;
-      if (enterP < 0) {
-        hideGlyph(glyph);
-        continue;
-      }
-      if (enterP < 1) enterSpec.fn(enterP, g, o);
-      const since = t - glyph.timing.start;
-      const duration = Math.max(0.12, glyph.timing.end - glyph.timing.start);
-      if (since >= 0) {
-        sing(since, duration, o, g);
-        sungness = easeOutCubic(clamp(since / Math.min(0.5, Math.max(0.16, duration))));
-      }
-      // A page line that has been sung steps back so the current one leads.
-      const past = t > glyph.pastAt ? smoothstep(glyph.pastAt, glyph.pastAt + 0.7, t) : 0;
-      const exitP = (t - glyph.exitAt) / exitSpec.dur;
-      if (exitP >= 1) {
-        hideGlyph(glyph);
-        continue;
-      }
-      if (exitP > 0) exitSpec.fn(exitP, g, o);
-      if (s.transBlur > 0) o.blur = Math.max(o.blur, s.transBlur);
 
-      // Motion strength: the user's setting scales displacement, never the timing.
+      const enterP = (t - glyph.enterAt) / (glyph.enterDur ?? s.enterDuration);
+      const revealDur = glyph.revealDur ?? s.revealDuration ?? s.enterDuration;
+      const revealP = (t - glyph.enterAt) / revealDur;
+      if (revealP < 0) {
+        hideGlyph(glyph);
+        continue;
+      }
+      const lockSnapKerning = shot.transIn === 'opticalSnapIn';
+      if (enterP < 1) {
+        enterSpec.fn(clamp(enterP), g, o);
+        if (lockSnapKerning) {
+          o.dx = 0; o.dy = 0; o.sx = 1; o.sy = 1; o.rot = 0; o.skew = 0;
+        }
+      }
+      if (revealP < 1) {
+        const rev = softReveal(revealP);
+        o.alpha = rev;
+        o.blur = Math.max(enterP < 1 ? o.blur : 0, (isShutter ? 0.34 : 0.48) * (1 - rev) ** 1.15);
+      } else {
+        o.alpha = 1;
+      }
+
+      // Motion displacement uses whole-word timing on Latin words so letters never jump out of baseline;
+      // optical halation focus still sweeps smoothly across each syllable/character.
+      const wg = glyph.wordMeta;
+      const motionStart = wg ? wg.first : glyph.timing.start;
+      const motionEnd = wg ? wg.last : glyph.timing.end;
+      const sinceMotion = t - motionStart;
+      const motionDur = Math.max(0.12, motionEnd - motionStart);
+      if (sinceMotion >= 0) sing(sinceMotion, motionDur, o, g);
+
+      if (!s.containerOwnedExit) {
+        const exitP = (t - glyph.exitAt) / exitDur;
+        if (exitP >= 1) {
+          hideGlyph(glyph);
+          continue;
+        }
+        if (exitP > 0) exitSpec.fn(exitP, g, o);
+      }
+
+      // 3-state optical envelope: Unsung Readable Base -> Smooth Singing Highlight -> Sung Afterglow / Receded Z-Layer.
+      const piece = s.pieces[glyph.g.piece];
+      const fStart = isShutter && wg ? wg.first : glyph.timing.start;
+      const fEnd = Math.max(fStart + 0.08, isShutter && wg ? wg.last : glyph.timing.end);
+      const charDur = Math.max(0.1, fEnd - fStart);
+      const pastRecedeFloor = !transparent && !daylight
+        ? (isWorld && isShutter ? 0.215 : (isWorld ? 0.27 : isShutter ? 0.3 : 0.38))
+        : null;
+      const prelimOptical = computeGlyphOpticalState({
+        shot,
+        isShutter,
+        isSilk,
+        isHero: glyph.isHeroGlyph,
+        daylight,
+        transparent,
+        fStart,
+        fEnd,
+        emptyBeat: (isShutter && wg ? wg.emptyBeat : glyph.timing.emptyBeat) ?? 0,
+        pieceFirst: piece.first,
+        pieceLast: piece.last,
+        pastAt: glyph.pastAt,
+        pastRecedeFloor,
+        baseTailChar,
+        baseTailUnit,
+        oAlpha: o.alpha,
+        oBlur: o.blur,
+        transBlur: s.transBlur ?? 0,
+        pieceAlpha: 1,
+        edgeFade: 1,
+        t,
+      });
+      const { anticipation, charFocus, sungDone, activeFocus, past, finalStateAlpha, blur } = prelimOptical;
+
+      // Shutter mode locks scale strictly at 1.0 during singing (zero baseline shimmer) and recedes past lines in Z;
+      // Silk & Slow modes apply smooth whole-word synced focus breath.
+      let focusScale = 1;
+      if (!isShutter) {
+        let scaleFocus = charFocus;
+        let scaleDone = sungDone;
+        if (wg) {
+          const wTail = baseTailChar + 0.25 * Math.min(2, wg.emptyBeat);
+          const wIn = smoothstep(wg.first - 0.12, wg.first + Math.max(0.18, Math.min(0.32, motionDur * 0.78)), t);
+          const wAfter = t > wg.last ? easeOutCubic(clamp((t - wg.last) / wTail, 0, 1)) : 0;
+          scaleFocus = wIn * (1 - wAfter);
+          scaleDone = smoothstep(wg.first - 0.04, wg.first + Math.max(0.18, Math.min(0.32, motionDur * 0.85)), t);
+        }
+        focusScale = lerp(lerp(0.986, 0.994, scaleDone), 0.982, past)
+          + (shot.calm ? 0.02 : 0.03) * (0.35 * activeFocus + 0.65 * scaleFocus);
+      }
+      const zDepthScale = isShutter && past > 0 ? lerp(1, isWorld ? 0.965 : 0.945, past) : 1;
+
       const size = glyph.g.size;
       const dx = o.dx * size * motion;
       const dy = o.dy * size * motion;
-      const pulse = sungness > 0 ? 1 + 0.06 * frame.pulse : 1;
-      let sx = glyph.scaleBase * (1 + (o.sx - 1) * motion) * pulse;
-      let sy = glyph.scaleBase * (1 + (o.sy - 1) * motion) * pulse;
-      let rotation = glyph.g.rotation + o.rot * motion;
-      const travel = enterP < 1 ? (1 - easeOutCubic(enterP)) * motion : 0;
-      let x = glyph.g.x + dx + glyph.offX * travel;
-      let y = glyph.g.y + dy + glyph.offY * travel;
+      // Beat energy never pumps glyph scale; typography remains rock-solid.
+      const scaleX = (1 + (o.sx - 1) * motion) * focusScale * zDepthScale;
+      const scaleY = (1 + (o.sy - 1) * motion) * focusScale * zDepthScale;
+      let sx = glyph.scaleBase * scaleX;
+      let sy = glyph.scaleBase * scaleY;
+      const dRot = o.rot * motion;
+      let rotation = glyph.g.rotation + dRot;
+      const travel = !lockSnapKerning && enterP < 1
+        ? (1 - (isShutter ? easeShutter(clamp(enterP)) : isSilk ? silkOut(clamp(enterP)) : easeOutCubic(clamp(enterP)))) * motion
+        : 0;
+
+      let x;
+      let y;
+      if (wg) {
+        // Pivot Latin word letters about their shared word center so kerning and baselines stay locked.
+        const relX = (glyph.g.x - wg.x) * (1 + (o.sx - 1) * motion) * focusScale;
+        const relY = (glyph.g.y - wg.y) * (1 + (o.sy - 1) * motion) * focusScale;
+        const cr = Math.cos(dRot);
+        const sr = Math.sin(dRot);
+        x = wg.x + (relX * cr - relY * sr) + dx + glyph.offX * travel;
+        y = wg.y + (relX * sr + relY * cr) + dy + glyph.offY * travel;
+      } else {
+        x = glyph.g.x + dx + glyph.offX * travel;
+        y = glyph.g.y + dy + glyph.offY * travel;
+      }
+      if (zDepthScale < 1) {
+        // Completed past lines in Montage Shutter recede uniformly toward their phrase center in Z-space.
+        x = piece.x + (x - piece.x) * zDepthScale;
+        y = piece.y + (y - piece.y) * zDepthScale + (isWorld ? 0 : piece.size * 0.045 * past);
+      }
+
       let pieceAlpha = 1;
       if (moving) {
-        // The piece moves as one: the glyph turns and scales about the piece's centre.
-        const piece = s.pieces[glyph.g.piece];
-        const m = pieceMotion(shot, piece, t, motionOut);
+        const m = computePieceMotion(shot, piece, t, motionOut);
         const c = Math.cos(m.rot * motion);
         const n = Math.sin(m.rot * motion);
         const px = x - piece.x;
@@ -980,62 +1834,268 @@ export const createShots = (env) => {
         sy *= m.scale;
         pieceAlpha = m.alpha;
       }
-      const dim = glyph.dim;
-      const blur = clamp(o.blur);
-      const visibility = o.alpha * pieceAlpha * (dim + (1 - dim) * sungness) * (1 - (glyph.pastFade ?? 0.6) * past);
-      placeSprite(glyph.sharp, visibility * (1 - 0.4 * blur), x, y, sx, sy, rotation, o.skew);
+
+      const edgeFade = viewportEdgeFade(x, y, size);
+      const visibility = o.alpha * pieceAlpha * finalStateAlpha * edgeFade;
+      // True optical Gaussian bokeh (`PIXI.BlurFilter`) handles defocus smoothing on s.root;
+      // keep letterforms cohesive rather than hiding sharp sprites behind unblurred circles.
+      const lensBokeh = smoothstep(0.22, 0.72, s.transBlur ?? 0);
+      const glyphBlur = clamp(Math.max(o.blur, blur * 0.2));
+      const baseBlurPenalty = isSilk ? 0.3 * glyphBlur * (1 - 0.65 * activeFocus) : 0.3 * glyphBlur;
+      const sharpBlurPenalty = lerp(baseBlurPenalty, 0.16, lensBokeh);
+      placeSprite(glyph.sharp, visibility * (1 - sharpBlurPenalty), x, y, sx, sy, rotation, o.skew);
       if (glyph.shadow) {
-        const shadowAlpha = env.colors().transparent ? 0.45 : (daylight ? 0.18 : 0.34);
-        placeSprite(glyph.shadow, visibility * (1 - blur) * shadowAlpha, x + size * 0.06, y + size * 0.08, sx, sy, rotation, o.skew);
+        // Strict low-alpha shadow gate: zero dark drop-shadow at alpha <= 0.35 + quadratic ramp above 0.35,
+        // preventing any dark charcoal/muddy shadow contour during early mist emergence.
+        const lowAlphaShadowGate = visibility <= 0.35 ? 0 : (o.alpha * o.alpha) * smoothstep(0.35, 0.72, visibility);
+        if (lowAlphaShadowGate <= 0.001) {
+          glyph.shadow.visible = false;
+        } else {
+          const crispBacklitOnly = isSilk && shot.layout !== 'type' && !transparent;
+          if (crispBacklitOnly) {
+            const shadowAlpha = 0.22 * smoothstep(0.12, 0.55, activeFocus) * lowAlphaShadowGate;
+            const oy = Math.min(size * 0.018, 1.4);
+            placeSprite(glyph.shadow, visibility * (1 - blur) * shadowAlpha, x, y + oy, sx, sy, rotation, o.skew);
+          } else {
+            const shadowGate = transparent ? 1 : smoothstep(0.2, 0.58, Math.max(sungDone, activeFocus));
+            const shadowAlpha = (transparent ? 0.44 : (daylight ? 0.11 : 0.24)) * shadowGate * lowAlphaShadowGate;
+            const ox = Math.min(size * 0.032, 4.5);
+            const oy = Math.min(size * 0.042, 6);
+            placeSprite(glyph.shadow, visibility * (1 - blur) * shadowAlpha, x + ox, y + oy, sx, sy, rotation, o.skew);
+          }
+        }
       }
-      const glowAlpha = o.alpha * (o.glow + blur * 0.5 + (sungness > 0 ? 0.1 + 0.1 * frame.level : 0)) * glyph.glowScale * glowScale * (1 - past);
-      const glowScaleUp = (1 + 0.15 * blur) / GLOW_RES;
-      placeSprite(glyph.glow, glowAlpha, x, y, sx * glowScaleUp, sy * glowScaleUp, rotation, o.skew);
-      glyph.sharp.tint = o.tint > 0 ? mixNumber(glyph.baseTint, env.colors().accentNumber, o.tint) : glyph.baseTint;
-      if (o.scramble && glyph.scrambleTextures?.length) {
-        glyph.sharp.texture = glyph.scrambleTextures[o.scramble % glyph.scrambleTextures.length];
-      } else if (glyph.sharp.texture !== glyph.sharpTexture) {
+
+      const syllableU = wg ? clamp((t - wg.first) / motionDur) : clamp((t - fStart) / charDur);
+      const shimmer = isSilk ? shimmerWave(syllableU) * charFocus : 0;
+      const densityDamp = isSilk ? glyph.densityDamp : 1;
+      if (s.anamorphicSweep && charFocus > 0.015 && visibility > 0.02) {
+        const w = charFocus * (0.45 + 0.55 * charFocus) * (glyph.isKeyword ? 1.24 : 1) * edgeFade;
+        sweepWeight += w;
+        sweepX += x * w;
+        sweepY += y * w;
+        sweepSize += size * w;
+        sweepRot += rotation * w;
+        sweepDensitySum += densityDamp * w;
+      }
+
+      // Airy starlight mist aura during early emergence (bell-peaked at 50% reveal, exact 0 at 0% and 100%)
+      // plus gentle starlight focal spotlight on the currently sung character/kana.
+      const enterMist = revealP > 0 && revealP < 1 ? Math.sin(Math.PI * clamp(revealP)) * (1 - past) : 0;
+      let glowAlpha;
+      if (transparent) {
+        glowAlpha = o.alpha * (((isSilk ? 0.14 : 0.16) * activeFocus + (isSilk ? 0.07 : 0.09) * charFocus + 0.05 * shimmer + 0.045 * enterMist) * glyph.glowScale * densityDamp * (1 - past));
+      } else if (daylight) {
+        glowAlpha = o.alpha * ((((isSilk ? (0.04 + 0.028 * shimmer + 0.018 * frame.pulse) : 0.05) * charFocus) + 0.025 * enterMist) * glyph.glowScale * densityDamp * (1 - past));
+      } else if (isSilk) {
+        // Clamped halo gain + 0.48x–0.55x dense-row attenuation keeps CJK counters razor-sharp even on dense Silk rows,
+        // while early mist emergence carries a translucent additive starlight veil (never dark or charcoal).
+        const mistVeil = 0.055 * enterMist * (0.35 + 0.65 * o.alpha);
+        const preGlow = (0.032 * anticipation * (1 - sungDone)) * o.alpha;
+        const liveGlow = o.alpha * (0.15 * activeFocus + 0.11 * charFocus + 0.04 * frame.level * activeFocus + 0.08 * frame.pulse * activeFocus + 0.11 * shimmer + o.glow * 0.18 * activeFocus) * glyph.glowScale;
+        const afterGlow = o.alpha * 0.02 * sungDone * (1 - activeFocus) * (1 - past);
+        const rawGlow = mistVeil * 0.72 + (preGlow + liveGlow + afterGlow + o.alpha * blur * 0.14 * activeFocus) * densityDamp;
+        const fastCap = 0.31 * densityDamp;
+        glowAlpha = Math.min(fastCap, rawGlow);
+      } else {
+        const mistVeil = (shot.calm ? 0.068 : isShutter ? 0.052 : 0.062) * enterMist * (0.35 + 0.65 * o.alpha);
+        const preGlow = o.alpha * 0.06 * anticipation * (1 - sungDone);
+        const liveGlow = o.alpha * (0.22 * activeFocus + 0.2 * charFocus + 0.07 * frame.level * activeFocus + o.glow * 0.4 * activeFocus) * glyph.glowScale;
+        const afterGlow = o.alpha * 0.026 * sungDone * (1 - activeFocus) * (1 - past);
+        const cap = shot.calm ? 0.42 : 0.5;
+        glowAlpha = Math.min(cap, mistVeil + preGlow + liveGlow + afterGlow + o.alpha * blur * 0.22 * activeFocus);
+      }
+      glowAlpha = Math.min(0.68, glowAlpha + visibility * lensBokeh * (daylight ? 0.22 : 0.38)) * edgeFade;
+      const focalBreath = !isShutter && !isSilk ? 0.05 * charFocus : 0.02 * charFocus;
+      const glowScaleUp = (1 + (isSilk ? 0.06 : 0.08) * blur + 0.34 * lensBokeh + focalBreath) / GLOW_RES;
+      const glideWake = isSilk && revealP < 1 ? 0.16 * (1 - softReveal(revealP)) * Math.abs(shot.dir.x || 1) : 0;
+      const anamorphicX = isSilk ? (1 + (0.15 * shimmer + 0.06 * frame.pulse * activeFocus + glideWake) * densityDamp) : 1;
+      const anamorphicY = isSilk ? (1 + 0.02 * shimmer * densityDamp) : 1;
+      glyph.glow.tint = mixNumber(glyph.mistGlowTint, glyph.glowTint, clamp(Math.max(activeFocus, sungDone * 0.65)));
+      placeSprite(glyph.glow, glowAlpha, x, y, sx * glowScaleUp * anamorphicX, sy * glowScaleUp * anamorphicY, rotation, o.skew);
+
+      const restTint = mixNumber(glyph.unsungTint, glyph.afterTint, sungDone);
+      const stateTint = mixNumber(restTint, glyph.activeTint, activeFocus);
+      let tint = mixNumber(stateTint, glyph.pastTint, past);
+      if (!daylight && !transparent && revealP < 1) {
+        // Keep low-alpha mist emergence pure starlight-ivory (never warm-brown or charcoal against dark washes).
+        tint = mixNumber(tint, 0xf8faff, (1 - o.alpha) * 0.55 * (1 - activeFocus));
+      }
+      if (o.tint > 0) tint = mixNumber(tint, colors.accentNumber, o.tint * activeFocus * (isSilk ? 0.82 : 1));
+      if (shimmer > 0.01) {
+        const ivoryGold = daylight ? colors.accentNumber : mixNumber(colors.accentNumber, colors.hot, 0.52);
+        tint = mixNumber(tint, ivoryGold, (daylight ? 0.22 : 0.34) * shimmer);
+      }
+      glyph.sharp.tint = tint;
+
+      if (glyph.sharp.texture !== glyph.sharpTexture) {
         glyph.sharp.texture = glyph.sharpTexture;
       }
-      if (glyph.red) {
-        const split = o.rgb * size * 0.12;
-        placeSprite(glyph.red, visibility * o.rgb * 0.8, x + split, y, sx, sy, rotation, o.skew);
-        placeSprite(glyph.blue, visibility * o.rgb * 0.8, x - split, y, sx, sy, rotation, o.skew);
-      }
       if (glyph.ghosts) {
-        // Motion trail: copies behind the direction of travel.
-        const trailX = -Math.sign(o.dx || shot.dir.x) * size * 0.55 * o.ghost;
-        const trailY = -Math.sign(o.dy || shot.dir.y) * size * 0.55 * o.ghost * (shot.dir.y ? 1 : 0);
-        placeSprite(glyph.ghosts[0], visibility * 0.22 * o.ghost, x + trailX, y + trailY, sx, sy, rotation, o.skew);
-        placeSprite(glyph.ghosts[1], visibility * 0.1 * o.ghost, x + trailX * 2, y + trailY * 2, sx, sy, rotation, o.skew);
+        const trailX = -Math.sign(o.dx || shot.dir.x) * size * 0.48 * o.ghost;
+        const trailY = -Math.sign(o.dy || shot.dir.y) * size * 0.48 * o.ghost * (shot.dir.y ? 1 : 0);
+        placeSprite(glyph.ghosts[0], visibility * 0.2 * o.ghost, x + trailX, y + trailY, sx, sy, rotation, o.skew);
+        placeSprite(glyph.ghosts[1], visibility * 0.09 * o.ghost, x + trailX * 2, y + trailY * 2, sx, sy, rotation, o.skew);
       }
     }
-    for (const update of s.decor) update(t, s);
+
+    // Pose furigana rubies synchronously with their parent phrase's soft-mist reveal and smooth syllable warmth (zero halo blur).
+    if (s.rubies?.length) {
+      for (const r of s.rubies) {
+        const enterP = (t - r.enterAt) / (r.enterDur ?? s.enterDuration);
+        const revealP = (t - r.enterAt) / (r.revealDur ?? s.revealDuration ?? s.enterDuration);
+        const exitP = s.containerOwnedExit ? 0 : (t - r.exitAt) / exitDur;
+        if (revealP < 0 || exitP >= 1) {
+          r.sprite.visible = false;
+          continue;
+        }
+        const enterFade = revealP < 1 ? softReveal(revealP) : 1;
+        const travelEase = enterP < 1 ? (isShutter ? easeShutter(clamp(enterP)) : isSilk ? silkOut(clamp(enterP)) : easeOutCubic(clamp(enterP))) : 1;
+        const exitFade = !s.containerOwnedExit && exitP > 0 ? 1 - easeInCubic(clamp(exitP)) : 1;
+        const rDur = Math.max(0.1, r.end - r.start);
+        const rIn = smoothstep(r.start - (isShutter ? 0.08 : 0.11), r.start + Math.max(isShutter ? 0.14 : 0.18, Math.min(0.28, rDur * 0.72)), t);
+        const rAfter = t > r.end ? easeOutCubic(clamp((t - r.end) / baseTailChar, 0, 1)) : 0;
+        const rFocus = rIn * (1 - rAfter);
+        const rDone = smoothstep(r.start - 0.04, r.start + Math.max(0.18, Math.min(0.3, rDur * 0.85)), t);
+        const rPastSpan = isWorld && isShutter ? 0.48 : (isShutter ? 0.54 : 0.68);
+        const rPast = t > r.pastAt ? smoothstep(r.pastAt, r.pastAt + rPastSpan, t) : 0;
+        const peakA = daylight && !transparent ? (isShutter ? 0.74 : 0.72) : (isShutter ? 0.82 : 0.78);
+        const unsungRubyA = daylight && !transparent ? 0.36 : 0.38;
+        const baseA = lerp(lerp(unsungRubyA, isShutter ? 0.48 : 0.5, rDone), peakA, rFocus);
+        const alpha = enterFade * exitFade * lerp(baseA, isWorld && isShutter ? 0.198 : (isShutter ? 0.24 : 0.28), rPast * (1 - rFocus));
+
+        const piece = s.pieces[r.piece];
+        const travel = !s.shot || s.shot.transIn === 'opticalSnapIn' ? 0 : (enterP < 1 ? (1 - travelEase) * motion : 0);
+        let rx = r.x + (piece?.enterX ?? 0) * (isShutter ? 0.5 : 0.68) * travel;
+        let ry = r.y + (piece?.enterY ?? 0) * (isShutter ? 0.5 : 0.68) * travel + (1 - enterFade) * r.size * 0.28 * motion;
+        let rRot = r.rotation;
+        let rScale = isShutter && rPast > 0 ? lerp(1, isWorld ? 0.965 : 0.945, rPast) : 1;
+        if (rScale < 1 && piece) {
+          rx = piece.x + (rx - piece.x) * rScale;
+          ry = piece.y + (ry - piece.y) * rScale + (isWorld ? 0 : piece.size * 0.045 * rPast);
+        }
+        let pAlpha = 1;
+        if (moving && piece) {
+          const m = computePieceMotion(shot, piece, t, motionOut);
+          const c = Math.cos(m.rot * motion);
+          const n = Math.sin(m.rot * motion);
+          const px = rx - piece.x;
+          const py = ry - piece.y;
+          rx = piece.x + m.dx * motion + (px * c - py * n) * m.scale;
+          ry = piece.y + m.dy * motion + (px * n + py * c) * m.scale;
+          rRot += m.rot * motion;
+          rScale *= m.scale;
+          pAlpha = m.alpha;
+        }
+        const hostVis = r.hostGlyphs?.length
+          ? Math.max(...r.hostGlyphs.map((gl) => (gl.sharp.visible ? gl.sharp.alpha : 0)))
+          : 1;
+        if (hostVis <= 0.01) {
+          r.sprite.visible = false;
+          continue;
+        }
+        const finalRubyAlpha = Math.min(alpha * pAlpha, hostVis * 0.88) * viewportEdgeFade(rx, ry, r.size);
+        placeSprite(r.sprite, finalRubyAlpha, rx, ry, rScale, rScale, rRot, 0);
+      }
+    }
+
+    if (s.anamorphicSweep) {
+      const { halo, core } = s.anamorphicSweep;
+      if (sweepWeight > 0.025) {
+        const cx = sweepX / sweepWeight;
+        const cy = sweepY / sweepWeight;
+        const cs = sweepSize / sweepWeight;
+        const cr = sweepRot / sweepWeight;
+        const avgDensity = sweepDensitySum / sweepWeight;
+        const sweepDamp = 0.72 + 0.28 * avgDensity;
+        const envA = clamp(Math.sqrt(sweepWeight), 0, 1.05) * s.presence(t) * viewportEdgeFade(cx, cy, cs * 1.1) * sweepDamp;
+        const haloBase = transparent ? 0.052 : daylight ? 0.044 : 0.078;
+        const coreBase = transparent ? 0.056 : daylight ? 0.042 : 0.092;
+        const pulseBoost = 1 + 0.2 * frame.pulse;
+        halo.visible = envA * haloBase > 0.003;
+        core.visible = envA * coreBase > 0.003;
+        if (halo.visible) {
+          halo.position.set(cx, cy);
+          halo.rotation = cr;
+          halo.width = cs * (6.8 + 1.2 * frame.pulse);
+          halo.height = cs * 1.16;
+          halo.alpha = Math.min(0.135, envA * haloBase * pulseBoost);
+        }
+        if (core.visible) {
+          core.position.set(cx, cy);
+          core.rotation = cr;
+          core.width = cs * (5.2 + 1.0 * frame.pulse);
+          core.height = cs * 0.26;
+          core.alpha = Math.min(0.155, envA * coreBase * pulseBoost);
+        }
+      } else {
+        halo.visible = false;
+        core.visible = false;
+      }
+    }
+
+    for (const update of s.decor) update(t, s, frame);
   };
 
-  /* Screen effects the shots on stage ask for at time t (deterministic: from their own times). */
+  /* Cinematic optical post-FX: smooth zero-edge sine envelope (`sin(PI * p)`, 0 at frame 0 & frame end)
+   * with restrained radial lens zoom distortion (<= 0.09) and warm bloom flash (<= 0.13) — zero frame-0 FBO spike! */
   const effectsAt = (t) => {
     let flash = 0;
-    let rgb = 0;
+    const rgb = 0;
     let distort = 0;
     for (const s of live.values()) {
       const { shot } = s;
-      if (!shot) continue;
-      if (shot.transIn === 'flash' && t >= shot.start - 0.06) flash = Math.max(flash, 0.5 * Math.exp(-(t - shot.start + 0.06) / 0.11));
-      if (shot.transIn === 'glitch' && t >= shot.show) rgb = Math.max(rgb, 0.03 * Math.exp(-(t - shot.show) / 0.16));
-      if (shot.transIn === 'whipIn') rgb = Math.max(rgb, 0.012 * bump(progress(t, shot.show, 0.42)));
-      if (shot.transIn === 'zoomIn') distort = Math.max(distort, 0.35 * (1 - easeOutExpo(progress(t, shot.show, 0.6))) * (t >= shot.show ? 1 : 0));
-      if (shot.transOut === 'pushOut') distort = Math.max(distort, 0.3 * easeInCubic(progress(t, shot.exitStart, 0.5)) * (t < shot.exitStart + 0.5 ? 1 : 0));
-      if (shot.enter === 'glitch' && t >= shot.show) rgb = Math.max(rgb, 0.008 * Math.exp(-(t - shot.show) / 0.3));
+      if (!shot || shot.calm) continue;
+      if (shot.transIn === 'bloomBurstIn' && t > shot.show && t < shot.show + 0.5) {
+        flash = Math.max(flash, 0.13 * Math.sin(Math.PI * progress(t, shot.show, 0.5)));
+      } else if (shot.transIn === 'ascendFlowIn' && shot.climax && t > shot.show && t < shot.show + 0.46) {
+        flash = Math.max(flash, 0.095 * Math.sin(Math.PI * progress(t, shot.show, 0.46)));
+      }
+      if (shot.transIn === 'opticalSnapIn' && t > shot.show && t < shot.show + 0.34) {
+        distort = Math.max(distort, 0.09 * Math.sin(Math.PI * progress(t, shot.show, 0.34)));
+      }
     }
     return { flash, rgb, distort };
   };
 
   // ---------------------------------------------------------------- title card
 
+  const splitTitleLines = (name, maxChars) => {
+    const chars = Array.from(name);
+    if (chars.length <= maxChars) return [name];
+    const mid = Math.floor(chars.length / 2);
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 2; i < chars.length - 2; i += 1) {
+      if (/[\s·—\-:：/／,，、]/u.test(chars[i])) {
+        const dist = Math.abs(i - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = i;
+        }
+      }
+    }
+    if (best >= 0) {
+      const a = chars.slice(0, best).join('').trim();
+      const b = chars.slice(best + 1).join('').trim();
+      if (a && b) return [a, b];
+    }
+    return [chars.slice(0, mid).join(''), chars.slice(mid).join('')];
+  };
+
+  const formatCreditText = (raw) => {
+    const m = /^\s*([^:：]+?)\s*[:：]\s*(.+?)\s*$/u.exec(String(raw ?? ''));
+    if (!m) return String(raw ?? '').trim();
+    const roleMap = { 作词: '词', 作曲: '曲', 制作人: '制作', Lyrics: 'Lyrics', Lyricist: 'Lyrics', Composer: 'Music', Arrangement: 'Arr.', Arranger: 'Arr.' };
+    const role = roleMap[m[1].trim()] ?? m[1].trim();
+    const person = m[2].trim().replace(/\s*[/／]\s*/g, ' · ');
+    return `${role}  ${person}`;
+  };
+
   const buildTitle = () => {
     const title = plan.title;
-    const { W, H, fs, dpr } = env.metrics();
+    const { fs, dpr } = env.metrics();
+    const safe = safeOf();
     const colors = env.colors();
     const root = new PIXI.Container();
     const front = new PIXI.Container();
@@ -1043,33 +2103,75 @@ export const createShots = (env) => {
     env.layers.text.addChild(root);
     const disposables = [];
     const entries = [];
-    const add = (text, size, fontCss, y, delay, alpha, spacing) => {
-      if (!text) return;
+    const add = (text, size, fontCss, y, delay, alpha, spacing, tint = colors.ink) => {
+      if (!text) return 0;
       const texture = createLabelTexture(text, { font: fontCss, size, dpr, letterSpacing: size * spacing });
       disposables.push(texture);
       env.upload(texture.source);
       const sprite = centered(front, texture);
-      sprite.tint = colors.ink;
-      entries.push({ sprite, y, delay, alpha, size, chars: Array.from(text).length });
+      sprite.tint = tint;
+      entries.push({ sprite, y, delay, alpha, size });
+      return texture.width;
     };
+
     const name = String(song?.title ?? '').trim();
-    const nameSize = fs * 0.66;
-    add(name, nameSize, `500 ${nameSize.toFixed(2)}px ${fonts().display}`, H * 0.44, 0, 0.95, 0.34);
-    add(String(song?.artist ?? '').trim(), fs * 0.3, fontAt(400)(fs * 0.3), H * 0.44 + fs * 0.98, 0.45, 0.6, 0.3);
-    title.credits.slice(0, 4).forEach((index, i) => add(analysis.items[index]?.text ?? '', fs * 0.24, fontAt(400)(fs * 0.24), H * 0.64 + i * fs * 0.46, 0.9 + i * 0.15, 0.42, 0.12));
+    const nameChars = Array.from(name);
+    const isWideTitle = wideShare(name) >= 0.4;
+    const len = nameChars.length;
+    const nameSize = isWideTitle
+      ? (len <= 6 ? clamp(fs * 1.18, 42, 76) : len <= 12 ? clamp(fs * 0.96, 36, 62) : clamp(fs * 0.78, 30, 50))
+      : (len <= 14 ? clamp(fs * 1.14, 40, 74) : len <= 26 ? clamp(fs * 0.92, 34, 58) : clamp(fs * 0.76, 28, 48));
+    const titleTrack = isWideTitle ? (len <= 6 ? 0.2 : len <= 12 ? 0.13 : 0.08) : 0.03;
+    const titleWeight = isWideTitle ? 500 : 400;
+    const titleFont = `${titleWeight} ${nameSize.toFixed(2)}px ${fonts().display}`;
+    const titleRows = splitTitleLines(name, isWideTitle ? 13 : 26);
+
+    const baseTitleY = safe.cy - safe.h * 0.07;
+    let titleMaxW = 0;
+    titleRows.forEach((rowText, idx) => {
+      const ry = baseTitleY + (idx - (titleRows.length - 1) * 0.5) * nameSize * 1.28;
+      const w = add(rowText, nameSize, titleFont, ry, idx * 0.08, 0.96, titleTrack);
+      titleMaxW = Math.max(titleMaxW, w);
+    });
+    const titleBottom = baseTitleY + ((titleRows.length - 1) * 0.5) * nameSize * 1.28 + nameSize * 0.45;
+    const ruleY = titleBottom + nameSize * 0.46;
+    const ruleSpan = clamp(titleMaxW * 0.26, 32, 84);
+    const ruleTint = mixNumber(colors.ink, colors.accentNumber, 0.45);
+
+    const artistRaw = String(song?.artist ?? '').trim().replace(/\s*[/／]\s*/g, ' · ');
+    const artistSize = clamp(fs * 0.35, 16, 25);
+    const artistTrack = wideShare(artistRaw) >= 0.4 ? 0.18 : 0.12;
+    add(artistRaw, artistSize, fontAt(400)(artistSize), ruleY + nameSize * 0.48, 0.35, colors.daylight ? 0.68 : 0.74, artistTrack);
+
+    const creditItems = title.credits.slice(0, 4).map((index) => formatCreditText(analysis.items[index]?.text ?? '')).filter(Boolean);
+    const creditRows = creditItems.length <= 2
+      ? (creditItems.length ? [creditItems.join('   ·   ')] : [])
+      : [creditItems.slice(0, 2).join('   ·   '), creditItems.slice(2).join('   ·   ')];
+    const creditSize = clamp(fs * 0.26, 13, 17);
+    const maxCreditBottom = safe.bottom - 18;
+    const creditStartY = Math.min(safe.cy + safe.h * 0.25, maxCreditBottom - Math.max(0, creditRows.length - 1) * creditSize * 1.65);
+    const creditTint = colors.coolInk ?? colors.ink;
+    creditRows.forEach((rowText, i) => {
+      add(rowText, creditSize, fontAt(400)(creditSize), creditStartY + i * creditSize * 1.65, 0.72 + i * 0.14, colors.daylight ? 0.54 : 0.58, 0.08, creditTint);
+    });
+
     const rule = whiteSprite(front);
+    const ruleBaseAlpha = colors.daylight ? 0.22 : 0.28;
     const update = (t) => {
+      const outro = 1 - smoothstep(title.end - 0.9, title.end, t);
       for (const entry of entries) {
-        const p = progress(t, title.show + entry.delay, 1.6);
-        const a = smoothstep(title.show + entry.delay, title.show + entry.delay + 1, t) * (1 - smoothstep(title.end - 0.9, title.end, t));
+        const p = progress(t, title.show + entry.delay, 1.45);
+        const a = smoothstep(title.show + entry.delay, title.show + entry.delay + 0.95, t) * outro;
         entry.sprite.visible = a > 0.003;
-        entry.sprite.position.set(W / 2, entry.y + (1 - easeOutCubic(p)) * fs * 0.3);
-        // Tracking closes in as the title settles.
-        entry.sprite.scale.set(1.12 - 0.12 * easeOutExpo(p), 1);
+        if (!entry.sprite.visible) continue;
+        entry.sprite.position.set(safe.cx, entry.y + (1 - easeOutCubic(p)) * 14);
+        // Uniform subtle focus settle — never horizontally squashing glyph strokes!
+        const s = 1.026 - 0.026 * easeOutExpo(p);
+        entry.sprite.scale.set(s, s);
         entry.sprite.alpha = entry.alpha * a;
       }
-      const draw = easeOutExpo(progress(t, title.show + 0.3, 1.8));
-      poseBar(rule, W / 2, H * 0.44 + fs * 0.56, fs * 3.2 * draw, 1, 0.38 * (1 - smoothstep(title.end - 0.9, title.end, t)) * smoothstep(title.show, title.show + 0.5, t), colors.ink);
+      const draw = easeOutExpo(progress(t, title.show + 0.22, 1.25));
+      poseBar(rule, safe.cx, ruleY, ruleSpan * draw, 1, ruleBaseAlpha * outro * smoothstep(title.show + 0.1, title.show + 0.6, t), ruleTint);
     };
     return { key: 'title', root, disposables, update, exitEnd: title.end + 0.1 };
   };
@@ -1086,6 +2188,7 @@ export const createShots = (env) => {
   };
 
   const destroy = (s) => {
+    releaseBlurSlot(s);
     s.root.destroy({ children: true });
     for (const item of s.disposables) item.destroy?.(true);
   };
@@ -1112,10 +2215,40 @@ export const createShots = (env) => {
     rebuild() {
       for (const s of live.values()) destroy(s);
       live.clear();
+      resetBlurPool();
       for (const [key, job] of jobs) abandon(key, job);
       clearAtlases();
       band?.root.destroy({ children: true });
       band = null;
+      // Keep resident floodTexture cached in GPU VRAM across resizes & look rebuilds (zero regeneration spike!).
+      floodWave?.root.destroy({ children: true });
+      floodWave = null;
+    },
+
+    beginWarmUp() {
+      ensureFloodTexture();
+      warmDummies = blurPool.map((filter, idx) => {
+        const sp = new PIXI.Sprite(PIXI.Texture.WHITE);
+        sp.width = 4;
+        sp.height = 4;
+        sp.position.set(idx * 8, 0);
+        sp.alpha = 0.004;
+        filter.strength = 2;
+        sp.filters = [filter];
+        env.layers.overlay.addChild(sp);
+        return sp;
+      });
+    },
+
+    endWarmUp() {
+      if (warmDummies) {
+        for (const sp of warmDummies) {
+          sp.filters = null;
+          sp.destroy();
+        }
+        warmDummies = null;
+      }
+      resetBlurPool();
     },
 
     onSeek() {
@@ -1125,16 +2258,11 @@ export const createShots = (env) => {
     /** Poses every shot on stage at time t; returns the screen effects they ask for. */
     update(t, frame) {
       if (!plan) return { flash: 0, rgb: 0, distort: 0 };
-      const wanted = new Map();
+      wanted.clear();
       if (plan.title && t >= plan.title.show - BUILD_AHEAD && t <= plan.title.end + 0.2) wanted.set('title', null);
-      const counts = new Map();
       for (const shot of plan.shots) {
-        const k = counts.get(shot.paragraph) ?? 0;
-        counts.set(shot.paragraph, k + 1);
         if (shot.show - BUILD_AHEAD > t) break;
-        // The same bound decides "still needed" whether or not the shot is built (a shot's exit
-        // staggers at most 0.4 s), so a finished shot is never rebuilt and dropped again.
-        if (t <= endOf(shot)) wanted.set(shot.id, { shot, k, show: shot.show });
+        if (t <= endOf(shot)) wanted.set(shot.id, shot);
       }
       for (const [key, s] of live) {
         if (!wanted.has(key)) {
@@ -1145,22 +2273,20 @@ export const createShots = (env) => {
       for (const [key, job] of jobs) {
         if (!wanted.has(key)) abandon(key, job);
       }
-      // Builds run a few milliseconds per frame, the earliest shot first; a shot that is due now is
-      // finished at once (that only happens after a seek or a very short gap).
       let started = false;
-      for (const [key, value] of wanted) {
+      for (const [key, shot] of wanted) {
         if (live.has(key) || failed.has(key)) continue;
         if (key === 'title') {
           live.set(key, buildTitle());
           continue;
         }
-        const due = t >= value.show - 0.3;
+        const due = t >= shot.show - 0.3;
         if (!due && started) continue;
         started = true;
         let job = jobs.get(key);
         if (!job) {
           job = { root: null, disposables: [], spent: 0 };
-          job.steps = buildShotSteps(value.shot, value.k, job);
+          job.steps = buildShotSteps(shot, shot.indexInParagraph ?? 0, job);
           jobs.set(key, job);
         }
         const sliceStart = performance.now();
@@ -1192,6 +2318,7 @@ export const createShots = (env) => {
         else s.update(t);
       }
       poseBand(t);
+      poseFlood(t);
       return effectsAt(t);
     },
 
@@ -1207,8 +2334,100 @@ export const createShots = (env) => {
       return found;
     },
 
+    /** Live screen-space focal coordinates of the currently sung word/phrase (drives Nebbia dual spots & Lumiere beam). */
+    activeTarget(t) {
+      let best = null;
+      for (const s of live.values()) {
+        if (!s.shot || !s.root.visible || t < s.shot.show || t > s.exitStart + 0.8) continue;
+        best = s;
+      }
+      if (!best) return null;
+      const { W, H } = env.metrics();
+      // Interpolate smoothly along active sung glyphs (`nebbiaSpot.ts` continuous read-head).
+      let curIdx = -1;
+      for (let i = 0; i < best.glyphs.length; i += 1) {
+        const gl = best.glyphs[i];
+        if (gl.timing.start <= t && (curIdx < 0 || gl.timing.start >= best.glyphs[curIdx].timing.start)) {
+          curIdx = i;
+        }
+      }
+      let lx = best.heroPiece?.x ?? 0;
+      let ly = best.heroPiece?.y ?? 0;
+      let lr = best.heroPiece?.size ?? 48;
+      const active = t >= best.shot.start - 0.15 && t <= best.shot.sungEnd + 0.75;
+      if (curIdx >= 0) {
+        const cur = best.glyphs[curIdx];
+        const next = curIdx + 1 < best.glyphs.length ? best.glyphs[curIdx + 1] : null;
+        const u = next
+          ? smoothstep(cur.timing.start, Math.max(cur.timing.start + 0.06, next.timing.start), t)
+          : 0;
+        lx = next ? lerp(cur.g.x, next.g.x, u) : cur.g.x;
+        ly = next ? lerp(cur.g.y, next.g.y, u) : cur.g.y;
+        lr = next ? lerp(cur.g.size, next.g.size, u) : cur.g.size;
+      }
+      const rot = best.root.rotation;
+      const sc = best.root.scale.x;
+      const cr = Math.cos(rot);
+      const sr = Math.sin(rot);
+      return {
+        shot: best.shot,
+        active,
+        x: clamp(best.root.position.x + (lx * cr - ly * sr) * sc, W * 0.08, W * 0.92),
+        y: clamp(best.root.position.y + (lx * sr + ly * cr) * sc, H * 0.1, H * 0.9),
+        r: lr * sc,
+      };
+    },
+
+    /** Per-shot live transition & filter telemetry for 60fps continuity verification and contact-sheet HUDs. */
+    telemetryAt(t) {
+      const { W, H } = env.metrics();
+      const out = [];
+      for (const s of live.values()) {
+        if (!s.shot) continue;
+        const pose = s.lastPose ?? computeShotCameraPose({
+          shot: s.shot,
+          exitEnd: s.exitEnd,
+          lineInfo: s.lineInfo,
+          safe: s.shot.camera === 'fly' ? safeOf() : null,
+          t,
+          W,
+          H,
+        });
+        const visAlpha = s.root.visible ? +(pose.visualAlpha ?? pose.alpha).toFixed(3) : 0;
+        out.push({
+          id: s.shot.id,
+          paragraph: s.shot.paragraph,
+          fusionScene: s.shot.fusionScene,
+          layout: s.shot.layout,
+          camera: s.shot.camera,
+          transIn: s.shot.transIn,
+          transOut: s.shot.transOut,
+          show: s.shot.show,
+          start: s.shot.start,
+          outAt: s.shot.outAt ?? s.shot.exitStart,
+          visible: Boolean(s.root.visible && visAlpha > 0.002),
+          x: +s.root.position.x.toFixed(1),
+          y: +s.root.position.y.toFixed(1),
+          dx: +(s.root.position.x - W / 2).toFixed(1),
+          dy: +(s.root.position.y - H / 2).toFixed(1),
+          scale: +s.root.scale.x.toFixed(3),
+          rotRad: +s.root.rotation.toFixed(4),
+          rotDeg: +(s.root.rotation * (180 / Math.PI)).toFixed(2),
+          blurPx: +(s.blurPx ?? 0).toFixed(2),
+          rootAlpha: +s.root.alpha.toFixed(3),
+          alpha: visAlpha,
+          hasFilter: Boolean(s.root.filters && s.root.filters.length > 0),
+        });
+      }
+      return out;
+    },
+
     destroy() {
+      this.endWarmUp();
       this.rebuild();
+      for (const f of blurPool) f.destroy();
+      floodTexture?.destroy(true);
+      floodTexture = null;
     },
   };
 };

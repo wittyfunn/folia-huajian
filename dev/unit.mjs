@@ -166,7 +166,7 @@ check('word shots: the main word far larger than the rest, every word across, al
       assert.ok(pieces.length >= 6, `${kind}: ${pieces.length} pieces`);
       const hero = pieces.find((p) => p.role === 'hero');
       const smallest = Math.min(...pieces.map((p) => p.size));
-      const ratio = { tableau: 1.6, lyric: 1.2, cloud: 1.5, shards: 1 }[kind] ?? 2;
+      const ratio = { tableau: 1.6, lyric: 1.2, cloud: 1.5, shards: 1, couplet: 1.3 }[kind] ?? 2;
       assert.ok(hero && hero.size >= smallest * ratio, `${kind}: hero ${hero?.size} vs ${smallest}`);
       for (const p of pieces) assert.ok(Math.abs(p.x) < 1280 * 0.56 && Math.abs(p.y) < 720 * 0.56, `${kind} ${variant}: piece at ${p.x},${p.y}`);
       // Every word is set across (upright words were hard to read).
@@ -600,6 +600,1903 @@ check('director: describe and reanalyze work from settings page before stage mou
   const msg = await director.reanalyze();
   assert.ok(msg.includes('已清除') && !mem.has('dir:fixture:ballad'), msg);
   director.dispose();
+});
+
+check('folium 2.2 & folia 0.8.4: manifest upgraded to folium 2 without <0.8.0 expiry cap', async () => {
+  const fs = await import('node:fs');
+  const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.folium, 2);
+  assert.equal(manifest.version, '1.3.0');
+  assert.ok(!manifest.folia.includes('<0.8.0') && manifest.folia.includes('0.8.0'), manifest.folia);
+  assert.deepEqual(manifest.secrets, ['apiKey']);
+  assert.ok(Array.isArray(manifest.contexts) && manifest.contexts.includes('main'));
+  const clientSrc = fs.readFileSync(new URL('../src/client.mjs', import.meta.url), 'utf8');
+  assert.ok(clientSrc.includes('(hostFolium?.major ?? 1) < 2'), 'client version check must accept folium major 2');
+});
+
+check('lyrics 0.8.4: filters pure-music placeholders, consumes syllables/emptyBeat/ruby, and detects duet roles', async () => {
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { isPureMusicLine, lineRubies } = await import('../src/lyrics.mjs');
+  assert.equal(isPureMusicLine('纯音乐，请欣赏'), true);
+  assert.equal(isPureMusicLine('此歌曲为没有填词的纯音乐，请欣赏'), true);
+  assert.equal(isPureMusicLine('Instrumental'), true);
+  assert.equal(isPureMusicLine('纯音乐里的回忆'), false);
+
+  const filtered = analyzeLyrics([
+    { fullText: '作词：测试', startTime: 0.2, endTime: 1.0 },
+    { fullText: '此歌曲为没有填词的纯音乐，请欣赏', startTime: 2.0, endTime: 10.0 },
+  ]);
+  assert.equal(filtered.sung.length, 0);
+
+  // Word timings survive omitted punctuation in TTML/YRC/QRC word arrays.
+  const punctLine = {
+    fullText: '你好，世界！',
+    startTime: 10,
+    endTime: 14,
+    words: [
+      { text: '你好', startTime: 10.0, endTime: 11.2 },
+      { text: '世界', startTime: 12.0, endTime: 13.6, syllables: [{ text: '世', startTime: 12.0, endTime: 12.5 }, { text: '界', startTime: 12.5, endTime: 13.6, emptyBeat: 2 }] },
+    ],
+  };
+  const pt = charTimings(punctLine);
+  assert.equal(pt.length, 6);
+  assert.ok(Math.abs(pt[0].start - 10.0) < 1e-6 && Math.abs(pt[1].end - 11.2) < 1e-6);
+  assert.ok(Math.abs(pt[3].start - 12.0) < 1e-6 && Math.abs(pt[3].end - 12.5) < 1e-6);
+  assert.equal(pt[4].emptyBeat, 2);
+
+  // Furigana rubies (with okurigana 'け' stripped so 'よあ' centers over '夜明') + duet agentId normalization.
+  const rubies = lineRubies(EXTRA_SONGS.jpduet.lines[0]);
+  assert.equal(rubies.length, 4);
+  assert.equal(rubies[0].text, 'よあ');
+  assert.deepEqual([rubies[0].startChar, rubies[0].endChar], [0, 2]);
+
+  const jpAnalysis = analyzeLyrics(EXTRA_SONGS.jpduet.lines);
+  assert.equal(jpAnalysis.duet, true);
+  assert.equal(jpAnalysis.hasHarmony, true);
+  assert.equal(jpAnalysis.hasSubtitles, true);
+  assert.deepEqual(jpAnalysis.sung.map((it) => it.singer), [1, 2, 1, 2]);
+});
+
+check('palette sanitizer: lifts muddy dark browns and tames harsh neon on calm songs without mutating input', async () => {
+  const { parseColor, sanitizePalette, toHsl } = await import('../src/color.mjs');
+  const raw = ['#5c3d1e', '#ff00ff', '#a8c2dc'];
+  const copy = [...raw];
+  const cleaned = sanitizePalette(raw, { valence: 0.25, energy: 0.35, warmth: 0.4 });
+  assert.deepEqual(raw, copy);
+  const lifted = toHsl(parseColor(cleaned[0]));
+  const tamed = toHsl(parseColor(cleaned[1]));
+  assert.ok(lifted.l >= 0.62, `muddy brown not lifted: L=${lifted.l}`);
+  assert.ok(tamed.s <= 0.6, `neon magenta not tamed on sad song: S=${tamed.s}`);
+});
+
+check('typography 1.3: packByLine never merges distinct lines, Latin words bind kerning groups, and rubies stay above safe size', async () => {
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { layoutShot } = await import('../src/layouts.mjs');
+  const seg = (t) => fallbackSegment({ fullText: t });
+
+  // 3 short lines in orbit/impact must never have pieces from two different lyric lines sharing one row foot.
+  const threeLines = ['旧照片', '你的肩上', '那年夏天'].map((t) => ({ chars: Array.from(t), segments: seg(t) }));
+  for (const kind of ['orbit', 'impact', 'column', 'stairs', 'couplet']) {
+    const { pieces } = layoutShot({ lines: threeLines, layout: kind, m: { W: 1280, H: 720, fs: 47 }, font: (px) => `500 ${px}px sans`, keyword: { line: 1, charIndex: 2, length: 2 }, variant: 0.3, mirror: false });
+    for (let i = 0; i < pieces.length; i += 1) {
+      for (let j = i + 1; j < pieces.length; j += 1) {
+        if (pieces[i].line !== pieces[j].line) {
+          assert.ok(Math.abs(pieces[i].y - pieces[j].y) > 8, `${kind} merged line ${pieces[i].line} and ${pieces[j].line} onto y=${pieces[i].y}`);
+        }
+      }
+    }
+  }
+
+  // Latin words share a non-null wordGroup per word while spaces break groups.
+  const enText = 'Hold on to light';
+  const enLayout = layoutShot({ lines: [{ chars: Array.from(enText), segments: seg(enText) }], layout: 'center', m: { W: 1280, H: 720, fs: 52 }, font: (px) => `500 ${px}px serif`, keyword: null, variant: 0.2, mirror: false });
+  const groups = [...new Set(enLayout.glyphs.map((g) => g.wordGroup))];
+  assert.equal(groups.length, 4, `expected 4 wordGroups for 4 Latin words, got ${JSON.stringify(groups)}`);
+  assert.ok(groups.every(Boolean));
+
+  // Japanese furigana rubies are emitted above kanji spans and stay inside subtitle-aware safeRect.
+  const jpAnalysis = analyzeLyrics(EXTRA_SONGS.jpduet.lines);
+  const jpLines = jpAnalysis.sung.slice(0, 2).map((item) => ({ item, chars: Array.from(item.line.fullText), segments: seg(item.line.fullText) }));
+  const safe = { left: 109, right: 1171, top: 118, bottom: 524, w: 1062, h: 406, cx: 640, cy: 314 };
+  const jpShot = layoutShot({ lines: jpLines, layout: 'page', m: { W: 1280, H: 720, fs: 47, safe }, font: (px) => `400 ${px}px serif`, keyword: null, variant: 0.2, mirror: false, calm: true });
+  assert.ok(jpShot.rubies.length >= 4, `expected rubies, got ${jpShot.rubies.length}`);
+  assert.ok(jpShot.bounds.bottom <= safe.bottom - 360 + 24, `page bottom ${jpShot.bounds.bottom} overflowed subtitle safeRect`);
+});
+
+/* Counts velocity sign flips (reversals) in a 60fps sampled series, ignoring sub-epsilon float noise. */
+const countReversals = (values, eps = 1e-6) => {
+  let flips = 0;
+  let prevSign = 0;
+  for (let i = 1; i < values.length; i += 1) {
+    const delta = values[i] - values[i - 1];
+    if (Math.abs(delta) <= eps) continue;
+    const sign = delta > 0 ? 1 : -1;
+    if (prevSign !== 0 && sign !== prevSign) flips += 1;
+    prevSign = sign;
+  }
+  return flips;
+};
+
+check('dual-engine routing: fastStyle auto routes 烈/world to shutter and 燃 to silk, shutter/silk lock fast passages, and calm/slow stay 100% immune', async () => {
+  const { SHUTTER_TEMPERAMENTS, SILK_TEMPERAMENTS, isShutterShot, isSilkShot, resolveFastEngine } = await import('../src/kinetic.mjs');
+
+  // Unit routing table checks.
+  assert.equal(resolveFastEngine({ calm: false, temperament: 'dramatic', layout: 'impact', pace: 'fast', fastStyle: 'auto' }), 'shutter');
+  assert.equal(resolveFastEngine({ calm: false, temperament: 'punchy', layout: 'world', pace: 'rap', fastStyle: 'auto' }), 'shutter');
+  assert.equal(resolveFastEngine({ calm: false, temperament: 'punchy', layout: 'impact', pace: 'fast', fastStyle: 'auto' }), 'silk');
+  assert.equal(resolveFastEngine({ calm: false, temperament: 'punchy', layout: 'impact', pace: 'fast', fastStyle: 'shutter' }), 'shutter');
+  assert.equal(resolveFastEngine({ calm: false, temperament: 'dramatic', layout: 'world', pace: 'rap', fastStyle: 'silk' }), 'silk');
+  for (const fastStyle of ['auto', 'shutter', 'silk']) {
+    assert.equal(resolveFastEngine({ calm: true, temperament: 'punchy', layout: 'impact', pace: 'fast', fastStyle }), null);
+    assert.equal(resolveFastEngine({ calm: true, temperament: 'dramatic', layout: 'world', pace: 'rap', fastStyle }), null);
+    assert.equal(resolveFastEngine({ calm: false, temperament: 'gentle', layout: 'couplet', pace: 'slow', fastStyle }), null);
+    assert.equal(resolveFastEngine({ calm: false, temperament: 'lyrical', layout: 'orbit', pace: 'mid', fastStyle }), null);
+  }
+
+  // Full plan routing on mixed song: verse 1 = 烈 (dramatic), verse 2 = lyrical (抒), chorus = 燃 (punchy).
+  const analysis = analyzeLyrics(SONGS.anthem.lines);
+  const mixedSections = analysis.paragraphs
+    .filter((p) => p.kind !== 'credits')
+    .map((p, idx) => ({
+      p: p.index,
+      energy: p.kind === 'chorus' ? 0.9 : idx === 0 ? 0.82 : 0.48,
+      motion: p.kind === 'chorus' ? 'punchy' : idx === 0 ? 'dramatic' : 'lyrical',
+      scene: p.kind === 'chorus' ? 'collage' : 'center',
+    }));
+  const mixedDir = validateDirection({ valence: 0.8, energy: 0.84, motif: 'editorial', sections: mixedSections }, analysis);
+
+  const autoPlan = buildPlan({ analysis, direction: mixedDir, seed: 31, segment: fallbackSegment, song: SONGS.anthem.song, fastStyle: 'auto' });
+  const shutterPlan = buildPlan({ analysis, direction: mixedDir, seed: 31, segment: fallbackSegment, song: SONGS.anthem.song, fastStyle: 'shutter' });
+  const silkPlan = buildPlan({ analysis, direction: mixedDir, seed: 31, segment: fallbackSegment, song: SONGS.anthem.song, fastStyle: 'silk' });
+
+  for (const shot of autoPlan.shots) {
+    if (shot.temperament === 'dramatic') {
+      assert.equal(shot.fastEngine, 'shutter');
+      assert.ok(isShutterShot(shot) && !isSilkShot(shot));
+      assert.ok(SHUTTER_TEMPERAMENTS.dramatic.sing.includes(shot.sing), `auto dramatic shot picked ${shot.sing}`);
+    } else if (shot.temperament === 'punchy' && shot.layout !== 'world' && shot.pace !== 'rap') {
+      assert.equal(shot.fastEngine, 'silk');
+      assert.ok(isSilkShot(shot) && !isShutterShot(shot));
+      assert.ok(SILK_TEMPERAMENTS.punchy.sing.includes(shot.sing), `auto punchy shot picked ${shot.sing}`);
+    } else if (shot.temperament === 'lyrical' || shot.temperament === 'gentle') {
+      assert.equal(shot.fastEngine, null);
+      assert.ok(!isShutterShot(shot) && !isSilkShot(shot));
+    }
+  }
+  for (const shot of shutterPlan.shots) {
+    if (shot.temperament === 'dramatic' || shot.temperament === 'punchy') {
+      assert.equal(shot.fastEngine, 'shutter');
+      assert.ok(isShutterShot(shot) && !isSilkShot(shot));
+    } else {
+      assert.equal(shot.fastEngine, null);
+    }
+  }
+  for (const shot of silkPlan.shots) {
+    if (shot.temperament === 'dramatic' || shot.temperament === 'punchy') {
+      assert.equal(shot.fastEngine, 'silk');
+      assert.ok(isSilkShot(shot) && !isShutterShot(shot));
+    } else {
+      assert.equal(shot.fastEngine, null);
+    }
+  }
+
+  // Calm ballad immunity across all 3 fastStyle modes.
+  const balladInfo = planFor('ballad');
+  for (const fastStyle of ['auto', 'shutter', 'silk']) {
+    const bp = buildPlan({ analysis: balladInfo.analysis, direction: balladInfo.direction, seed: 17, segment: fallbackSegment, song: balladInfo.fixture.song, fastStyle });
+    assert.equal(bp.calm, true);
+    assert.ok(bp.shots.every((s) => s.fastEngine === null && !isShutterShot(s) && !isSilkShot(s)), `ballad leaked fastEngine under ${fastStyle}`);
+  }
+});
+
+check('client & stage settings: fastStyle is exposed in VISUAL_SETTINGS and hot-rebuilds live stage without legacy shake sources', async () => {
+  const fs = await import('node:fs');
+  const clientSrc = fs.readFileSync(new URL('../src/client.mjs', import.meta.url), 'utf8');
+  const stageSrc = fs.readFileSync(new URL('../src/stage.mjs', import.meta.url), 'utf8');
+  assert.ok(clientSrc.includes("key: 'fastStyle'") && clientSrc.includes("defaultValue: 'auto'"), 'client.mjs must declare fastStyle visual setting');
+  assert.ok(clientSrc.includes("value: 'shutter'") && clientSrc.includes("value: 'silk'"), 'client.mjs must expose auto/shutter/silk options');
+  assert.ok(stageSrc.includes('fastStyleOf() !== planFastStyle') && stageSrc.includes('applyPlan({ rebuildAll: true })'), 'stage.mjs must hot-rebuild plan when fastStyle changes');
+  assert.ok(!stageSrc.includes('shakeX') && !stageSrc.includes('shakeY') && !stageSrc.includes('rgbKick') && !stageSrc.includes('hits.push'), 'stage.mjs still contains legacy beat shake or RGB kick');
+});
+
+check('engine B (Montage Shutter): 60fps continuous sampling proves 0% entrance overshoot and 0.000000px SING dwell displacement', async () => {
+  globalThis.document ??= { createElement: () => ({ getContext: () => ({ font: '', measureText(text) { const px = Number(/([\d.]+)px/.exec(this.font)?.[1] ?? 10); return { width: [...text].reduce((w, c) => w + (/[\u3000-\u9fff]/u.test(c) ? px : px * 0.55), 0) }; } }) }) };
+  const { ENTER, EXIT, SING, blank, computeShotCameraPose, computeStageCamera, fitStagger, isShutterShot, poolsFor, ranks, sampleGlyphPose } = await import('../src/kinetic.mjs');
+  const { layoutShot, PAGES } = await import('../src/layouts.mjs');
+  const { clamp } = await import('../src/motion.mjs');
+
+  const fastEnterKeys = ['shutterCut', 'shutterFocus', 'shutterRise', 'shutterGather', 'shutterDrop', 'shutterBlade', 'pop', 'drop', 'stamp', 'burst', 'elastic', 'scramble', 'glitch'];
+  for (const key of fastEnterKeys) {
+    const spec = ENTER[key];
+    assert.ok(spec, `missing ENTER.${key}`);
+    const g = { t: 10, id: 42, r1: 0.27, r2: 0.73, r3: 0.61, cx: 0.9, cy: -0.6, dirX: 1, dirY: -1 };
+    const steps = Math.max(12, Math.ceil(spec.dur * 60));
+    const o0 = blank();
+    spec.fn(0, g, o0);
+    let prevDist = Math.hypot(o0.dx, o0.dy);
+    let prevScaleErr = Math.abs(o0.sx - 1) + Math.abs(o0.sy - 1);
+    for (let f = 1; f <= steps; f += 1) {
+      const p = f / steps;
+      g.t = 10 + p * spec.dur;
+      const o = blank();
+      if (p < 1) spec.fn(p, g, o);
+      const dist = Math.hypot(o.dx, o.dy);
+      const scaleErr = Math.abs(o.sx - 1) + Math.abs(o.sy - 1);
+      const dot = o.dx * o0.dx + o.dy * o0.dy;
+      assert.ok(dist <= prevDist + 1e-9, `ENTER.${key} non-monotonic displacement at p=${p.toFixed(3)}`);
+      assert.ok(scaleErr <= prevScaleErr + 1e-9, `ENTER.${key} scale overshoot at p=${p.toFixed(3)}`);
+      assert.ok(dot >= -1e-9, `ENTER.${key} crossed origin at p=${p.toFixed(3)}`);
+      assert.equal(o.rgb, 0);
+      assert.equal(o.scramble, 0);
+      prevDist = dist;
+      prevScaleErr = scaleErr;
+    }
+    assert.ok(prevDist < 1e-12 && prevScaleErr < 1e-12, `ENTER.${key} failed to lock cleanly at p=1`);
+  }
+
+  for (const singKey of ['shutter', 'shutterAccent', 'flash', 'color', 'shake', 'bounce', 'jump']) {
+    const fn = SING[singKey];
+    for (let f = 0; f <= 90; f += 1) {
+      const o = blank();
+      fn(f / 60, 0.65, o, { r1: 0.2, r2: 0.8, r3: 0.4 });
+      assert.equal(o.dx, 0);
+      assert.equal(o.dy, 0);
+      assert.equal(o.rot, 0);
+      assert.equal(o.sx, 1);
+      assert.equal(o.sy, 1);
+    }
+  }
+
+  const anthemAnalysis = analyzeLyrics(SONGS.anthem.lines);
+  const punchySections = anthemAnalysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({ p: p.index, motion: 'punchy', energy: 0.9 }));
+  const punchyShutterPlan = buildPlan({
+    analysis: anthemAnalysis,
+    direction: validateDirection({ valence: 0.86, energy: 0.88, motif: 'geometric', sections: punchySections }, anthemAnalysis),
+    seed: 11,
+    segment: fallbackSegment,
+    song: SONGS.anthem.song,
+    tempo: { bpm: 138, confidence: 0.92 },
+    fastStyle: 'shutter',
+  });
+
+  const rapLines = SONGS.anthem.lines.map((line) => ({ ...line, endTime: line.startTime + 1.25, words: undefined }));
+  const rapAnalysis = analyzeLyrics(rapLines);
+  const dramaticSections = rapAnalysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({ p: p.index, motion: 'dramatic', energy: 0.84 }));
+  const dramaticAutoPlan = buildPlan({
+    analysis: rapAnalysis,
+    direction: validateDirection({ valence: 0.34, energy: 0.82, motif: 'editorial', sections: dramaticSections }, rapAnalysis),
+    seed: 19,
+    segment: fallbackSegment,
+    song: SONGS.anthem.song,
+    tempo: { bpm: 148, confidence: 0.9 },
+    fastStyle: 'auto',
+  });
+
+  const W = 1280;
+  const H = 720;
+  const safe = { left: 108.8, right: 1171.2, top: 68.4, bottom: 604.8, w: 1062.4, h: 536.4, cx: 640, cy: 326.9 };
+
+  for (let f = 0; f < 600; f += 1) {
+    const cam = computeStageCamera({ t: f / 60, W, H, seed: 11, energy: 0.92, motion: 1.2, driftScale: 0, dolly: 0 });
+    assert.equal(cam.x, W / 2);
+    assert.equal(cam.y, H / 2);
+    assert.equal(cam.scale, 1);
+  }
+
+  let sampledFrames = 0;
+  let maxDwellDispPx = 0;
+  let maxDwellRotRad = 0;
+
+  for (const [label, testAnalysis, testPlan] of [['punchy-shutter', anthemAnalysis, punchyShutterPlan], ['dramatic-auto', rapAnalysis, dramaticAutoPlan]]) {
+    for (const shot of testPlan.shots) {
+      assert.ok(isShutterShot(shot), `${label} ${shot.id} should activate Montage Shutter`);
+      const pools = poolsFor({ temperament: shot.temperament, fastEngine: shot.fastEngine, calm: shot.calm });
+      const shotLines = shot.items.map((idx) => {
+        const item = testAnalysis.items[idx];
+        return { item, chars: Array.from(String(item.line.fullText ?? '')), segments: fallbackSegment(item.line), timings: charTimings(item.line) };
+      });
+      const { glyphs: placed, pieces } = layoutShot({
+        lines: shotLines,
+        layout: shot.layout,
+        m: { W, H, fs: 47.5, safe },
+        font: (px) => `700 ${px}px sans`,
+        keyword: shot.keyword,
+        variant: shot.variant,
+        mirror: shot.mirror,
+        calm: false,
+      });
+      const rawTimings = placed.map((g) => shotLines[g.line].timings[g.ci] ?? { start: shotLines[g.line].item.start, end: shotLines[g.line].item.end });
+      for (const piece of pieces) {
+        const own = piece.glyphs.map((idx) => rawTimings[idx]);
+        piece.first = own.length ? Math.min(...own.map((tm) => tm.start)) : shot.start;
+        piece.last = own.length ? Math.max(...own.map((tm) => tm.end)) : shot.sungEnd;
+      }
+      const enterDuration = clamp(ENTER[shot.enter].dur, 0.15, 0.36);
+      const byLine = shotLines.map(() => []);
+      placed.forEach((g, i) => byLine[g.line].push(i));
+      const lineShow = shotLines.map(({ item }) => Math.max(shot.show, item.start - pools.lead));
+      const rankOf = new Array(placed.length).fill(0);
+      const staggerOf = shotLines.map((line, li) => {
+        const order = ranks(shot.order, byLine[li].length, hashString(shot.id) + li);
+        byLine[li].forEach((idx, k) => { rankOf[idx] = order[k]; });
+        return fitStagger(shot.enter, Math.max(0, ...order), pools.stagger, Math.max(0.05, line.item.start - lineShow[li] - 0.015)).stagger;
+      });
+      const pastAt = shotLines.map((line, li) => (
+        li < shotLines.length - 1
+          ? (shot.layout === 'world'
+            ? Math.max(line.item.end - 0.02, shotLines[li + 1].item.start - 0.24)
+            : shotLines[li + 1].item.start - 0.1)
+          : Infinity
+      ));
+      const isPage = PAGES.includes(shot.layout);
+      const lineInfo = shotLines.map((line, li) => {
+        const own = pieces.filter((p) => p.line === li);
+        return {
+          x: own.length ? own.reduce((s, p) => s + p.x, 0) / own.length : 0,
+          y: own[0]?.y ?? 0,
+          minX: own.length ? Math.min(...own.map((p) => p.x - p.w / 2)) : -60,
+          maxX: own.length ? Math.max(...own.map((p) => p.x + p.w / 2)) : 60,
+          at: line.item.start,
+        };
+      });
+      const exitDur = EXIT[shot.exit]?.dur ?? 0.42;
+      const exitEnd = shot.exitStart + 0.36 + exitDur;
+
+      for (let gi = 0; gi < placed.length; gi += Math.max(1, Math.floor(placed.length / 8))) {
+        const g = placed[gi];
+        const piece = pieces[g.piece];
+        const tm = rawTimings[gi];
+        const enterAt = shot.mode === 'sung'
+          ? Math.max(shot.show, (isPage ? tm.start : piece.first) - enterDuration - 0.015)
+          : lineShow[g.line] + rankOf[gi] * staggerOf[g.line];
+        const enterDur = clamp(tm.start - enterAt - 0.005, 0.09, enterDuration);
+        const glyphSpec = {
+          ...g,
+          id: gi + 1,
+          r1: 0.31,
+          r2: 0.67,
+          r3: 0.49,
+          cx: (piece.x - g.x) / g.size,
+          cy: (piece.y - g.y) / g.size,
+          offX: piece.enterX ?? 0,
+          offY: piece.enterY ?? 0,
+          start: tm.start,
+          end: tm.end,
+          enterAt,
+          enterDur,
+          exitAt: shot.exitStart,
+          exitDur,
+          pastAt: pastAt[g.line],
+        };
+        const nextFlyScroll = shot.camera === 'fly' && g.line + 1 < lineInfo.length ? lineInfo[g.line + 1].at - 0.37 : Infinity;
+        const dwellStart = Math.max(shot.start, tm.start) + 0.002;
+        const dwellEnd = Math.min(shot.exitStart - 0.01, pastAt[g.line] - 0.01, nextFlyScroll, tm.end + 0.25);
+        if (dwellEnd <= dwellStart + 1 / 30) continue;
+
+        let anchorScreenX = null;
+        let anchorScreenY = null;
+        let anchorRot = null;
+        const xs = [];
+        const ys = [];
+        for (let t = dwellStart; t <= dwellEnd; t += 1 / 60) {
+          const gp = sampleGlyphPose({ shot, glyph: glyphSpec, piece, t, motion: 1.2 });
+          const cp = computeShotCameraPose({ shot, exitEnd, lineInfo, safe, t, W, H });
+          const screenX = cp.x + gp.x * cp.scale;
+          const screenY = cp.y + gp.y * cp.scale;
+          const totalRot = cp.rotation + gp.rotation;
+          sampledFrames += 1;
+          xs.push(screenX);
+          ys.push(screenY);
+          if (anchorScreenX === null) {
+            anchorScreenX = screenX;
+            anchorScreenY = screenY;
+            anchorRot = totalRot;
+          } else {
+            const disp = Math.hypot(screenX - anchorScreenX, screenY - anchorScreenY);
+            const rotErr = Math.abs(totalRot - anchorRot);
+            maxDwellDispPx = Math.max(maxDwellDispPx, disp);
+            maxDwellRotRad = Math.max(maxDwellRotRad, rotErr);
+            assert.ok(disp < 1e-7, `${label} ${shot.id} moved ${disp}px during SING dwell`);
+            assert.ok(rotErr < 1e-7, `${label} ${shot.id} rotated ${rotErr}rad during SING dwell`);
+          }
+        }
+        assert.equal(countReversals(xs), 0);
+        assert.equal(countReversals(ys), 0);
+      }
+    }
+  }
+  assert.ok(sampledFrames >= 400, `expected >=400 60fps dwell samples, got ${sampledFrames}`);
+  assert.equal(maxDwellDispPx, 0);
+  assert.equal(maxDwellRotRad, 0);
+});
+
+check('engine B (Montage Shutter): crisp 35ms optical shutter spotlight & 3-layer Z-axis depth parallax', async () => {
+  const { easeShutter } = await import('../src/motion.mjs');
+  const { SING, blank, computeShotCameraPose, sampleGlyphPose } = await import('../src/kinetic.mjs');
+
+  assert.equal(easeShutter(0), 0);
+  assert.equal(easeShutter(1), 1);
+  assert.ok(easeShutter(0.25) > 0.82 && easeShutter(0.5) > 0.96, `easeShutter too sluggish: ${easeShutter(0.25)}`);
+
+  const lit = blank();
+  SING.shutterAccent(0.035, 0.5, lit);
+  assert.ok(lit.glow > 0.55 && lit.tint > 0.85);
+  assert.equal(lit.dx, 0);
+  assert.equal(lit.dy, 0);
+
+  const shot = { show: 9.5, start: 10.0, exitStart: 13.0, temperament: 'dramatic', fastEngine: 'shutter', calm: false, camera: 'focus', transIn: 'shutterIn', transOut: 'depthOut', mirror: false, dir: { x: 1, y: 0 }, nextDir: { x: 1, y: 0 } };
+  const pre = computeShotCameraPose({ shot, exitEnd: 13.8, lineInfo: [], safe: null, t: 9.56, W: 1280, H: 720 });
+  const dwell = computeShotCameraPose({ shot, exitEnd: 13.8, lineInfo: [], safe: null, t: 11.2, W: 1280, H: 720 });
+  const out = computeShotCameraPose({ shot, exitEnd: 13.8, lineInfo: [], safe: null, t: 13.32, W: 1280, H: 720 });
+  assert.ok(pre.scale > 1.01 && pre.transBlur > 0.05);
+  assert.equal(dwell.scale, 1);
+  assert.equal(dwell.x, 640);
+  assert.equal(dwell.y, 360);
+  assert.equal(dwell.rotation, 0);
+  assert.ok(out.scale < 0.96 && out.y > 360 && out.transBlur > 0.25);
+
+  const piece = { x: 0, y: -60, size: 54 };
+  const pastGlyph = { x: 40, y: -60, size: 54, rotation: 0, start: 10.0, end: 10.8, enterAt: 9.6, enterDur: 0.3, exitAt: 13.0, exitDur: 0.4, pastAt: 11.0 };
+  const duringLine = sampleGlyphPose({ shot: { ...shot, enter: 'shutterCut', sing: 'shutter', exit: 'depthRecede', layout: 'impact' }, glyph: pastGlyph, piece, t: 10.5 });
+  const afterLine = sampleGlyphPose({ shot: { ...shot, enter: 'shutterCut', sing: 'shutter', exit: 'depthRecede', layout: 'impact' }, glyph: pastGlyph, piece, t: 11.7 });
+  assert.equal(duringLine.sx, 1);
+  assert.ok(Math.abs(afterLine.sx - 0.945) < 1e-6 && afterLine.y > duringLine.y);
+});
+
+check('engine A (Anamorphic Silk): 60fps continuous sampling of entrances, singing & exits has 0 jitter reversals', async () => {
+  const { ENTER, EXIT, SILK_TEMPERAMENTS, SING, blank, computePieceMotion, isSilkShot } = await import('../src/kinetic.mjs');
+  const glyphCtx = { t: 10, id: 42, r1: 0.27, r2: 0.73, r3: 0.41, cx: 0.85, cy: -0.55, dirX: 1, dirY: -1 };
+
+  const enterNames = new Set([
+    ...SILK_TEMPERAMENTS.dramatic.enter,
+    ...SILK_TEMPERAMENTS.punchy.enter,
+    'wave', 'flip', 'stretch', 'rise', 'spiral', 'slide', 'zoom',
+  ]);
+  for (const name of enterNames) {
+    const spec = ENTER[name];
+    assert.ok(spec, `missing ENTER.${name}`);
+    const dxs = [];
+    const dys = [];
+    const rots = [];
+    const steps = Math.max(24, Math.ceil(spec.dur * 60));
+    for (let f = 0; f <= steps; f += 1) {
+      const p = f / steps;
+      const o = blank();
+      spec.fn(p, { ...glyphCtx, t: 10 + f / 60 }, o);
+      dxs.push(o.dx);
+      dys.push(o.dy);
+      rots.push(o.rot);
+      assert.equal(o.rgb, 0);
+      assert.equal(o.scramble, 0);
+    }
+    assert.equal(countReversals(dxs), 0, `ENTER.${name} dx reversals`);
+    assert.equal(countReversals(dys), 0, `ENTER.${name} dy reversals`);
+    assert.equal(countReversals(rots), 0, `ENTER.${name} rot reversals`);
+  }
+
+  const singNames = new Set([...SILK_TEMPERAMENTS.dramatic.sing, ...SILK_TEMPERAMENTS.punchy.sing]);
+  for (const name of singNames) {
+    const fn = SING[name];
+    assert.ok(fn, `missing SING.${name}`);
+    const scales = [];
+    for (let f = 0; f <= 90; f += 1) {
+      const s = f / 60;
+      const o = blank();
+      fn(s, 0.42, o, glyphCtx);
+      scales.push(o.sx);
+      assert.equal(o.dx, 0, `SING.${name} displaced dx`);
+      assert.equal(o.dy, 0, `SING.${name} displaced dy`);
+      assert.equal(o.rot, 0, `SING.${name} rotated`);
+    }
+    const peakScale = Math.max(...scales);
+    assert.ok(peakScale >= 1.03 && peakScale <= 1.05, `SING.${name} scale peak ${peakScale}`);
+    assert.ok(countReversals(scales) <= 1, `SING.${name} scale oscillated`);
+  }
+
+  const exitNames = new Set([...SILK_TEMPERAMENTS.dramatic.exit, ...SILK_TEMPERAMENTS.punchy.exit, 'blink', 'dissolve', 'ascend', 'shrink', 'fall']);
+  for (const name of exitNames) {
+    const spec = EXIT[name];
+    const dxs = [];
+    const dys = [];
+    const alphas = [];
+    for (let f = 0; f <= 48; f += 1) {
+      const p = f / 48;
+      const o = blank();
+      spec.fn(p, { ...glyphCtx, t: 20 + f / 60 }, o);
+      dxs.push(o.dx);
+      dys.push(o.dy);
+      alphas.push(o.alpha);
+    }
+    assert.equal(countReversals(dxs), 0, `EXIT.${name} dx reversals`);
+    assert.equal(countReversals(dys), 0, `EXIT.${name} dy reversals`);
+    assert.equal(countReversals(alphas), 0, `EXIT.${name} alpha flickered`);
+  }
+
+  // Piece-level silk motion on lyric / cloud / shards has 0 high-frequency swimming reversals.
+  for (const layout of ['lyric', 'cloud', 'shards']) {
+    const shot = { layout, show: 10, start: 10.5, exitStart: 14.5, temperament: 'punchy', fastEngine: 'silk', calm: false };
+    assert.ok(isSilkShot(shot));
+    const piece = { size: 56, order: 2, index: 2, first: 11.2, last: 12.1 };
+    const dxs = [];
+    const dys = [];
+    const rots = [];
+    for (let f = 0; f <= 240; f += 1) {
+      const m = computePieceMotion(shot, piece, 10 + f / 60, { rot: 0, scale: 1, dx: 0, dy: 0, alpha: 1 });
+      dxs.push(m.dx);
+      dys.push(m.dy);
+      rots.push(m.rot);
+    }
+    assert.equal(countReversals(dxs), 0, `Silk pieceMotion(${layout}) dx reversals`);
+    assert.equal(countReversals(dys), 0, `Silk pieceMotion(${layout}) dy reversals`);
+    assert.equal(countReversals(rots), 0, `Silk pieceMotion(${layout}) rot reversals`);
+  }
+});
+
+check('engine A (Anamorphic Silk): 60fps 150 BPM drum barrage has 0.000px XY beat shake and critically-damped axial dolly breath', async () => {
+  const { computeStageCamera, stepDollyBreath } = await import('../src/kinetic.mjs');
+  const dt = 1 / 60;
+  const beatPeriod = 60 / 150;
+  for (const [label, beatGain] of [['烈-silk (0.82)', 0.82], ['燃-silk (1.0)', 1.0]]) {
+    const state = { dollyTarget: 0, dolly: 0, bloomTarget: 0, pulse: 0 };
+    const camXs = [];
+    const camYs = [];
+    let maxBeatXYDiffPx = 0;
+    let maxStepJump = 0;
+    let prevDolly = 0;
+    for (let f = 0; f < 360; f += 1) {
+      const t = 12 + f * dt;
+      const isKick = Math.floor(t / beatPeriod) > Math.floor((t - dt) / beatPeriod);
+      const onset = isKick ? 0.96 : 0;
+      stepDollyBreath(state, { onset, beatGain, dt });
+      maxStepJump = Math.max(maxStepJump, Math.abs(state.dolly - prevDolly));
+      prevDolly = state.dolly;
+      const loudCam = computeStageCamera({ t, W: 1280, H: 720, seed: 19, energy: 0.88, motion: 1, driftScale: 1, dolly: state.dolly });
+      const silentCam = computeStageCamera({ t, W: 1280, H: 720, seed: 19, energy: 0.88, motion: 1, driftScale: 1, dolly: 0 });
+      maxBeatXYDiffPx = Math.max(maxBeatXYDiffPx, Math.hypot(loudCam.x - silentCam.x, loudCam.y - silentCam.y));
+      camXs.push(loudCam.x);
+      camYs.push(loudCam.y);
+      assert.ok(state.dolly >= 0 && state.dolly <= 0.0165, `${label} dolly out of bounds: ${state.dolly}`);
+    }
+    assert.equal(maxBeatXYDiffPx, 0, `${label} drum barrage caused XY camera displacement`);
+    assert.equal(countReversals(camXs), 0, `${label} stage X reversals in 6s window`);
+    assert.equal(countReversals(camYs), 0, `${label} stage Y reversals in 6s window`);
+    assert.ok(maxStepJump < 0.0048, `${label} dolly had harsh instant step jump ${maxStepJump}`);
+
+    const one = { dollyTarget: 0, dolly: 0, bloomTarget: 0, pulse: 0 };
+    const singleHitDolly = [];
+    for (let f = 0; f < 90; f += 1) {
+      stepDollyBreath(one, { onset: f === 0 ? 1.0 : 0, beatGain, dt });
+      singleHitDolly.push(one.dolly);
+    }
+    const peak = Math.max(...singleHitDolly);
+    assert.ok(peak > 0.005 && peak <= 0.016, `${label} single-beat dolly peak ${peak}`);
+    assert.equal(countReversals(singleHitDolly), 1, `${label} single-beat dolly rang/oscillated`);
+  }
+});
+
+check('dual-engine boundary isolation: backlightLayer sweep & density damping in Silk vs shutterRail caliper in Shutter', async () => {
+  const fs = await import('node:fs');
+  const { glowDensityScaleFor } = await import('../src/kinetic.mjs');
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+
+  assert.equal(glowDensityScaleFor({ layout: 'world', lineChars: 4, pieceChars: 2 }), 0.48);
+  assert.equal(glowDensityScaleFor({ layout: 'impact', lineChars: 9, pieceChars: 2 }), 0.48);
+  assert.equal(glowDensityScaleFor({ layout: 'orbit', lineChars: 6, pieceChars: 2 }), 0.52);
+  assert.equal(glowDensityScaleFor({ layout: 'orbit', lineChars: 5, pieceChars: 3 }), 0.55);
+  assert.equal(glowDensityScaleFor({ layout: 'hero', lineChars: 3, pieceChars: 2 }), 0.82);
+
+  assert.ok(shotsSrc.includes('root.addChild(backlightLayer, back, shadowLayer, glowLayer, rgbLayer, sharpLayer, front)'), 'backlightLayer must be strictly bottom-most below sharpLayer');
+  assert.ok(shotsSrc.includes('if (isSilk)') && shotsSrc.includes('Math.min(0.135') && shotsSrc.includes('Math.min(0.155'), 'anamorphicSweep must be gated strictly on isSilk with 0.135/0.155 caps');
+  assert.ok(shotsSrc.includes("if (isShutter) kinds.push('shutterRail')") && shotsSrc.includes('if (!s.isShutter) return 0;'), 'shutterRail & hairline beatPulse must be gated strictly on isShutter');
+  assert.ok(shotsSrc.includes('isWorld && isShutter ? 0.215'), 'shutter world sheet must apply v2 0.215 slate recession');
+});
+
+check('legacy cache compatibility: cached v1/v2 mod-data directions (烈/燃 & dramatic/punchy) remap seamlessly without AI calls', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { normalizeMotion } = await import('../src/direction.mjs');
+  const { isShutterShot, isSilkShot } = await import('../src/kinetic.mjs');
+
+  assert.equal(normalizeMotion('静'), 'gentle');
+  assert.equal(normalizeMotion('抒'), 'lyrical');
+  assert.equal(normalizeMotion('烈'), 'dramatic');
+  assert.equal(normalizeMotion('张力'), 'dramatic');
+  assert.equal(normalizeMotion('燃'), 'punchy');
+  assert.equal(normalizeMotion('dramatic'), 'dramatic');
+  assert.equal(normalizeMotion('punchy'), 'punchy');
+
+  const analysis = analyzeLyrics(SONGS.anthem.lines);
+  const fp = lyricFingerprint(analysis);
+  const cachedSections = analysis.paragraphs
+    .filter((p) => p.kind !== 'credits')
+    .map((p, idx) => ({
+      p: p.index,
+      motion: p.kind === 'chorus' ? '燃' : (idx % 2 === 0 ? '烈' : '抒'),
+      energy: p.kind === 'chorus' ? 0.88 : (idx % 2 === 0 ? 0.82 : 0.46),
+      scene: p.kind === 'chorus' ? 'collage' : 'hero',
+    }));
+  const mem = new Map([[
+    'dir:fixture:anthem',
+    { fp, d: { v: 1, src: 'ai', summary: '缓存快歌', valence: 0.78, energy: 0.84, warmth: 0.75, palette: [], weather: 'dust', sections: cachedSections } },
+  ]]);
+  let fetched = 0;
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => 'sk-test' },
+    net: { fetch: async () => { fetched += 1; throw new Error('must not call AI'); } },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, v), delete: async (k) => mem.delete(k) },
+    playback: {},
+    omni: {},
+  };
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => ({ ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 }) });
+  const handle = director.attach({ song: SONGS.anthem.song, lines: SONGS.anthem.lines, theme: SONGS.anthem.theme, duration: SONGS.anthem.duration, live: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(handle.entry.status, 'cached');
+  assert.equal(fetched, 0);
+
+  const bannedEnters = new Set(['pop', 'drop', 'stamp', 'burst', 'elastic', 'scramble', 'glitch']);
+  const bannedSings = new Set(['shake', 'bounce', 'jump']);
+  const bannedExits = new Set(['blink', 'scatter']);
+  const bannedTrans = new Set(['flash', 'glitch']);
+
+  for (const fastStyle of ['auto', 'shutter', 'silk']) {
+    const remapped = buildPlan({ analysis, direction: handle.direction, seed: 23, segment: fallbackSegment, song: SONGS.anthem.song, fastStyle });
+    for (const shot of remapped.shots) {
+      assert.ok(!bannedEnters.has(shot.enter), `${fastStyle}: banned enter ${shot.enter}`);
+      assert.ok(!bannedSings.has(shot.sing), `${fastStyle}: banned sing ${shot.sing}`);
+      assert.ok(!bannedExits.has(shot.exit), `${fastStyle}: banned exit ${shot.exit}`);
+      assert.ok(!bannedTrans.has(shot.transIn) && !bannedTrans.has(shot.transOut), `${fastStyle}: banned transition ${shot.transIn}/${shot.transOut}`);
+      if (fastStyle === 'auto' && shot.temperament === 'dramatic') assert.ok(isShutterShot(shot));
+      if (fastStyle === 'auto' && shot.temperament === 'punchy' && shot.layout !== 'world') assert.ok(isSilkShot(shot));
+    }
+  }
+  director.dispose();
+});
+
+check('world 浮名 top-edge 8% safe alpha mask reaches exact maxAlpha = 0.000 before top edge', async () => {
+  const { worldEdgeMask } = await import('../src/kinetic.mjs');
+  const H = 720;
+  const safeTop = 68.4;
+  const safeBottom = 604.8;
+  const glyphSize = 68;
+  const rootY = 332;
+  const rootScaleY = 1.02;
+
+  assert.equal(worldEdgeMask({ localY: 0, glyphSize, rootY, rootScaleY, H, safeTop, safeBottom }), 1);
+  assert.equal(worldEdgeMask({ localY: -125, glyphSize, rootY, rootScaleY, H, safeTop, safeBottom }), 1);
+
+  const pxHalf = glyphSize * rootScaleY * 0.64;
+  let maxTopBandAlpha = 0;
+  for (const topEdge of [H * 0.08, H * 0.06, H * 0.03, 12, 0, -20]) {
+    const localY = (topEdge + pxHalf - rootY) / rootScaleY;
+    const mask = worldEdgeMask({ localY, glyphSize, rootY, rootScaleY, H, safeTop, safeBottom });
+    maxTopBandAlpha = Math.max(maxTopBandAlpha, mask);
+    assert.equal(mask, 0, `topEdge=${topEdge.toFixed(1)}px leaked mask=${mask}`);
+  }
+  assert.equal(maxTopBandAlpha, 0);
+
+  let prev = 1;
+  for (let screenY = 220; screenY >= 0; screenY -= 2) {
+    const localY = (screenY - rootY) / rootScaleY;
+    const a = worldEdgeMask({ localY, glyphSize, rootY, rootScaleY, H, safeTop, safeBottom });
+    assert.ok(a <= prev + 1e-9, `non-monotonic worldEdgeMask at screenY=${screenY}`);
+    prev = a;
+  }
+  assert.equal(worldEdgeMask({ localY: (H * 0.08 - rootY) / rootScaleY, glyphSize, rootY, rootScaleY, H, safeTop, safeBottom }), 0);
+});
+
+check('softReveal & all 27 ENTER vocabularies: C1 zero-slope mist envelope with 0 step jumps and 0 reversals at 60fps', async () => {
+  const { softReveal } = await import('../src/motion.mjs');
+  const { ENTER, blank } = await import('../src/kinetic.mjs');
+
+  assert.equal(softReveal(-0.2), 0);
+  assert.equal(softReveal(0), 0);
+  assert.equal(softReveal(1), 1);
+  assert.equal(softReveal(1.2), 1);
+  assert.ok(softReveal(1 / 60) < 0.006, `softReveal initial frame jump too large: ${softReveal(1 / 60)}`);
+  assert.ok(softReveal(0.15) >= 0.07 && softReveal(0.15) <= 0.14, `softReveal(0.15)=${softReveal(0.15)}`);
+  assert.ok(softReveal(0.35) >= 0.28 && softReveal(0.35) <= 0.42, `softReveal(0.35)=${softReveal(0.35)}`);
+  assert.ok(softReveal(0.65) >= 0.7 && softReveal(0.65) <= 0.84, `softReveal(0.65)=${softReveal(0.65)}`);
+
+  let prevS = 0;
+  let maxSlope = 0;
+  for (let i = 1; i <= 600; i += 1) {
+    const p = i / 600;
+    const v = softReveal(p);
+    assert.ok(v >= prevS - 1e-12, `softReveal non-monotonic at p=${p}`);
+    maxSlope = Math.max(maxSlope, (v - prevS) * 600);
+    prevS = v;
+  }
+  assert.ok(maxSlope < 1.5, `softReveal peak normalized slope ${maxSlope} exceeds smoothstep 1.50 bound`);
+
+  const g = { t: 10, id: 17, r1: 0.33, r2: 0.68, r3: 0.51, cx: 0.75, cy: -0.45, dirX: 1, dirY: -1 };
+  const enterKeys = Object.keys(ENTER);
+  assert.ok(enterKeys.length >= 27, `expected >=27 ENTER definitions, got ${enterKeys.length}`);
+  for (const key of enterKeys) {
+    const spec = ENTER[key];
+    // Sample across a realistic minimum reveal window (>=0.50s = 30 frames at 60fps).
+    const revealDur = Math.max(0.5, spec.dur);
+    const frames = Math.ceil(revealDur * 60);
+    const alphas = [];
+    for (let f = 0; f <= frames; f += 1) {
+      const p = f / frames;
+      const o = blank();
+      if (p < 1) spec.fn(p, { ...g, t: 10 + f / 60 }, o);
+      alphas.push(o.alpha);
+    }
+    assert.equal(alphas[0], 0, `ENTER.${key} did not start at alpha=0`);
+    assert.equal(alphas[alphas.length - 1], 1, `ENTER.${key} did not land on alpha=1`);
+    assert.ok(alphas[1] < 0.015, `ENTER.${key} popped on frame 1 with alpha=${alphas[1]}`);
+    assert.equal(countReversals(alphas), 0, `ENTER.${key} alpha had reversals`);
+    let maxStep = 0;
+    for (let i = 1; i < alphas.length; i += 1) maxStep = Math.max(maxStep, alphas[i] - alphas[i - 1]);
+    assert.ok(maxStep <= 0.052, `ENTER.${key} max 60fps alpha step ${maxStep.toFixed(4)} too abrupt`);
+  }
+});
+
+check('unified soft-mist reveal schedule: 0 shots use mode "sung", no random char order, and shots.mjs has no vocalAt reveal gate', async () => {
+  const fs = await import('node:fs');
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { ENTER, SHUTTER_TEMPERAMENTS, SILK_TEMPERAMENTS, TEMPERAMENTS, orderFor } = await import('../src/kinetic.mjs');
+
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(!shotsSrc.includes("shot.mode === 'sung'"), 'shots.mjs must not gate glyph emergence on mode === sung');
+
+  for (const table of [TEMPERAMENTS, SHUTTER_TEMPERAMENTS, SILK_TEMPERAMENTS]) {
+    for (const [name, pool] of Object.entries(table)) {
+      assert.ok(pool.mode.every(([m]) => m === 'line'), `${name} still lists non-line mode ${JSON.stringify(pool.mode)}`);
+    }
+  }
+
+  for (const enter of Object.keys(ENTER)) {
+    for (let k = 0; k < 20; k += 1) {
+      assert.equal(orderFor(enter, k / 20), 'forward', `orderFor(${enter}) must strictly enforce forward reading order`);
+    }
+  }
+
+  const allFixtures = [...Object.values(SONGS), EXTRA_SONGS.jpduet];
+  for (const fixture of allFixtures) {
+    const analysis = analyzeLyrics(fixture.lines);
+    const { user } = buildPrompt({ analysis, song: fixture.song, theme: fixture.theme, duration: fixture.duration });
+    const direction = validateDirection(fakeAiAnswer(fixture, user), analysis);
+    for (const fastStyle of ['auto', 'shutter', 'silk']) {
+      const plan = buildPlan({ analysis, direction, seed: 29, segment: fallbackSegment, song: fixture.song, fastStyle });
+      assert.ok(plan.shots.every((s) => s.mode === 'line'), `${fixture.song.id} (${fastStyle}) emitted non-line shot mode`);
+    }
+  }
+});
+
+check('60fps full-pipeline opacity audit: floating layouts, pages, syllables, shutter & silk have 0 vocal-timestamp alpha=0 pops and smooth frame-to-frame envelopes', async () => {
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { ENTER, EXIT, computeShotCameraPose, fitStagger, isShutterShot, poolsFor, ranks, revealDurationFor, sampleGlyphPose, worldEdgeMask } = await import('../src/kinetic.mjs');
+  const { PAGES, layoutShot } = await import('../src/layouts.mjs');
+  const { clamp } = await import('../src/motion.mjs');
+
+  const W = 1280;
+  const H = 720;
+  const safe = { left: 108.8, right: 1171.2, top: 68.4, bottom: 604.8, w: 1062.4, h: 536.4, cx: 640, cy: 326.9 };
+
+  // Build a comprehensive suite covering floating slow songs, multi-syllable karaoke with punctuation/emptyBeat/rubies,
+  // English wordGroups, rapid rap world sheet, and both Shutter & Silk fast engines across dark/daylight/transparent themes.
+  const karaokeSyllableLines = [
+    {
+      fullText: '月色轻轻落下来 漫过窗台',
+      startTime: 6.0,
+      endTime: 10.6,
+      isChorus: false,
+      renderHints: { rawDuration: 4.6, timingClass: 'normal', renderEndTime: 11.2 },
+      words: [
+        { text: '月色', startTime: 6.0, endTime: 6.7, syllables: [{ text: '月', startTime: 6.0, endTime: 6.32 }, { text: '色', startTime: 6.32, endTime: 6.7 }] },
+        { text: '轻轻', startTime: 6.7, endTime: 7.4, syllables: [{ text: '轻', startTime: 6.7, endTime: 7.02 }, { text: '轻', startTime: 7.02, endTime: 7.4 }] },
+        { text: '落下来', startTime: 7.4, endTime: 8.5, syllables: [{ text: '落', startTime: 7.4, endTime: 7.72 }, { text: '下', startTime: 7.72, endTime: 8.05 }, { text: '来', startTime: 8.05, endTime: 8.5, emptyBeat: 1 }] },
+        { text: '漫过', startTime: 8.85, endTime: 9.6, syllables: [{ text: '漫', startTime: 8.85, endTime: 9.2 }, { text: '过', startTime: 9.2, endTime: 9.6 }] },
+        { text: '窗台', startTime: 9.6, endTime: 10.6, syllables: [{ text: '窗', startTime: 9.6, endTime: 10.05 }, { text: '台', startTime: 10.05, endTime: 10.6 }] },
+      ],
+    },
+    {
+      fullText: '风吹起微光 把黑夜慢慢照亮',
+      startTime: 11.1,
+      endTime: 15.6,
+      isChorus: true,
+      renderHints: { rawDuration: 4.5, timingClass: 'normal', renderEndTime: 16.2 },
+      words: [
+        { text: '风吹起', startTime: 11.1, endTime: 12.0, syllables: [{ text: '风', startTime: 11.1, endTime: 11.38 }, { text: '吹', startTime: 11.38, endTime: 11.68 }, { text: '起', startTime: 11.68, endTime: 12.0 }] },
+        { text: '微光', startTime: 12.0, endTime: 12.85, syllables: [{ text: '微', startTime: 12.0, endTime: 12.38 }, { text: '光', startTime: 12.38, endTime: 12.85, emptyBeat: 1 }] },
+        { text: '把黑夜', startTime: 13.15, endTime: 14.1, syllables: [{ text: '把', startTime: 13.15, endTime: 13.42 }, { text: '黑', startTime: 13.42, endTime: 13.74 }, { text: '夜', startTime: 13.74, endTime: 14.1 }] },
+        { text: '慢慢照亮', startTime: 14.1, endTime: 15.6, syllables: [{ text: '慢', startTime: 14.1, endTime: 14.42 }, { text: '慢', startTime: 14.42, endTime: 14.76 }, { text: '照', startTime: 14.76, endTime: 15.12 }, { text: '亮', startTime: 15.12, endTime: 15.6 }] },
+      ],
+    },
+  ];
+
+  const rapLines = SONGS.anthem.lines.map((l) => ({ ...l, endTime: l.startTime + 1.25, words: undefined }));
+  const cases = [
+    { label: 'ballad-calm', lines: SONGS.ballad.lines, song: SONGS.ballad.song, theme: SONGS.ballad.theme, fastStyle: 'auto', daylight: false, transparent: false },
+    { label: 'anthem-shutter', lines: SONGS.anthem.lines, song: SONGS.anthem.song, theme: SONGS.anthem.theme, fastStyle: 'shutter', daylight: false, transparent: false },
+    { label: 'anthem-silk', lines: SONGS.anthem.lines, song: SONGS.anthem.song, theme: SONGS.anthem.theme, fastStyle: 'silk', daylight: false, transparent: false },
+    { label: 'rap-world-auto', lines: rapLines, song: SONGS.anthem.song, theme: SONGS.anthem.theme, fastStyle: 'auto', daylight: false, transparent: false },
+    { label: 'lanterns-day', lines: SONGS.lanterns.lines, song: SONGS.lanterns.song, theme: SONGS.lanterns.theme, fastStyle: 'auto', daylight: true, transparent: false },
+    { label: 'jpduet-syllables-obs', lines: EXTRA_SONGS.jpduet.lines, song: EXTRA_SONGS.jpduet.song, theme: EXTRA_SONGS.jpduet.theme, fastStyle: 'auto', daylight: false, transparent: true },
+    { label: 'karaoke-float-lyric', lines: karaokeSyllableLines, song: { id: 'kfloat', title: '微光', artist: 'Test' }, theme: SONGS.ballad.theme, fastStyle: 'auto', daylight: false, transparent: false, forceStyle: 'flowing' },
+    { label: 'karaoke-shutter', lines: karaokeSyllableLines, song: { id: 'kshut', title: '微光', artist: 'Test' }, theme: SONGS.anthem.theme, fastStyle: 'shutter', daylight: false, transparent: false, forceEnergy: 0.86, forceValence: 0.8 },
+    { label: 'karaoke-silk', lines: karaokeSyllableLines, song: { id: 'ksilk', title: '微光', artist: 'Test' }, theme: SONGS.anthem.theme, fastStyle: 'silk', daylight: false, transparent: false, forceEnergy: 0.86, forceValence: 0.8 },
+  ];
+
+  let auditedGlyphs = 0;
+  let auditedFrames = 0;
+  let globalMaxEnterStep = 0;
+  let globalMaxSingStep = 0;
+  let minMidLinePreSingAlpha = Infinity;
+
+  for (const c of cases) {
+    const analysis = analyzeLyrics(c.lines);
+    let direction = localDirection({ analysis, song: c.song, theme: c.theme });
+    if (c.forceStyle || c.forceEnergy) {
+      direction = validateDirection({
+        valence: c.forceValence ?? 0.4,
+        energy: c.forceEnergy ?? 0.36,
+        sections: analysis.paragraphs.filter((p) => p.kind !== 'credits').map((p) => ({
+          p: p.index,
+          style: c.forceStyle ?? 'auto',
+          motion: c.forceEnergy ? 'punchy' : 'gentle',
+          energy: c.forceEnergy ?? 0.36,
+        })),
+      }, analysis);
+    }
+    const plan = buildPlan({ analysis, direction, seed: 41, segment: fallbackSegment, song: c.song, fastStyle: c.fastStyle });
+
+    for (const shot of plan.shots) {
+      const isShutter = isShutterShot(shot);
+      const isPage = PAGES.includes(shot.layout);
+      const pools = poolsFor({ temperament: shot.temperament, fastEngine: shot.fastEngine, calm: shot.calm });
+      const shotLines = shot.items.map((idx) => {
+        const item = analysis.items[idx];
+        return { item, chars: Array.from(String(item.line.fullText ?? '')), segments: fallbackSegment(item.line), timings: charTimings(item.line) };
+      });
+      const { glyphs: placed, pieces } = layoutShot({
+        lines: shotLines,
+        layout: shot.layout,
+        m: { W, H, fs: 47.5, safe },
+        font: (px) => `500 ${px}px sans`,
+        keyword: shot.keyword,
+        variant: shot.variant,
+        mirror: shot.mirror,
+        calm: shot.calm,
+      });
+      const rawTimings = placed.map((g) => shotLines[g.line].timings[g.ci] ?? { start: shotLines[g.line].item.start, end: shotLines[g.line].item.end, emptyBeat: 0 });
+      for (const piece of pieces) {
+        const own = piece.glyphs.map((idx) => rawTimings[idx]);
+        piece.first = own.length ? Math.min(...own.map((tm) => tm.start)) : shot.start;
+        piece.last = own.length ? Math.max(...own.map((tm) => tm.end)) : shot.sungEnd;
+      }
+
+      const timingClass = shot.timingClass ?? 'normal';
+      const timeScale = timingClass === 'micro' ? 0.55 : timingClass === 'short' ? 0.78 : 1;
+      const staggerScale = timingClass === 'micro' ? 0 : timingClass === 'short' ? 0.5 : 1;
+      const enterDuration = isShutter
+        ? clamp((ENTER[shot.enter]?.dur ?? 0.34) * timeScale, 0.18, 0.38)
+        : Math.max(0.48, (ENTER[shot.enter]?.dur ?? 0.78) * timeScale);
+      const revealDuration = revealDurationFor(shot, enterDuration, timeScale);
+
+      const byLine = shotLines.map(() => []);
+      placed.forEach((g, i) => byLine[g.line].push(i));
+      for (const list of byLine) list.sort((a, b) => placed[a].ci - placed[b].ci);
+      const lineShow = shotLines.map(({ item }, li) => (
+        isPage
+          ? Math.max(shot.show + li * 0.16, item.start - Math.max(pools.lead, 0.82))
+          : Math.min(Math.max(shot.show, item.start - pools.lead), shot.show + li * 0.24)
+      ));
+      const rankOf = new Array(placed.length).fill(0);
+      const staggerOf = shotLines.map((line, li) => {
+        const order = ranks('forward', byLine[li].length, hashString(shot.id) + li);
+        byLine[li].forEach((index, k) => { rankOf[index] = order[k]; });
+        const maxRank = Math.max(0, ...order);
+        const windowSec = isShutter
+          ? Math.max(0.05, line.item.start - lineShow[li] - 0.02)
+          : Math.max(enterDuration + 0.14, line.item.start - lineShow[li] + 0.32);
+        const fitted = fitStagger(shot.enter, maxRank, pools.stagger * staggerScale, windowSec).stagger;
+        const maxSpread = isShutter ? 0.065 : (shot.calm || shot.temperament === 'gentle') ? 0.13 : 0.1;
+        return maxRank > 0 ? Math.min(fitted, maxSpread / maxRank) : 0;
+      });
+
+      const wordGroups = new Map();
+      placed.forEach((g, i) => {
+        if (!g.wordGroup) return;
+        let wg = wordGroups.get(g.wordGroup);
+        if (!wg) {
+          wg = { indices: [], first: Infinity, last: -Infinity, emptyBeat: 0, minX: Infinity, maxX: -Infinity, sumY: 0, rank: rankOf[i] };
+          wordGroups.set(g.wordGroup, wg);
+        }
+        wg.indices.push(i);
+        const tm = rawTimings[i];
+        wg.first = Math.min(wg.first, tm.start);
+        wg.last = Math.max(wg.last, tm.end);
+        wg.emptyBeat = Math.max(wg.emptyBeat, tm.emptyBeat ?? 0);
+        wg.minX = Math.min(wg.minX, g.x - g.size * 0.25);
+        wg.maxX = Math.max(wg.maxX, g.x + g.size * 0.25);
+        wg.sumY += g.y;
+        wg.rank = Math.min(wg.rank, rankOf[i]);
+      });
+      for (const wg of wordGroups.values()) {
+        wg.x = (wg.minX + wg.maxX) * 0.5;
+        wg.y = wg.sumY / Math.max(1, wg.indices.length);
+      }
+
+      const pastAt = shotLines.map((line, li) => (
+        li < shotLines.length - 1
+          ? (shot.layout === 'world' && isShutter
+            ? Math.max(line.item.end + 0.04, shotLines[li + 1].item.start - 0.46)
+            : shotLines[li + 1].item.start - 0.1)
+          : Infinity
+      ));
+      const lineInfo = shotLines.map((line, li) => {
+        const own = pieces.filter((p) => p.line === li);
+        return {
+          x: own.length ? own.reduce((s, p) => s + p.x, 0) / own.length : 0,
+          y: own[0]?.y ?? 0,
+          minX: own.length ? Math.min(...own.map((p) => p.x - p.w / 2)) : -60,
+          maxX: own.length ? Math.max(...own.map((p) => p.x + p.w / 2)) : 60,
+          at: line.item.start,
+        };
+      });
+      const exitDur = (EXIT[shot.exit]?.dur ?? 0.5) * (timingClass === 'micro' ? 0.48 : timingClass === 'short' ? 0.72 : 1);
+      const exitEnd = shot.exitStart + 0.36 + exitDur;
+
+      // Sample first, middle, and late characters of every line in the shot at 60fps.
+      const indicesToSample = new Set();
+      byLine.forEach((lineGlyphs) => {
+        if (!lineGlyphs.length) return;
+        indicesToSample.add(lineGlyphs[0]);
+        indicesToSample.add(lineGlyphs[Math.floor(lineGlyphs.length / 2)]);
+        indicesToSample.add(lineGlyphs[lineGlyphs.length - 1]);
+      });
+
+      for (const gi of indicesToSample) {
+        const g = placed[gi];
+        const piece = pieces[g.piece];
+        const tm = rawTimings[gi];
+        const wg = g.wordGroup ? wordGroups.get(g.wordGroup) : null;
+        const effectiveRank = wg ? wg.rank : rankOf[gi];
+        const vocalAt = wg ? wg.first : tm.start;
+        const enterAt = lineShow[g.line] + effectiveRank * staggerOf[g.line];
+        const enterDur = isShutter ? clamp(vocalAt - enterAt - 0.005, 0.09, enterDuration) : enterDuration;
+        const travelScale = isShutter ? 0.5 : 0.68;
+
+        // Every character must begin emerging well ahead of its vocal timestamp (never gated at alpha=0 until sung).
+        assert.ok(enterAt <= vocalAt - 0.25, `${c.label} ${shot.id} char "${g.char}" entered too close to vocalAt (${enterAt.toFixed(3)} vs ${vocalAt.toFixed(3)})`);
+
+        const glyphSpec = {
+          ...g,
+          id: gi + 1,
+          r1: 0.37,
+          r2: 0.61,
+          r3: 0.44,
+          cx: (piece.x - (wg ? wg.x : g.x)) / g.size,
+          cy: (piece.y - (wg ? wg.y : g.y)) / g.size,
+          offX: (piece.enterX ?? 0) * travelScale,
+          offY: (piece.enterY ?? 0) * travelScale,
+          start: tm.start,
+          end: tm.end,
+          emptyBeat: tm.emptyBeat ?? 0,
+          enterAt,
+          enterDur,
+          revealDur: revealDuration,
+          exitAt: shot.exitStart,
+          exitDur,
+          pastAt: pastAt[g.line],
+        };
+
+        auditedGlyphs += 1;
+        let prevAlpha = 0;
+        let seenVisible = false;
+        const preSingAlphas = [];
+        const lineStart = shotLines[g.line].item.start;
+        const sampleStart = Math.max(0, enterAt - 2 / 60);
+        const sampleEnd = shot.exitStart;
+
+        for (let t = sampleStart; t <= sampleEnd; t += 1 / 60) {
+          const cp = computeShotCameraPose({ shot, exitEnd, lineInfo, safe: shot.camera === 'fly' ? safe : null, t, W, H });
+          // Evaluate glyph without worldEdgeMask first to compute y, then apply worldEdgeMask on world sheets.
+          const rawGp = sampleGlyphPose({
+            shot,
+            glyph: glyphSpec,
+            piece,
+            wordMeta: wg,
+            daylight: c.daylight,
+            transparent: c.transparent,
+            transBlur: cp.transBlur,
+            t,
+            motion: 1,
+          });
+          const edge = shot.layout === 'world' && rawGp.visible
+            ? worldEdgeMask({ localY: rawGp.y, glyphSize: g.size, rootY: cp.y, rootScaleY: cp.scale, H, safeTop: safe.top, safeBottom: safe.bottom })
+            : 1;
+          const screenAlpha = rawGp.visible ? cp.alpha * rawGp.sharpAlpha * edge : 0;
+          auditedFrames += 1;
+
+          const isPhysicalMask = shot.transIn === 'wipeIn' || shot.transIn === 'floodIn';
+          const maskCoverAt = shot.wipeAt ?? shot.floodAt ?? shot.show;
+          const underMaskSwap = isPhysicalMask && Math.abs(t - maskCoverAt) <= 1.25 / 60;
+
+          if (!seenVisible && screenAlpha > 1e-4) {
+            seenVisible = true;
+            if (!isPhysicalMask) {
+              assert.ok(screenAlpha < 0.022, `${c.label} ${shot.id} (${shot.layout}/${shot.enter}/${shot.transIn}) popped on first visible frame: alpha=${screenAlpha.toFixed(4)}`);
+            }
+          }
+
+          const riseDelta = underMaskSwap ? 0 : Math.max(0, screenAlpha - prevAlpha);
+          const fallDelta = Math.max(0, prevAlpha - screenAlpha);
+          const inReveal = t <= enterAt + revealDuration;
+          if (inReveal) globalMaxEnterStep = Math.max(globalMaxEnterStep, riseDelta);
+          else globalMaxSingStep = Math.max(globalMaxSingStep, riseDelta);
+
+          assert.ok(
+            riseDelta <= 0.052,
+            `${c.label} ${shot.id} (${shot.layout}/${shot.enter}/${shot.transIn}) char "${g.char}" had abrupt 60fps reveal/highlight jump +${riseDelta.toFixed(4)} (${prevAlpha.toFixed(3)} -> ${screenAlpha.toFixed(3)}) at t=${t.toFixed(3)}`,
+          );
+          const maxFallBound = shot.layout === 'world' ? 0.1 : 0.058;
+          assert.ok(
+            fallDelta <= maxFallBound,
+            `${c.label} ${shot.id} (${shot.layout}/${shot.enter}/${shot.transIn}) char "${g.char}" had abrupt 60fps fade-down drop -${fallDelta.toFixed(4)} (${prevAlpha.toFixed(3)} -> ${screenAlpha.toFixed(3)}) at t=${t.toFixed(3)}`,
+          );
+
+          if (shot.layout !== 'world' && !isPhysicalMask && shot.transIn !== 'panIn' && t >= enterAt && t <= Math.min(enterAt + revealDuration, vocalAt - 0.26)) {
+            preSingAlphas.push(screenAlpha);
+          }
+          prevAlpha = screenAlpha;
+        }
+
+        if (preSingAlphas.length >= 6) {
+          assert.equal(countReversals(preSingAlphas, 1e-4), 0, `${c.label} ${shot.id} pre-sing reveal had alpha reversals`);
+        }
+
+        // Proof of decoupling from syllable timestamps: any mid/late character sung >=0.65s after lineStart
+        // MUST already sit clearly visible on screen 120ms BEFORE the singer sings it (unless clipped off-screen on a tall world sheet).
+        if (vocalAt >= lineStart + 0.65 && ((shot.transIn !== 'wipeIn' && shot.transIn !== 'floodIn') || vocalAt - 0.12 > ((shot.wipeAt ?? shot.floodAt ?? 0) + 0.25))) {
+          const checkT = vocalAt - 0.12;
+          const cp = computeShotCameraPose({ shot, exitEnd, lineInfo, safe: shot.camera === 'fly' ? safe : null, t: checkT, W, H });
+          const gp = sampleGlyphPose({ shot, glyph: glyphSpec, piece, wordMeta: wg, daylight: c.daylight, transparent: c.transparent, transBlur: cp.transBlur, t: checkT, motion: 1 });
+          const edge = shot.layout === 'world'
+            ? worldEdgeMask({ localY: gp.y, glyphSize: g.size, rootY: cp.y, rootScaleY: cp.scale, H, safeTop: safe.top, safeBottom: safe.bottom })
+            : 1;
+          if (edge > 0.85) {
+            const preVocalAlpha = cp.alpha * gp.sharpAlpha * edge;
+            minMidLinePreSingAlpha = Math.min(minMidLinePreSingAlpha, preVocalAlpha);
+            assert.ok(
+              preVocalAlpha >= 0.24,
+              `${c.label} ${shot.id} (${shot.layout}) char "${g.char}" was hidden/too dim (${preVocalAlpha.toFixed(3)}) 120ms before vocalAt=${vocalAt.toFixed(2)}`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(auditedGlyphs >= 120 && auditedFrames >= 15000, `insufficient 60fps coverage: glyphs=${auditedGlyphs}, frames=${auditedFrames}`);
+  assert.ok(globalMaxEnterStep <= 0.055, `globalMaxEnterStep=${globalMaxEnterStep.toFixed(4)}`);
+  assert.ok(globalMaxSingStep <= 0.058, `globalMaxSingStep=${globalMaxSingStep.toFixed(4)}`);
+  assert.ok(minMidLinePreSingAlpha >= 0.24 && Number.isFinite(minMidLinePreSingAlpha), `minMidLinePreSingAlpha=${minMidLinePreSingAlpha}`);
+  console.log(`    [60fps soft-reveal audit] glyphs=${auditedGlyphs} frames=${auditedFrames} maxEnterStep=${globalMaxEnterStep.toFixed(4)} maxSingStep=${globalMaxSingStep.toFixed(4)} minPreSingAlpha=${minMidLinePreSingAlpha.toFixed(3)}`);
+});
+
+check('cached AI direction matrix (all v1/v2 scenes × styles × motions): 100% soft-mist line reveal without regression', () => {
+  const analysis = analyzeLyrics(SONGS.anthem.lines);
+  const scenes = ['whisper', 'stanza', 'hero', 'center', 'vertical', 'collage'];
+  const styles = ['flowing', 'auto', 'shards', 'world'];
+  const motions = ['gentle', 'lyrical', 'punchy', 'dramatic', '静', '抒', '烈', '张力', '燃'];
+
+  let comboCount = 0;
+  for (const scene of scenes) {
+    for (const style of styles) {
+      for (const motion of motions) {
+        for (const [valence, energy] of [[0.22, 0.34], [0.76, 0.84]]) {
+          const sections = analysis.paragraphs
+            .filter((p) => p.kind !== 'credits')
+            .map((p) => ({ p: p.index, scene, style, motion, energy }));
+          const dir = validateDirection({ valence, energy, motif: 'celestial', sections }, analysis);
+          const plan = buildPlan({ analysis, direction: dir, seed: 53 + comboCount, segment: fallbackSegment, song: SONGS.anthem.song, fastStyle: 'auto' });
+          assert.ok(plan.shots.length > 0 && plan.shots.every((s) => s.mode === 'line'), `combo ${scene}/${style}/${motion} failed line reveal mode`);
+          comboCount += 1;
+        }
+      }
+    }
+  }
+  assert.equal(comboCount, scenes.length * styles.length * motions.length * 2);
+});
+
+check('aesthetic review P0/P1/P2 guards: reading-order head lead at 15% & 40%, zero low-alpha dark shadow/muddy keyword stain, 3-tier kana focus & 0deg type/world baselines', async () => {
+  const fs = await import('node:fs');
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { ENTER, computeGlyphOpticalState, fitStagger, isShutterShot, poolsFor, ranks, revealDurationFor, sampleGlyphPose } = await import('../src/kinetic.mjs');
+  const { LAYOUTS, PAGES, layoutShot } = await import('../src/layouts.mjs');
+  const { clamp } = await import('../src/motion.mjs');
+
+  // 1. P0-2 guard: shots.mjs must gate all dark shadows strictly at visibility <= 0.35 (0 shadow) with quadratic ramp,
+  // and keep dark-theme unsung keywords in cool moonlit ivory rather than warm ochre/amber baseTint.
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(shotsSrc.includes('visibility <= 0.35 ? 0 : (o.alpha * o.alpha) * smoothstep(0.35, 0.72, visibility)'), 'missing quadratic >0.35 low-alpha shadow gate');
+  assert.ok(shotsSrc.includes('mixNumber(voiceInk, 0xf5f8ff'), 'missing clean moonlit silver-ivory unsung tint on dark themes');
+
+  // 2. P2-1 guard: `type` and `world` layouts and `focus` camera tilt settle at exact 0.000 rad horizontal baseline.
+  const W = 1280;
+  const H = 720;
+  for (const layoutName of ['type', 'world']) {
+    const sampleLines = ['Run to the light', '推开窗 风在叫我的名字'].map((txt, i) => ({
+      item: { start: 8 + i * 3, end: 10 + i * 3, singer: 0 },
+      chars: Array.from(txt),
+      segments: fallbackSegment({ fullText: txt }),
+    }));
+    for (const variant of [0.12, 0.47, 0.83]) {
+      const laid = layoutShot({ lines: layoutName === 'type' ? sampleLines.slice(0, 1) : sampleLines, layout: layoutName, m: { W, H, fs: 48 }, font: (px) => `600 ${px}px sans`, keyword: { line: 0, charIndex: 0, length: 3 }, variant, mirror: false });
+      assert.ok(laid.pieces.every((p) => p.rotation === 0), `${layoutName} variant=${variant} left non-zero piece tilt`);
+      assert.ok(laid.glyphs.every((g) => g.rotation === 0), `${layoutName} variant=${variant} left non-zero glyph tilt`);
+    }
+  }
+
+  // 3. P0-1 & P1-1 guard: across ALL layouts (including hero, type, cloud, orbit, drop, scatter) and both Shutter & Silk,
+  // at the 15% reveal frame the opening word/char MUST have alpha > 0 and NEVER trail the tail word/char;
+  // at 40% an opening hero word ("Run") MUST have visual alpha >= trailing support words ("to the light").
+  const testConfigs = [
+    ['ballad', SONGS.ballad, 'auto'],
+    ['anthem-shutter', SONGS.anthem, 'shutter'],
+    ['anthem-silk', SONGS.anthem, 'silk'],
+    ['jpduet', EXTRA_SONGS.jpduet, 'auto'],
+  ];
+  for (const [label, fix, fastStyle] of testConfigs) {
+    const analysis = analyzeLyrics(fix.lines);
+    const { user } = buildPrompt({ analysis, song: fix.song, theme: fix.theme, duration: fix.duration });
+    const direction = validateDirection(fakeAiAnswer(fix, user), analysis);
+    const plan = buildPlan({ analysis, direction, seed: hashString(fix.song.id), segment: fallbackSegment, song: fix.song, fastStyle });
+    assert.ok(
+      plan.shots.filter((s) => s.calm || isShutterShot(s) || s.layout === 'type' || s.layout === 'world').every((s) => (s.tilt ?? 0) === 0),
+      `${label} calm/shutter/type/world emitted residual camera tilt`,
+    );
+    if (!plan.calm && fastStyle !== 'shutter') {
+      assert.ok(plan.shots.some((s) => (s.tilt ?? 0) !== 0), `${label} lively non-shutter plan still hard-zeroed shot.tilt`);
+    }
+
+    for (const shot of plan.shots) {
+      const isShutter = isShutterShot(shot);
+      const isPage = PAGES.includes(shot.layout);
+      const pools = poolsFor({ temperament: shot.temperament, fastEngine: shot.fastEngine, calm: shot.calm });
+      const shotLines = shot.items.map((idx) => {
+        const item = analysis.items[idx];
+        return { item, chars: Array.from(String(item.line.fullText ?? '')), segments: fallbackSegment(item.line), timings: charTimings(item.line) };
+      });
+      const { glyphs: placed, pieces } = layoutShot({
+        lines: shotLines,
+        layout: shot.layout,
+        m: { W, H, fs: 47.5 },
+        font: (px) => `600 ${px}px sans`,
+        keyword: shot.keyword,
+        variant: shot.variant,
+        mirror: shot.mirror,
+        calm: shot.calm,
+      });
+      const rawTimings = placed.map((g) => shotLines[g.line].timings[g.ci] ?? { start: shotLines[g.line].item.start, end: shotLines[g.line].item.end });
+      for (const piece of pieces) {
+        const own = piece.glyphs.map((idx) => rawTimings[idx]);
+        piece.first = own.length ? Math.min(...own.map((tm) => tm.start)) : shot.start;
+        piece.last = own.length ? Math.max(...own.map((tm) => tm.end)) : shot.sungEnd;
+      }
+      const enterDuration = isShutter ? clamp(ENTER[shot.enter]?.dur ?? 0.34, 0.18, 0.38) : Math.max(0.48, ENTER[shot.enter]?.dur ?? 0.78);
+      const revealDur = revealDurationFor(shot, enterDuration, 1);
+
+      const byLine = shotLines.map(() => []);
+      placed.forEach((g, i) => byLine[g.line].push(i));
+      for (const list of byLine) list.sort((a, b) => placed[a].ci - placed[b].ci);
+      const lineShow = shotLines.map(({ item }, li) => (
+        isPage
+          ? Math.max(shot.show + li * 0.16, item.start - Math.max(pools.lead, 0.82))
+          : Math.min(Math.max(shot.show, item.start - pools.lead), shot.show + li * 0.24)
+      ));
+      const rankOf = new Array(placed.length).fill(0);
+      const staggerOf = shotLines.map((line, li) => {
+        const order = ranks('forward', byLine[li].length, hashString(shot.id) + li);
+        byLine[li].forEach((index, k) => { rankOf[index] = order[k]; });
+        const maxRank = Math.max(0, ...order);
+        const windowSec = isShutter ? Math.max(0.05, line.item.start - lineShow[li] - 0.02) : Math.max(enterDuration + 0.14, line.item.start - lineShow[li] + 0.32);
+        const fitted = fitStagger(shot.enter, maxRank, pools.stagger, windowSec).stagger;
+        const maxSpread = isShutter ? 0.065 : (shot.calm || shot.temperament === 'gentle') ? 0.13 : 0.1;
+        return maxRank > 0 ? Math.min(fitted, maxSpread / maxRank) : 0;
+      });
+      const wordGroups = new Map();
+      placed.forEach((g, i) => {
+        if (!g.wordGroup) return;
+        let wg = wordGroups.get(g.wordGroup);
+        if (!wg) {
+          wg = { first: Infinity, last: -Infinity, rank: rankOf[i], minX: Infinity, maxX: -Infinity, sumY: 0, n: 0 };
+          wordGroups.set(g.wordGroup, wg);
+        }
+        wg.first = Math.min(wg.first, rawTimings[i].start);
+        wg.last = Math.max(wg.last, rawTimings[i].end);
+        wg.rank = Math.min(wg.rank, rankOf[i]);
+        wg.minX = Math.min(wg.minX, g.x);
+        wg.maxX = Math.max(wg.maxX, g.x);
+        wg.sumY += g.y;
+        wg.n += 1;
+      });
+      for (const wg of wordGroups.values()) { wg.x = (wg.minX + wg.maxX) * 0.5; wg.y = wg.sumY / wg.n; }
+
+      byLine.forEach((list, li) => {
+        if (list.length < 2) return;
+        const headIdx = list[0];
+        const tailIdx = list[list.length - 1];
+        const evalGlyphAt = (gi, t) => {
+          const g = placed[gi];
+          const wg = g.wordGroup ? wordGroups.get(g.wordGroup) : null;
+          const isKeyword = Boolean(shot.keyword && g.line === shot.keyword.line && g.ci >= shot.keyword.charIndex && g.ci < shot.keyword.charIndex + shot.keyword.length);
+          const isHero = Boolean(isKeyword || g.role === 'hero');
+          const rawRank = wg ? wg.rank : rankOf[gi];
+          const maxHeroDelaySec = isShutter ? 0.03 : 0.045;
+          const effRank = isHero && staggerOf[li] > 0 ? Math.min(rawRank, maxHeroDelaySec / staggerOf[li]) : rawRank;
+          const enterAt = lineShow[li] + effRank * staggerOf[li];
+          const vocalAt = wg ? wg.first : rawTimings[gi].start;
+          const enterDur = isShutter ? clamp(vocalAt - enterAt - 0.005, 0.09, enterDuration) : enterDuration;
+          return sampleGlyphPose({
+            shot,
+            glyph: { ...g, isKeyword, start: rawTimings[gi].start, end: rawTimings[gi].end, enterAt, enterDur, revealDur, exitAt: shot.exitStart, exitDur: 0.5 },
+            piece: pieces[g.piece],
+            wordMeta: wg,
+            t,
+          }).sharpAlpha;
+        };
+
+        const t15 = lineShow[li] + 0.15 * revealDur;
+        const t40 = lineShow[li] + 0.4 * revealDur;
+        const head15 = evalGlyphAt(headIdx, t15);
+        const tail15 = evalGlyphAt(tailIdx, t15);
+        assert.ok(head15 > 0.025, `${label} ${shot.id} (${shot.layout}) opening char invisible at 15%: ${head15}`);
+        assert.ok(head15 >= tail15 - 1e-6, `${label} ${shot.id} (${shot.layout}) tail (${tail15.toFixed(4)}) ran ahead of opening char (${head15.toFixed(4)}) at 15%`);
+
+        const head40 = evalGlyphAt(headIdx, t40);
+        const tail40 = evalGlyphAt(tailIdx, t40);
+        assert.ok(head40 >= tail40 - 1e-6, `${label} ${shot.id} (${shot.layout}) opening char lagged behind tail at 40% (${head40.toFixed(4)} vs ${tail40.toFixed(4)})`);
+      });
+    }
+  }
+
+  // 4. P1-3 guard: 3-tier optical hierarchy on page syllables (Unsung ~0.48 -> Active Singing ~0.95 -> Already Sung ~0.63).
+  const pageShot = { layout: 'page', calm: true, temperament: 'gentle', fastEngine: null };
+  const unsungState = computeGlyphOpticalState({ shot: pageShot, fStart: 8.0, fEnd: 8.4, pieceFirst: 4.0, pieceLast: 8.4, t: 6.5 });
+  const activeState = computeGlyphOpticalState({ shot: pageShot, fStart: 6.4, fEnd: 7.0, pieceFirst: 4.0, pieceLast: 8.4, t: 6.68 });
+  const sungState = computeGlyphOpticalState({ shot: pageShot, fStart: 4.2, fEnd: 4.8, pieceFirst: 4.0, pieceLast: 8.4, t: 6.68 });
+  assert.ok(unsungState.sharpAlpha >= 0.45 && unsungState.sharpAlpha <= 0.56, `Tier-1 unsung alpha=${unsungState.sharpAlpha}`);
+  assert.ok(sungState.sharpAlpha >= 0.6 && sungState.sharpAlpha <= 0.7, `Tier-3 already-sung alpha=${sungState.sharpAlpha} failed to step down cleanly`);
+  assert.ok(activeState.sharpAlpha >= 0.92, `Tier-2 active singing alpha=${activeState.sharpAlpha}`);
+  assert.ok(activeState.sharpAlpha - sungState.sharpAlpha >= 0.24, 'insufficient spotlight contrast between active kana and already-sung prefix');
+});
+
+check('five-scene official fusion routing: hanabi, lumiere, metaphor, diorama & nebbia activate accurately across moods and multi-section arcs', async () => {
+  const { FUSION_SCENES, resolveFusionScene } = await import('../src/fusion.mjs');
+  const anthemAnalysis = analyzeLyrics(SONGS.anthem.lines);
+  const balladAnalysis = analyzeLyrics(SONGS.ballad.lines);
+  const lanternsAnalysis = analyzeLyrics(SONGS.lanterns.lines);
+  const rapLines = SONGS.anthem.lines.map((l) => ({ ...l, endTime: l.startTime + 1.2, words: undefined }));
+  const rapAnalysis = analyzeLyrics(rapLines);
+
+  // 1. Sad calm ballad routes strictly to nebbia (+ lumiere stage dim on chorus return), zero hanabi/fireworks.
+  const balladPlan = planFor('ballad').plan;
+  const balladScenes = new Set(balladPlan.paragraphs.map((p) => p.fusionScene));
+  assert.ok(balladScenes.has('nebbia'), `ballad missing nebbia: ${[...balladScenes]}`);
+  assert.ok([...balladScenes].every((s) => s === 'nebbia' || s === 'lumiere'), `sad ballad leaked scene ${[...balladScenes]}`);
+  assert.equal(balladPlan.shells.length, 0);
+
+  // 2. Bright celebratory anthem weaves multi-scene arc culminating in hanabi chorus (+ diorama/lumiere buildup).
+  const anthemPlan = planFor('anthem').plan;
+  const anthemScenes = new Set(anthemPlan.paragraphs.map((p) => p.fusionScene));
+  assert.ok(anthemScenes.has('hanabi'), `anthem missing hanabi chorus: ${[...anthemScenes]}`);
+  assert.ok(anthemScenes.size >= 2, `anthem should weave >=2 fusion scenes across sections: ${[...anthemScenes]}`);
+  assert.ok(anthemPlan.shots.some((s) => s.fusionScene === 'hanabi' && Math.abs(s.hanabi?.spinDelta ?? 0) >= 0.35 && Math.abs(s.hanabi?.spinDelta ?? 0) <= 0.52));
+
+  // 3. Ethereal / warm lyrical song activates lumiere & diorama.
+  const lanternsPlan = planFor('lanterns').plan;
+  const lanternScenes = new Set(lanternsPlan.paragraphs.map((p) => p.fusionScene));
+  assert.ok(lanternScenes.has('lumiere') || lanternScenes.has('diorama'), `lanterns scenes: ${[...lanternScenes]}`);
+
+  // 4. Cold dramatic rock & dense rap activate metaphor (+ floods).
+  const darkRockSections = anthemAnalysis.paragraphs
+    .filter((p) => p.kind !== 'credits')
+    .map((p) => ({ p: p.index, motion: 'dramatic', energy: 0.84, scene: p.kind === 'chorus' ? 'hero' : 'center' }));
+  const darkRockPlan = buildPlan({
+    analysis: anthemAnalysis,
+    direction: validateDirection({ valence: 0.32, energy: 0.82, motif: 'editorial', sections: darkRockSections }, anthemAnalysis),
+    seed: 61,
+    segment: fallbackSegment,
+    song: SONGS.anthem.song,
+  });
+  assert.ok(darkRockPlan.paragraphs.some((p) => p.fusionScene === 'metaphor'));
+  const rapPlan = buildPlan({
+    analysis: rapAnalysis,
+    direction: localDirection({ analysis: rapAnalysis, song: SONGS.anthem.song, theme: SONGS.anthem.theme }),
+    seed: 67,
+    segment: fallbackSegment,
+    song: SONGS.anthem.song,
+  });
+  assert.ok(rapPlan.shots.some((s) => s.layout === 'world' && s.fusionScene === 'metaphor'));
+
+  // 5. Explicit fusionStyle overrides work for all 5 scenes on lively tracks (while calm veto blocks hanabi on sad ballad).
+  for (const scene of FUSION_SCENES) {
+    const forced = buildPlan({
+      analysis: lanternsAnalysis,
+      direction: validateDirection({ valence: 0.62, energy: 0.68, sections: [] }, lanternsAnalysis),
+      seed: 71,
+      segment: fallbackSegment,
+      song: SONGS.lanterns.song,
+      fusionStyle: scene,
+    });
+    assert.ok(forced.shots.every((s) => s.fusionScene === scene), `fusionStyle=${scene} failed to apply`);
+  }
+  assert.equal(resolveFusionScene({ calm: true, mood: { valence: 0.2, energy: 0.3 }, paragraph: { kind: 'chorus' }, fusionStyle: 'hanabi' }), 'nebbia');
+});
+
+check('surgical blacklist eradication & hardware 60fps zero-stutter invariants: 7 banned transition families deleted, 2-slot BlurFilter pool & pre-baked floodTexture', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const fusionMod = await import('../src/fusion.mjs');
+  const { FUSION_POOLS, FUSION_SCENES, projectDiorama25D, resolveMetaphorFigureAnchor, resolveOverviewFlightBridge, sampleOverviewFlight } = fusionMod;
+
+  const W = 1280;
+  const H = 720;
+  const safe = { left: 64, right: 1216, top: 58, bottom: 662, w: 1152, h: 604, cx: 640, cy: 360 };
+
+  // 1. Deleted helpers & banned transition names must not exist in exports, FUSION_POOLS, kinetic.mjs or shots.mjs.
+  assert.equal(fusionMod.enforceNebbiaCornerClearance, undefined, 'enforceNebbiaCornerClearance must be completely deleted');
+  assert.equal(fusionMod.resolveMetaphorSteppedZoom, undefined, 'resolveMetaphorSteppedZoom 3-step stutter must be completely deleted');
+  assert.equal(fusionMod.resolveDioramaCorridorPose, undefined, 'resolveDioramaCorridorPose lateral yank must be completely deleted');
+
+  const BANNED_TRANS = new Set([
+    'whipIn', 'whipOut', 'panIn', 'panOut', 'wipeIn', 'wipeOut',
+    'bankTurnIn', 'bankTurnOut', 'flybyIn', 'flybyOut',
+    'pushin', 'pullbackOut', 'breathIn', 'breathOut',
+    'ascend', 'ascendOut', 'bloomIn', 'bloomOut',
+  ]);
+  for (const scene of FUSION_SCENES) {
+    const pool = FUSION_POOLS[scene];
+    assert.ok(pool, `missing FUSION_POOLS.${scene}`);
+    for (const name of [...pool.openers, ...pool.cuts, pool.climaxOpener, ...pool.transitions.map(([n]) => n)]) {
+      assert.ok(!BANNED_TRANS.has(name), `FUSION_POOLS.${scene} leaked banned transition ${name}`);
+    }
+  }
+
+  const kineticSrc = fs.readFileSync(new URL('../src/kinetic.mjs', import.meta.url), 'utf8');
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  const stageSrc = fs.readFileSync(new URL('../src/stage.mjs', import.meta.url), 'utf8');
+  for (const token of ['preExitBlurCap', 'handOffAt', 'enforceNebbiaCornerClearance', 'resolveMetaphorSteppedZoom', "case 'whipIn'", "case 'whipOut'", "case 'panIn'", "case 'panOut'", "case 'bankTurnIn'", "case 'flybyIn'", "case 'breathOut'"]) {
+    assert.ok(!kineticSrc.includes(token) && !shotsSrc.includes(token), `blacklisted token ${token} still present in kinetic.mjs/shots.mjs`);
+  }
+  assert.ok(!shotsSrc.includes('const margin = 28'), '28px viewport hard-clamp patch must be deleted from shots.mjs');
+  assert.ok(!stageSrc.includes('rigOffsetX'), 'dioramaRig lateral sine sway must be deleted from stage.mjs');
+
+  // 2. Hardware 60fps zero-stutter checks: resident 2-slot BlurFilter pool (quality: 2, resolution: 0.5) & pre-baked floodTexture.
+  assert.ok(shotsSrc.includes('quality: 2, resolution: 0.5'), 'BlurFilter pool must use quality: 2, resolution: 0.5');
+  assert.ok(!shotsSrc.includes('quality: 3'), 'per-shot quality: 3 DPR BlurFilter must be eradicated');
+  assert.ok(shotsSrc.includes('blurAmt > 0.08'), 'BlurFilter must gate smoothly at blurAmt > 0.08');
+  assert.ok(shotsSrc.includes('const FLOOD_IN_SEC = 0.44;') && shotsSrc.includes('const FLOOD_OUT_SEC = 0.56;'), 'inkFlood timing must be 0.44s / 0.56s');
+  assert.ok(shotsSrc.includes('beginWarmUp()') && stageSrc.includes('scenes.beginWarmUp?.()'), 'startup offscreen shader & floodTexture warm-up missing');
+
+  // 3. Metaphor 0-fireworks + >=40px figure negative-space clearance; Diorama 0 orthogonal CAD mesh; pure-center 2.5D projection.
+  const anthemAnalysis = analyzeLyrics(SONGS.anthem.lines);
+  const anthemPrompt = buildPrompt({ analysis: anthemAnalysis, song: SONGS.anthem.song, theme: SONGS.anthem.theme, duration: SONGS.anthem.duration });
+  const anthemDir = validateDirection(fakeAiAnswer(SONGS.anthem, anthemPrompt.user), anthemAnalysis);
+  const metaphorPlan = buildPlan({ analysis: anthemAnalysis, direction: anthemDir, seed: 77, segment: fallbackSegment, song: SONGS.anthem.song, fusionStyle: 'metaphor' });
+  assert.equal(metaphorPlan.shells.length, 0, 'metaphor leaked firework shells');
+  assert.ok(metaphorPlan.paragraphs.every((p) => p.accent !== 'fireworks'), 'metaphor leaked fireworks accent');
+
+  for (const b of [
+    { left: -240, right: 240, top: -90, bottom: 90 },
+    { left: -380, right: 380, top: -110, bottom: 110 },
+    { left: -160, right: 160, top: -170, bottom: 170 },
+  ]) {
+    for (const mirror of [false, true]) {
+      const fig = resolveMetaphorFigureAnchor({ bounds: b, safe, radius: 92, mirror, isWorld: false, W, H, minGap: 44 });
+      const fw = fig.radius * 0.96;
+      const fh = fig.radius * 0.72;
+      const gap = Math.hypot(Math.max(0, b.left - (fig.anchorX + fw), (fig.anchorX - fw) - b.right), Math.max(0, b.top - (fig.anchorY + fh), (fig.anchorY - fh) - b.bottom));
+      assert.ok(gap >= 40, `metaphorFigure clearance ${gap.toFixed(1)}px < 40px`);
+    }
+  }
+
+  const dioPlan = buildPlan({ analysis: anthemAnalysis, direction: anthemDir, seed: 83, segment: fallbackSegment, song: SONGS.anthem.song, fusionStyle: 'diorama' });
+  for (const s of dioPlan.shots) {
+    assert.ok(!s.decor.includes('mesh') && !s.decor.includes('guides') && !s.decor.includes('squares'), `diorama shot ${s.id} leaked flat orthogonal grid: ${s.decor}`);
+  }
+  const farProj = projectDiorama25D({ y3: -90, z3: 340 });
+  const nearProj = projectDiorama25D({ y3: 0, z3: -222 });
+  assert.equal(farProj.dx, 0);
+  assert.equal(nearProj.dx, 0);
+  assert.ok(Math.abs(farProj.scale - 620 / 960) < 1e-6 && nearProj.scale > 1.55);
+
+  // 4. Hanabi same-handedness paragraph relay (20°–30° = 0.35–0.52 rad) & Fume septic flight bridge (<= ±0.025 rad bank, <= 0.85x row zoom).
+  const hanabiPlan = buildPlan({ analysis: anthemAnalysis, direction: anthemDir, seed: 91, segment: fallbackSegment, song: SONGS.anthem.song, fusionStyle: 'hanabi' });
+  let intraPairs = 0;
+  let intraFlips = 0;
+  for (let i = 1; i < hanabiPlan.shots.length; i += 1) {
+    const prev = hanabiPlan.shots[i - 1];
+    const cur = hanabiPlan.shots[i];
+    assert.ok(cur.hanabi.spinAmp >= 0.35 && cur.hanabi.spinAmp <= 0.52, `hanabi spinAmp out of [0.35,0.52]: ${cur.hanabi.spinAmp}`);
+    if (prev.paragraph === cur.paragraph) {
+      intraPairs += 1;
+      if (prev.hanabi.spinDir !== cur.hanabi.spinDir) intraFlips += 1;
+    }
+  }
+  assert.ok(intraPairs === 0 || intraFlips / intraPairs <= 0.25, `hanabi intra-paragraph spin flipped too often: ${intraFlips}/${intraPairs}`);
+
+  const rowBridge = resolveOverviewFlightBridge({ fromX: -45, fromY: -120, targetX: 35, targetY: 28, overviewX: 0, overviewY: 0, W, H });
+  assert.ok(rowBridge && rowBridge.waypointScale <= 0.85 && Math.abs(rowBridge.bankPeak) <= 0.025);
+  const rowMid = sampleOverviewFlight({ fromX: -45, fromY: -120, targetX: 35, targetY: 28, bridge: rowBridge, p: 0.5 });
+  assert.ok(rowMid.scale <= 0.85 && Math.abs(rowMid.bank) <= 0.025);
+
+  // 5. Real local mod-data.json (~118 cached AI song directions) 100% compatibility & zero blacklisted transition leak.
+  const appData = process.env.APPDATA ?? '';
+  const modDataPath = appData ? path.join(appData, 'Folia', 'mods-data', 'huajian', 'mod-data.json') : '';
+  if (modDataPath && fs.existsSync(modDataPath)) {
+    const raw = JSON.parse(fs.readFileSync(modDataPath, 'utf8'));
+    const dirEntries = Object.entries(raw).filter(([k, v]) => k.startsWith('dir:') && v?.d);
+    let verifiedCached = 0;
+    for (const [key, entry] of dirEntries) {
+      const d = entry.d;
+      const secCount = Math.max(2, d.sections?.length ?? 3);
+      const synthLines = [];
+      for (let p = 0; p < secCount; p += 1) {
+        for (let l = 0; l < 3; l += 1) {
+          const tStart = 4 + p * 14 + l * 3.5;
+          synthLines.push({ fullText: `第${p}段第${l}句星光微风与远方`, startTime: tStart, endTime: tStart + 2.8, isChorus: p % 2 === 1, renderHints: { renderEndTime: tStart + 3.1 } });
+        }
+      }
+      const an = analyzeLyrics(synthLines);
+      const dir = validateDirection(d, an);
+      const pl = buildPlan({ analysis: an, direction: dir, seed: hashString(key), segment: fallbackSegment, song: { title: key } });
+      for (const s of pl.shots) {
+        assert.ok(!BANNED_TRANS.has(s.transIn) && !BANNED_TRANS.has(s.transOut), `cached song ${key} leaked ${s.transIn}/${s.transOut}`);
+      }
+      verifiedCached += 1;
+    }
+    assert.ok(verifiedCached >= 100, `expected >=100 cached songs, verified ${verifiedCached}`);
+    console.log(`    [cached mod-data audit] verified ${verifiedCached} real cached song directions (0 blacklisted transitions)`);
+  }
+});
+
+check('60fps G1-G6 mathematical continuity hard gates across all 10 certified transition pairs, planned songs & fume flight bridges', async () => {
+  const { CERTIFIED_TRANS_SPECS, OUT_DURATION_BY_KIND } = await import('../src/fusion.mjs');
+  const { computeShotCameraPose } = await import('../src/kinetic.mjs');
+
+  const W = 1280;
+  const H = 720;
+  const DT = 1 / 60;
+  const safe = { left: 64, right: 1216, top: 58, bottom: 662, w: 1152, h: 604, cx: 640, cy: 360 };
+
+  const peak = {
+    dx: 0,
+    dy: 0,
+    dScale: 0,
+    dRot: 0,
+    dBlurPx: 0,
+    dAlpha: 0,
+    ddx: 0,
+    ddy: 0,
+    ddScale: 0,
+    lateralPx: 0,
+    pairsAudited: 0,
+    framesAudited: 0,
+  };
+
+  const auditPair = (label, oldShot, newShot, oldLineInfo = [], newLineInfo = []) => {
+    const t0 = oldShot.outAt ?? oldShot.exitStart;
+    const oldOutDur = OUT_DURATION_BY_KIND[oldShot.transOut] ?? 0.56;
+    const oldExitEnd = t0 + oldOutDur + 0.25;
+    const newSpec = CERTIFIED_TRANS_SPECS[newShot.transIn] ?? { inDur: 0.52 };
+    const newExitEnd = (newShot.outAt ?? newShot.exitStart) + 0.8;
+    const isFlood = newShot.transIn === 'floodIn' || oldShot.transOut === 'floodOut';
+    const floodAt = newShot.floodInAt ?? newShot.floodAt ?? oldShot.floodOutAt ?? t0;
+
+    const winStart = Math.max(oldShot.show + 0.65, t0 - 0.2);
+    const winEnd = Math.min((newShot.outAt ?? newShot.exitStart) - 0.04, t0 + 1.2);
+    let prevOld = null;
+    let prevNew = null;
+    let prevOldVel = null;
+    let prevNewVel = null;
+
+    for (let t = winStart; t <= winEnd + 1e-9; t += DT) {
+      const oldP = computeShotCameraPose({ shot: oldShot, exitEnd: oldExitEnd, lineInfo: oldLineInfo, safe: oldShot.camera === 'fly' ? safe : null, t, W, H });
+      const newP = computeShotCameraPose({ shot: newShot, exitEnd: newExitEnd, lineInfo: newLineInfo, safe: newShot.camera === 'fly' ? safe : null, t, W, H });
+      peak.framesAudited += 1;
+
+      const underFloodSwap = isFlood && Math.abs(t - floodAt) <= 1.25 * DT;
+
+      for (const [tag, shot, pose, prev, prevVel, setVel] of [
+        ['old', oldShot, oldP, prevOld, prevOldVel, (v) => { prevOldVel = v; }],
+        ['new', newShot, newP, prevNew, prevNewVel, (v) => { prevNewVel = v; }],
+      ]) {
+        const activeOnScreen = pose.visualAlpha > 0.001 || (prev && prev.visualAlpha > 0.001);
+        // G3: Zero corner-shrinking anywhere in lifecycle.
+        const inCorner = Math.abs(pose.x - W / 2) > 0.2 * W || Math.abs(pose.y - H / 2) > 0.2 * H;
+        assert.ok(!(pose.scale < 0.58 && inCorner), `[G3 corner-shrink] ${label} (${tag}) scale=${pose.scale.toFixed(3)} at (${pose.x.toFixed(1)}, ${pose.y.toFixed(1)})`);
+
+        // G4: Zero single-side lateral drag (all non-world transitions strictly centered |x - W/2| <= 0.08W, target 0.00W).
+        if (shot.camera !== 'fly') {
+          const lat = Math.abs(pose.x - W / 2);
+          peak.lateralPx = Math.max(peak.lateralPx, lat);
+          assert.ok(lat <= 0.08 * W, `[G4 lateral-drag] ${label} (${tag}) |x - W/2|=${lat.toFixed(2)}px > ${(0.08 * W).toFixed(1)}px`);
+          assert.ok(lat < 1e-6, `[G4 exact-center] ${label} (${tag}) drifted off center X by ${lat}px`);
+        }
+
+        if (prev && activeOnScreen) {
+          const dx = Math.abs(pose.x - prev.x);
+          const dy = Math.abs(pose.y - prev.y);
+          const dScale = Math.abs(pose.scale - prev.scale);
+          const dRot = Math.abs(pose.rotation - prev.rotation);
+          const dBlur = Math.abs(pose.blurPx - prev.blurPx);
+          const dAlpha = underFloodSwap ? 0 : Math.abs(pose.visualAlpha - prev.visualAlpha);
+
+          peak.dx = Math.max(peak.dx, dx);
+          peak.dy = Math.max(peak.dy, dy);
+          peak.dScale = Math.max(peak.dScale, dScale);
+          peak.dRot = Math.max(peak.dRot, dRot);
+          peak.dBlurPx = Math.max(peak.dBlurPx, dBlur);
+          peak.dAlpha = Math.max(peak.dAlpha, dAlpha);
+
+          // G1: Zero frame-to-frame discontinuity jumps.
+          assert.ok(dx <= 28, `[G1 |Δx|] ${label} (${tag}) |Δx|=${dx.toFixed(2)}px > 28px at t=${t.toFixed(3)}`);
+          assert.ok(dy <= 38, `[G1 |Δy|] ${label} (${tag}) |Δy|=${dy.toFixed(2)}px > 38px at t=${t.toFixed(3)}`);
+          assert.ok(dScale <= 0.045, `[G1 |Δscale|] ${label} (${tag}) |Δscale|=${dScale.toFixed(4)} > 0.045 at t=${t.toFixed(3)}`);
+          assert.ok(dRot <= 0.045, `[G1 |Δrot|] ${label} (${tag}) |Δrot|=${dRot.toFixed(4)} > 0.045 at t=${t.toFixed(3)}`);
+          assert.ok(dBlur <= 1.6, `[G1 |ΔblurPx|] ${label} (${tag}) |ΔblurPx|=${dBlur.toFixed(3)}px > 1.6px at t=${t.toFixed(3)}`);
+          assert.ok(dAlpha <= 0.12, `[G1 |Δalpha|] ${label} (${tag}) |Δalpha|=${dAlpha.toFixed(4)} > 0.12 at t=${t.toFixed(3)}`);
+
+          // G2: Zero wall-clamp hard brake / stepped zoom acceleration spikes.
+          const vx = pose.x - prev.x;
+          const vy = pose.y - prev.y;
+          const vs = pose.scale - prev.scale;
+          if (prevVel && prev.visualAlpha > 0.002 && pose.visualAlpha > 0.002) {
+            const ddx = Math.abs(vx - prevVel.vx);
+            const ddy = Math.abs(vy - prevVel.vy);
+            const dds = Math.abs(vs - prevVel.vs);
+            peak.ddx = Math.max(peak.ddx, ddx);
+            peak.ddy = Math.max(peak.ddy, ddy);
+            peak.ddScale = Math.max(peak.ddScale, dds);
+            assert.ok(ddx <= 6.5, `[G2 accel-x spike] ${label} (${tag}) |Δ²x|=${ddx.toFixed(2)}px at t=${t.toFixed(3)}`);
+            assert.ok(ddy <= 6.5, `[G2 accel-y spike] ${label} (${tag}) |Δ²y|=${ddy.toFixed(2)}px at t=${t.toFixed(3)}`);
+            assert.ok(dds <= 0.012, `[G2 accel-scale spike] ${label} (${tag}) |Δ²scale|=${dds.toFixed(4)} at t=${t.toFixed(3)}`);
+          }
+          setVel({ vx, vy, vs });
+        } else {
+          setVel(null);
+        }
+      }
+
+      // G5: Center handoff evacuation — when new shot reaches visualAlpha >= 0.45 within < 0.22H of old shot,
+      // old shot MUST be <= 0.18 visualAlpha OR >= 8.5px optical Gaussian blur.
+      if (!isFlood && newP.visualAlpha >= 0.45 && oldP.visualAlpha > 0.005) {
+        const centerDist = Math.hypot(newP.x - oldP.x, newP.y - oldP.y);
+        if (centerDist < 0.22 * H) {
+          assert.ok(
+            oldP.visualAlpha <= 0.18 || oldP.blurPx >= 8.5,
+            `[G5 center-clash] ${label} at t=${t.toFixed(3)}: newAlpha=${newP.visualAlpha.toFixed(3)}, dist=${centerDist.toFixed(1)}px, oldAlpha=${oldP.visualAlpha.toFixed(3)}, oldBlur=${oldP.blurPx.toFixed(2)}px`,
+          );
+        }
+      }
+
+      // G6: Dead-level crisp settled steady-state lock (rotation === 0.000, blurPx === 0, filter detached).
+      if (oldShot.camera !== 'fly' && t <= t0 - 0.02 && t >= Math.max(oldShot.start, oldShot.show + 0.7) + 0.02) {
+        assert.ok(Math.abs(oldP.rotation) < 1e-9, `[G6 old settled rot] ${label} rot=${oldP.rotation} at t=${t.toFixed(3)}`);
+        assert.equal(oldP.blurPx, 0, `[G6 old settled blur] ${label} blurPx=${oldP.blurPx} at t=${t.toFixed(3)}`);
+      }
+      const newSettledAt = Math.max(newShot.start, newShot.show + newSpec.inDur) + 0.02;
+      if (newShot.camera !== 'fly' && t >= newSettledAt && t <= (newShot.outAt ?? newShot.exitStart) - 0.02) {
+        assert.ok(Math.abs(newP.rotation) < 1e-9, `[G6 new settled rot] ${label} rot=${newP.rotation} at t=${t.toFixed(3)}`);
+        assert.equal(newP.blurPx, 0, `[G6 new settled blur] ${label} blurPx=${newP.blurPx} at t=${t.toFixed(3)}`);
+      }
+
+      prevOld = oldP;
+      prevNew = newP;
+    }
+    peak.pairsAudited += 1;
+  };
+
+  // 1. Exhaustive synthetic matrix across all 10 certified transitions (both Silk/Slow and tight Shutter windows).
+  const certifiedMatrix = [
+    ['nebbia', 'mistDissolveIn', 'lyrical', null, true],
+    ['nebbia', 'warmBreathIn', 'gentle', null, true],
+    ['lumiere', 'focusPullIn', 'lyrical', null, false],
+    ['lumiere', 'lightsOutIn', 'lyrical', null, false],
+    ['hanabi', 'ascendFlowIn', 'punchy', 'silk', false],
+    ['hanabi', 'bloomBurstIn', 'punchy', 'silk', false],
+    ['diorama', 'corridorPushIn', 'punchy', 'silk', false],
+    ['diorama', 'corridorCraneIn', 'punchy', 'silk', false],
+    ['metaphor', 'opticalSnapIn', 'dramatic', 'shutter', false],
+    ['metaphor', 'opticalSnapIn', 'dramatic', 'silk', false],
+    ['metaphor', 'floodIn', 'dramatic', 'shutter', false],
+  ];
+  for (const [scene, transIn, temperament, fastEngine, calm] of certifiedMatrix) {
+    const spec = CERTIFIED_TRANS_SPECS[transIn];
+    const t0 = 10.0;
+    const isFlood = transIn === 'floodIn';
+    const oldShot = {
+      id: `syn-old-${transIn}`,
+      fusionScene: scene,
+      temperament,
+      fastEngine,
+      calm,
+      camera: 'focus',
+      layout: 'orbit',
+      show: 6.8,
+      start: 7.4,
+      sungEnd: t0,
+      exitStart: t0,
+      outAt: t0,
+      floodOutAt: isFlood ? t0 : undefined,
+      transIn: 'focusPullIn',
+      transOut: spec.pairOut,
+      hanabi: scene === 'hanabi' ? { spinDir: 1, spinAmp: 0.46, spinDelta: 0.46 } : undefined,
+      handoffSpinDir: 1,
+      handoffSpinAmp: 0.46,
+      diorama: scene === 'diorama' ? { move: 'corridorPush', rollDir: 1 } : undefined,
+      handoffRollDir: 1,
+      lumiere: scene === 'lumiere' ? { evenPush: true } : undefined,
+      tilt: calm || fastEngine === 'shutter' ? 0 : 0.016,
+      zoom: fastEngine === 'shutter' ? 1 : 1.04,
+    };
+    const newShow = t0 + spec.stagger;
+    const newShot = {
+      id: `syn-new-${transIn}`,
+      fusionScene: scene,
+      temperament,
+      fastEngine,
+      calm,
+      camera: 'focus',
+      layout: 'impact',
+      show: newShow,
+      start: newShow + (fastEngine === 'shutter' ? 0.36 : 0.58),
+      sungEnd: newShow + 3.2,
+      exitStart: newShow + 3.2,
+      outAt: newShow + 3.2,
+      floodInAt: isFlood ? t0 : undefined,
+      floodAt: isFlood ? t0 : undefined,
+      transIn,
+      transOut: 'none',
+      hanabi: scene === 'hanabi' ? { spinDir: 1, spinAmp: 0.46, spinDelta: 0.46 } : undefined,
+      diorama: scene === 'diorama' ? { move: 'corridorPush', rollDir: 1 } : undefined,
+      lumiere: scene === 'lumiere' ? { evenPush: false } : undefined,
+      tilt: calm || fastEngine === 'shutter' ? 0 : -0.015,
+      zoom: fastEngine === 'shutter' ? 1 : 1.04,
+    };
+    auditPair(`${scene}:${spec.pairOut}->${transIn}(${fastEngine ?? 'slow'})`, oldShot, newShot);
+  }
+
+  // 2. Real planned multi-shot songs across all moods & engines + `world` Fume flight bridge G1/G2 continuity.
+  const rapLines = SONGS.anthem.lines.map((l, idx) => ({ ...l, startTime: 4 + idx * 1.35, endTime: 5.15 + idx * 1.35, words: undefined }));
+  const rapAnalysis = analyzeLyrics(rapLines);
+  const realPlans = [
+    ['ballad', planFor('ballad').plan],
+    ['lanterns', planFor('lanterns').plan],
+    ['anthem-auto', planFor('anthem').plan],
+    ['anthem-shutter', buildPlan({
+      analysis: analyzeLyrics(SONGS.anthem.lines),
+      direction: validateDirection(fakeAiAnswer(SONGS.anthem, buildPrompt({ analysis: analyzeLyrics(SONGS.anthem.lines), song: SONGS.anthem.song, theme: SONGS.anthem.theme, duration: SONGS.anthem.duration }).user), analyzeLyrics(SONGS.anthem.lines)),
+      seed: 113,
+      segment: fallbackSegment,
+      song: SONGS.anthem.song,
+      fastStyle: 'shutter',
+    })],
+    ['rap-world', buildPlan({
+      analysis: rapAnalysis,
+      direction: localDirection({ analysis: rapAnalysis, song: SONGS.anthem.song, theme: SONGS.anthem.theme }),
+      seed: 127,
+      segment: fallbackSegment,
+      song: SONGS.anthem.song,
+    })],
+  ];
+  for (const [planLabel, pl] of realPlans) {
+    for (let i = 0; i < pl.shots.length - 1; i += 1) {
+      const sA = pl.shots[i];
+      const sB = pl.shots[i + 1];
+      if (sA.camera === 'fly' || sB.camera === 'fly') continue;
+      auditPair(`${planLabel}[${sA.id}->${sB.id}]`, sA, sB);
+    }
+  }
+
+  // Audit `world` Fume septic flight bridge 60fps trajectory for G1 & G2 smoothness (zero end-of-flight wall clamp).
+  const worldLineInfo = [
+    { x: -160, y: -210, minX: -620, maxX: 120, at: 5.0 },
+    { x: 185, y: -70, minX: -110, maxX: 640, at: 6.4 },
+    { x: -140, y: 80, minX: -590, maxX: 180, at: 7.8 },
+    { x: 150, y: 225, minX: -130, maxX: 615, at: 9.2 },
+  ];
+  for (const fastEngine of ['silk', 'shutter']) {
+    const worldShot = {
+      id: `world-${fastEngine}`,
+      fusionScene: 'metaphor',
+      temperament: 'dramatic',
+      fastEngine,
+      calm: false,
+      camera: 'fly',
+      layout: 'world',
+      show: 4.2,
+      start: 5.0,
+      sungEnd: 10.5,
+      exitStart: 10.5,
+      outAt: 10.5,
+      transIn: 'opticalSnapIn',
+      transOut: 'opticalSnapOut',
+    };
+    let prev = null;
+    let prevVel = null;
+    for (let t = 4.8; t <= 9.8; t += DT) {
+      const p = computeShotCameraPose({ shot: worldShot, exitEnd: 11.1, lineInfo: worldLineInfo, safe, t, W, H });
+      assert.ok(Math.abs(p.rotation) <= 0.025 + 1e-6, `world flight bank exceeded 0.025 rad: ${p.rotation}`);
+      if (prev) {
+        const dx = Math.abs(p.x - prev.x);
+        const dy = Math.abs(p.y - prev.y);
+        const ds = Math.abs(p.scale - prev.scale);
+        const dr = Math.abs(p.rotation - prev.rotation);
+        assert.ok(dx <= 34 && dy <= 38 && ds <= 0.045 && dr <= 0.008, `world flight G1 step too large: dx=${dx.toFixed(2)} dy=${dy.toFixed(2)} ds=${ds.toFixed(4)}`);
+        const vx = p.x - prev.x;
+        const vy = p.y - prev.y;
+        if (prevVel) {
+          const ddx = Math.abs(vx - prevVel.vx);
+          const ddy = Math.abs(vy - prevVel.vy);
+          assert.ok(ddx <= 7.2 && ddy <= 7.2, `world flight accel spike: |Δ²x|=${ddx.toFixed(2)} |Δ²y|=${ddy.toFixed(2)} at t=${t.toFixed(3)}`);
+          for (const li of worldLineInfo.slice(1)) {
+            if (Math.abs(t - li.at) <= 0.6 * DT) {
+              assert.ok(Math.abs(vx) <= 1.5 && Math.abs(vy) <= 1.5 && ddx <= 1.5 && ddy <= 1.5, `world flight end-of-flight wall-clamp spike: vx=${vx.toFixed(2)} |Δ²x|=${ddx.toFixed(2)} |Δ²y|=${ddy.toFixed(2)} at t=${t.toFixed(3)}`);
+            }
+          }
+        }
+        prevVel = { vx, vy };
+      }
+      prev = p;
+    }
+  }
+
+  assert.ok(peak.pairsAudited >= 35 && peak.framesAudited >= 2500, `expected >=35 pairs & >=2500 frames, got ${peak.pairsAudited}/${peak.framesAudited}`);
+  console.log(
+    `    [G1-G6 60fps hard-gate telemetry] pairs=${peak.pairsAudited} frames=${peak.framesAudited}`
+    + ` | maxDx=${peak.dx.toFixed(2)}px (<=28) maxDy=${peak.dy.toFixed(2)}px (<=38)`
+    + ` maxDscale=${peak.dScale.toFixed(4)} (<=0.045) maxDrot=${peak.dRot.toFixed(4)}rad (<=0.045)`
+    + ` maxDblur=${peak.dBlurPx.toFixed(2)}px (<=1.6) maxDalpha=${peak.dAlpha.toFixed(4)} (<=0.12)`
+    + ` | maxDDy=${peak.ddy.toFixed(2)}px maxLateral=${peak.lateralPx.toFixed(3)}px`,
+  );
+});
+
+check('contact-sheet final polish guards: borderless inkFlood >=20% feather & 0x060b16 core, >=10% 2-line headline top clearance, opticalSnap locked kerning, lightsOut dark-stage breath valley & 0.0deg lumiere axial lock', async () => {
+  const fs = await import('node:fs');
+  const { sampleFloodWaveAlpha } = await import('../src/fusion.mjs');
+  const { layoutShot, WORD_KINDS } = await import('../src/layouts.mjs');
+  const { computeShotCameraPose, sampleGlyphPose } = await import('../src/kinetic.mjs');
+
+  const W = 1280;
+  const H = 720;
+
+  // 1. P0-1: inkFlood wave mask has exact alpha === 0 on all 4 outer borders, smooth >=20% feathering,
+  // full 1.000 interior sumi-ink core, and zero center radial white-blob sprites in shots.mjs.
+  for (let i = 0; i <= 100; i += 1) {
+    const s = i / 100;
+    assert.equal(sampleFloodWaveAlpha(0, s), 0, `left border leaked non-zero alpha at v=${s}`);
+    assert.equal(sampleFloodWaveAlpha(1, s), 0, `right border leaked non-zero alpha at v=${s}`);
+    assert.equal(sampleFloodWaveAlpha(s, 0), 0, `top border leaked non-zero alpha at u=${s}`);
+    assert.equal(sampleFloodWaveAlpha(s, 1), 0, `bottom border leaked non-zero alpha at u=${s}`);
+    assert.equal(sampleFloodWaveAlpha(0.03, s), 0);
+    assert.equal(sampleFloodWaveAlpha(0.97, s), 0);
+  }
+  assert.equal(sampleFloodWaveAlpha(0.5, 0.5), 1, 'inkFlood interior core must be 100% opaque');
+  const midFeather = sampleFloodWaveAlpha(0.18, 0.5);
+  assert.ok(midFeather > 0.08 && midFeather < 0.92, `inkFlood >=20% organic feather band broken: ${midFeather}`);
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(shotsSrc.includes('0x060b16') && shotsSrc.includes('0x0a1324'), 'missing deep obsidian midnight sumi-ink palette');
+  assert.ok(!shotsSrc.includes('0x95beee'), 'pale center radial blue-white blob must be removed from poseFlood');
+
+  // 2. P1-1: Oversized 2-line chorus headlines ("向光奔跑 / 我们一起燃烧") maintain >= 9.5% top viewport clearance
+  // across ALL layouts (including lyric, cloud, impact, orbit, hero, stack, centerBig) under full climax camera zoom.
+  const twoLines = ['向光奔跑', '我们一起燃烧'].map((txt, idx) => ({
+    item: { start: 62 + idx * 1.8, end: 63.6 + idx * 1.8, singer: 0 },
+    chars: Array.from(txt),
+    segments: fallbackSegment({ fullText: txt }),
+  }));
+  for (const kind of ['lyric', 'cloud', 'impact', 'orbit', 'split', 'column', 'stairs', 'centerBig']) {
+    for (const variant of [0.15, 0.52, 0.87]) {
+      const laid = layoutShot({
+        lines: twoLines,
+        layout: kind,
+        m: { W, H, fs: 48 },
+        font: (px) => `700 ${px}px sans`,
+        keyword: { line: 0, charIndex: 0, length: 4 },
+        variant,
+        mirror: false,
+        calm: false,
+      });
+      const steadyZoom = 1.095;
+      const minTopScreen = Math.min(...laid.glyphs.map((g) => H / 2 + (g.y - g.size * 0.56) * steadyZoom));
+      assert.ok(
+        minTopScreen >= H * 0.095,
+        `2-line headline in layout=${kind} (v=${variant}) crept too close to top bezel: top=${minTopScreen.toFixed(1)}px (${((minTopScreen / H) * 100).toFixed(1)}% < 9.5%)`,
+      );
+    }
+  }
+
+  // 3. P1-2: During `opticalSnapIn`, intra-line glyph kerning & relative geometry stay 100% locked (0.000px tear).
+  const snapLaid = layoutShot({
+    lines: twoLines,
+    layout: 'lyric',
+    m: { W, H, fs: 48 },
+    font: (px) => `700 ${px}px sans`,
+    keyword: { line: 0, charIndex: 0, length: 4 },
+    variant: 0.44,
+    mirror: false,
+    calm: false,
+  });
+  const snapShot = {
+    id: '5:0',
+    fusionScene: 'metaphor',
+    temperament: 'punchy',
+    fastEngine: 'silk',
+    calm: false,
+    layout: 'lyric',
+    enter: 'opticalPull',
+    sing: 'shimmer',
+    exit: 'anamorphicFade',
+    camera: 'focus',
+    transIn: 'opticalSnapIn',
+    transOut: 'opticalSnapOut',
+    show: 61.52,
+    start: 62.0,
+    exitStart: 65.4,
+    outAt: 65.4,
+    dir: { x: 1, y: 0 },
+  };
+  for (const p of snapLaid.pieces) {
+    p.first = 62.8;
+    p.last = 63.6;
+  }
+  const row2Glyphs = snapLaid.glyphs.filter((g) => g.line === 1);
+  const restGaps = row2Glyphs.slice(1).map((g, i) => g.x - row2Glyphs[i].x);
+  const midSnapGaps = row2Glyphs.slice(1).map((g, i) => {
+    const a = sampleGlyphPose({
+      shot: snapShot,
+      glyph: { ...row2Glyphs[i], start: 62.9, end: 63.4, enterAt: 61.52 + i * 0.003, enterDur: 0.82, revealDur: 0.62, exitAt: 65.4, exitDur: 0.5, offX: 24, offY: 16 },
+      piece: snapLaid.pieces[row2Glyphs[i].piece],
+      t: 61.71,
+      motion: 1,
+    });
+    const b = sampleGlyphPose({
+      shot: snapShot,
+      glyph: { ...g, start: 62.9, end: 63.4, enterAt: 61.52 + (i + 1) * 0.003, enterDur: 0.82, revealDur: 0.62, exitAt: 65.4, exitDur: 0.5, offX: -24, offY: 16 },
+      piece: snapLaid.pieces[g.piece],
+      t: 61.71,
+      motion: 1,
+    });
+    return b.x - a.x;
+  });
+  restGaps.forEach((rg, i) => {
+    assert.ok(Math.abs(midSnapGaps[i] - rg) < 1e-6, `opticalSnapIn tore intra-line kerning at gap ${i}: ${midSnapGaps[i]} vs ${rg}`);
+  });
+
+  // 4. P1-3 & P2-2: Lumiere `lightsOut` forms a true dark-stage breath valley (both old & new <= 0.08 at valley midpoint),
+  // and both `focusPull` & `lightsOut` lock rotation strictly to exact 0.0000 rad across their entire lifecycle.
+  const lanternsPlan = buildPlan({
+    analysis: analyzeLyrics(SONGS.lanterns.lines),
+    direction: validateDirection(fakeAiAnswer(SONGS.lanterns, buildPrompt({ analysis: analyzeLyrics(SONGS.lanterns.lines), song: SONGS.lanterns.song, theme: SONGS.lanterns.theme, duration: SONGS.lanterns.duration }).user), analyzeLyrics(SONGS.lanterns.lines)),
+    seed: hashString(SONGS.lanterns.song.id),
+    segment: fallbackSegment,
+    song: SONGS.lanterns.song,
+    fusionStyle: 'lumiere',
+  });
+  const loIdx = lanternsPlan.shots.findIndex((s, i) => i > 0 && s.transIn === 'lightsOutIn');
+  assert.ok(loIdx > 0, 'expected lightsOutIn transition in lumiere lanterns plan');
+  const loOld = lanternsPlan.shots[loIdx - 1];
+  const loNew = lanternsPlan.shots[loIdx];
+  const valleyT = loOld.outAt + 0.215;
+  const valleyOld = computeShotCameraPose({ shot: loOld, exitEnd: loOld.outAt + 0.6, lineInfo: [], safe: null, t: valleyT, W, H });
+  const valleyNew = computeShotCameraPose({ shot: loNew, exitEnd: loNew.outAt + 0.6, lineInfo: [], safe: null, t: valleyT, W, H });
+  assert.ok(valleyOld.visualAlpha <= 0.08 && valleyNew.visualAlpha <= 0.05, `lightsOut lacked dark-stage breath valley: old=${valleyOld.visualAlpha.toFixed(3)}, new=${valleyNew.visualAlpha.toFixed(3)}`);
+
+  for (const s of lanternsPlan.shots) {
+    for (let t = s.show - 0.1; t <= s.outAt + 0.5; t += 1 / 30) {
+      const p = computeShotCameraPose({ shot: s, exitEnd: s.outAt + 0.6, lineInfo: [], safe: null, t, W, H });
+      assert.equal(p.rotation, 0, `lumiere shot ${s.id} (${s.transIn}) emitted non-zero tilt ${p.rotation} rad at t=${t.toFixed(2)}`);
+    }
+  }
 });
 
 const { plan } = planFor('ballad');

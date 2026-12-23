@@ -46,6 +46,23 @@ const SECTION_SETTINGS = [
 
 /** Under the mode picker: how it looks. */
 const VISUAL_SETTINGS = [
+  { key: 'fusionStyle', type: 'select', label: T('场景融合流派', 'Scene fusion style'),
+    description: T('融合花火、绘光、隐喻、镜台、雾笺五大官方视觉基因；“五场景智能融合”随歌曲悲欢与段落高潮自动起承转合', 'Five-scene official fusion engine; Auto orchestrates across moods and sections'),
+    defaultValue: 'auto', options: [
+      { value: 'auto', label: T('五场景智能融合（推荐 · 随情绪起承转合）', 'Auto 5-Scene Fusion (Recommended)') },
+      { value: 'hanabi', label: T('花火（欢快燃曲 · 大角度旋升甩镜）', 'Hanabi (Joyful · Bold spin & firework bloom)') },
+      { value: 'lumiere', label: T('绘光（空灵抒情 · 体积追光与光学拉焦）', 'Lumiere (Ethereal · Volumetric beam & focus pull)') },
+      { value: 'metaphor', label: T('隐喻（戏剧摇滚/说唱 · 分阶冲镜与漫墨浪潮）', 'Metaphor (Dramatic · Stepped push-in & ink flood)') },
+      { value: 'diorama', label: T('镜台（2.5D 史诗穿廊 · 景深摇臂与弧绕）', 'Diorama (2.5D Corridor · Flyby & bank turn)') },
+      { value: 'nebbia', label: T('雾笺（雨夜伤感 · 多句留韵与哈气追光）', 'Nebbia (Rainy ballad · Breath mist & dual spot)') },
+    ] },
+  { key: 'fastStyle', type: 'select', label: T('快歌动效', 'Fast-song style'),
+    description: T('快歌与高能段落的零抖动镜头引擎；慢歌与抒情段始终保持安静克制', 'Zero-jitter engine for fast passages; ballads always stay calm'),
+    defaultValue: 'auto', options: [
+      { value: 'auto', label: T('智能双擎（说唱快门 / 旋律流光）', 'Auto dual-engine (Rap shutter / Melody silk)') },
+      { value: 'shutter', label: T('快门蒙太奇（刀刻急停 · 印刷海报）', 'Montage Shutter (Crisp snap · Editorial poster)') },
+      { value: 'silk', label: T('流光宽银幕（丝绸推镜 · 琥珀追光）', 'Anamorphic Silk (Liquid dolly · Amber backlight)') },
+    ] },
   { key: 'motion', type: 'number', label: T('动感', 'Motion'), description: T('字的起伏、镜头呼吸和鼓点反应的幅度', 'How much text and camera move'), defaultValue: 1, min: 0.3, max: 1.6, step: 0.05 },
   { key: 'particles', type: 'number', label: T('粒子密度', 'Particle density'), description: T('雨、雪、光点、火花的多少；0 为不显示', 'How many particles; 0 hides them'), defaultValue: 1, min: 0, max: 1.5, step: 0.05 },
   { key: 'fontScale', type: 'number', label: T('字号', 'Text size'), defaultValue: 1, min: 0.7, max: 1.5, step: 0.05 },
@@ -65,7 +82,8 @@ const VISUAL_SETTINGS = [
 ];
 
 export default async function activate(folium) {
-  if ((folium.host?.folium?.minor ?? 0) < 7) {
+  const hostFolium = folium.host?.folium;
+  if ((hostFolium?.major ?? 1) < 2 && (hostFolium?.minor ?? 0) < 7) {
     folium.log.warn('花笺需要 Folium 1.7（Folia 0.7.22 起）才能使用 AI 导演；动画仍可用本地导演运行');
   }
 

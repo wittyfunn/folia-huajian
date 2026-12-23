@@ -1,6 +1,6 @@
 // The AI director's memory in the mod's data file (1 MB cap): one direction per
 // song (about 1 KB), most recently used first, plus per-endpoint request
-// quirks and usage totals. A song heard before costs nothing.
+// quirks, audio tempo/key snapshots and usage totals. A song heard before costs nothing.
 
 const SONG_PREFIX = 'dir:';
 const AUDIO_PREFIX = 'aud:';
@@ -9,37 +9,54 @@ const INDEX_KEY = 'index';
 const MAX_SONGS = 500;
 
 export const createStore = (storage, log) => {
-  let index = null; // song keys, most recent first
+  let index = null; // direction song keys, most recent first
+  let audioIndex = null; // audio snapshot song keys, most recent first
 
+  const loadList = async (cache, key) => {
+    if (cache) return cache;
+    const stored = await storage.get(key).catch(() => null);
+    return Array.isArray(stored) ? stored : [];
+  };
   const loadIndex = async () => {
-    if (index) return index;
-    const stored = await storage.get(INDEX_KEY).catch(() => null);
-    index = Array.isArray(stored) ? stored : [];
+    index = await loadList(index, INDEX_KEY);
     return index;
   };
+  const loadAudioIndex = async () => {
+    audioIndex = await loadList(audioIndex, AUDIO_INDEX);
+    return audioIndex;
+  };
 
-  /* A write past the cap fails: drop the oldest third once and retry. */
+  /* A write past the 1 MB cap fails: drop the oldest third of both audio and direction caches and retry. */
   const safeSet = async (key, value) => {
     try {
       await storage.set(key, value);
     } catch (error) {
       log.warn('写入数据文件失败，清理最旧的三分之一后重试', { message: String(error?.message ?? error) });
-      const keys = await loadIndex();
-      const dropped = keys.splice(Math.floor((keys.length * 2) / 3));
-      await Promise.all(dropped.map((songKey) => storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {})));
-      await storage.set(INDEX_KEY, keys);
+      const audKeys = await loadAudioIndex();
+      if (audKeys.length > 0) {
+        const droppedAud = audKeys.splice(Math.floor((audKeys.length * 2) / 3));
+        await Promise.all(droppedAud.map((songKey) => storage.delete(`${AUDIO_PREFIX}${songKey}`).catch(() => {})));
+        await storage.set(AUDIO_INDEX, audKeys).catch(() => {});
+      }
+      const dirKeys = await loadIndex();
+      if (dirKeys.length > 0) {
+        const droppedDir = dirKeys.splice(Math.floor((dirKeys.length * 2) / 3));
+        await Promise.all(droppedDir.map((songKey) => storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {})));
+        await storage.set(INDEX_KEY, dirKeys).catch(() => {});
+      }
       await storage.set(key, value);
     }
   };
 
-  const touch = async (songKey) => {
-    const keys = await loadIndex();
-    const at = keys.indexOf(songKey);
-    if (at !== -1) keys.splice(at, 1);
-    keys.unshift(songKey);
-    const evicted = keys.splice(MAX_SONGS);
-    await Promise.all(evicted.map((key) => storage.delete(`${SONG_PREFIX}${key}`).catch(() => {})));
-    await safeSet(INDEX_KEY, keys);
+  const touchList = async (list, indexKey, prefix, songKey) => {
+    const at = list.indexOf(songKey);
+    if (at !== -1) list.splice(at, 1);
+    list.unshift(songKey);
+    const evicted = list.splice(MAX_SONGS);
+    if (evicted.length > 0) {
+      await Promise.all(evicted.map((key) => storage.delete(`${prefix}${key}`).catch(() => {})));
+    }
+    await safeSet(indexKey, list);
   };
 
   return {
@@ -47,7 +64,7 @@ export const createStore = (storage, log) => {
     getDirection: async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
     putDirection: async (songKey, fingerprint, direction) => {
       await safeSet(`${SONG_PREFIX}${songKey}`, { fp: fingerprint, d: direction, at: Date.now() });
-      await touch(songKey);
+      await touchList(await loadIndex(), INDEX_KEY, SONG_PREFIX, songKey);
     },
     forget: async (songKey) => {
       await storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {});
@@ -62,13 +79,7 @@ export const createStore = (storage, log) => {
     getAudio: async (songKey) => (songKey ? (await storage.get(`${AUDIO_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
     putAudio: async (songKey, record) => {
       await safeSet(`${AUDIO_PREFIX}${songKey}`, record);
-      const keys = (await storage.get(AUDIO_INDEX).catch(() => null)) ?? [];
-      const at = keys.indexOf(songKey);
-      if (at !== -1) keys.splice(at, 1);
-      keys.unshift(songKey);
-      const evicted = keys.splice(MAX_SONGS);
-      await Promise.all(evicted.map((key) => storage.delete(`${AUDIO_PREFIX}${key}`).catch(() => {})));
-      await safeSet(AUDIO_INDEX, keys);
+      await touchList(await loadAudioIndex(), AUDIO_INDEX, AUDIO_PREFIX, songKey);
     },
     count: async () => (await loadIndex()).length,
     get: (key) => storage.get(key).catch(() => undefined),

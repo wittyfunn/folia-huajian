@@ -1,15 +1,24 @@
 {
-  "folium": 1,
+  "folium": 2,
   "id": "huajian",
   "name": "花笺",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "wittyfunn",
-  "description": "会听歌、会读歌的歌词动画导演：实时从频谱里听出 BPM 与调性，按快慢自动切换整套镜头语言（慢歌流光、云阶，快歌心象，说唱浮名）；AI 导演读懂整首歌词后为每段编排版式、动作、氛围与烟花，伤感歌淡入淡出、线香花火，欢快歌烟花踩点炸开，同一首歌几乎不重样。强烈建议接入任意兼容 OpenAI 的 AI 接口（含本机 Ollama / LM Studio）：每首歌只问一次并记住，只发送歌名、歌手、专辑、歌词、主题名和听出的 BPM / 调性；不配 AI 时由本地规则导演。",
+  "description": "会听歌、会读歌的歌词动画导演（适配 Folia 0.8 / Folium 2）：实时从频谱听出 BPM 与调性，搭载零抖动快歌智能双擎（高密说唱快门蒙太奇 / 旋律快歌流光宽银幕，支持设置面板即时切换）与慢歌诗笺镜头语言；AI 导演读懂歌词编排版式、动作、氛围与花火，支持音节级三态流光焦点、日文振假名注音、双人对唱空间呼应，并自动避让顶部和声与底部多行双语字幕。强烈建议接入任意兼容 OpenAI 的 AI 接口（含本机 Ollama / LM Studio）：每首歌只问一次并记住；不配 AI 时由本地规则导演。",
   "client": "client.mjs",
   "permissions": [
     "filesystem.data",
     "net.fetch"
   ],
-  "folia": ">=0.7.22 <0.8.0",
-  "preview": "preview.png"
+  "secrets": [
+    "apiKey"
+  ],
+  "contexts": [
+    "main",
+    "export"
+  ],
+  "folia": ">=0.8.0",
+  "preview": "preview.png",
+  "repository": "https://github.com/wittyfunn/folia-huajian",
+  "bugs": "https://github.com/wittyfunn/folia-huajian/issues"
 }

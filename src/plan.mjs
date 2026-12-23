@@ -8,10 +8,12 @@
 import { clamp } from './motion.mjs';
 import { createRandom, hashString, weightedPick } from './random.mjs';
 import { WIDE, charTimings } from './lyrics.mjs';
-import { ACCENTS, WEATHERS, SCENES } from './direction.mjs';
-import { CALM, TEMPERAMENTS, orderFor, temperamentOf } from './kinetic.mjs';
+import { ACCENTS, WEATHERS, SCENES, normalizeMotion } from './direction.mjs';
+import { CALM, TEMPERAMENTS, isShutterShot, normalizeFastStyle, orderFor, poolsFor, resolveFastEngine, temperamentOf } from './kinetic.mjs';
 import { EMBLEM_NAMES, QUIET_EMBLEMS, emblemsForMotif } from './emblems.mjs';
 import { MOVING_KINDS, pageStyleOf } from './layouts.mjs';
+import { sanitizePalette } from './color.mjs';
+import { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, planFusionTimeline, resolveFusionScene } from './fusion.mjs';
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
 export const LINE_LEAD = 0.45;
@@ -21,18 +23,26 @@ const ORNAMENT_LEAD = 0.3;
 const PARAGRAPH_TAIL = 0.9;
 
 const PALETTES = {
-  frost: ['#dfe7ef', '#a9bacb', '#7d90a8'],
-  mist: ['#e7e3ef', '#b7b4cc', '#8f9ab3'],
-  dusk: ['#f3dcc0', '#dcae7a', '#a87a55'],
-  blush: ['#f7e0e4', '#e9b9c5', '#fff0dd'],
-  dawn: ['#ffe4ad', '#ffb98a', '#f2d8ff'],
-  fiesta: ['#ffd166', '#ff7f7f', '#7fd6ff', '#c3a6ff'],
+  frost: ['#e4eef8', '#a8c2dc', '#7b99b8', '#ece5da'],
+  mist: ['#e9e7f4', '#bebfd9', '#92a3be', '#dcd9ea'],
+  dusk: ['#f5e3cf', '#e4bc96', '#d19882', '#f8efe4'],
+  blush: ['#f9e6e8', '#e8bcc8', '#f3d7be', '#fff4ea'],
+  dawn: ['#fbe4b8', '#f2be96', '#d8c6ec', '#fff5e0'],
+  nocturne: ['#f0e6d8', '#e88b7d', '#86c5da', '#bfa8e6'],
+  fiesta: ['#ffd584', '#ff927e', '#86cfe8', '#c8aef2'],
+  celadon: ['#edf0ec', '#b7cfc7', '#8faeb0', '#e4d4b4'],
 };
 
 const pickPalette = ({ valence, energy, warmth }) => {
-  if (valence < 0.4) return warmth < 0.5 ? PALETTES.frost : PALETTES.dusk;
-  if (valence < 0.6) return warmth < 0.5 ? PALETTES.mist : PALETTES.blush;
-  return energy > 0.6 ? PALETTES.fiesta : PALETTES.dawn;
+  if (valence < 0.4) {
+    if (energy >= 0.68) return PALETTES.nocturne;
+    return warmth < 0.48 ? PALETTES.frost : PALETTES.dusk;
+  }
+  if (valence < 0.62) {
+    if (warmth >= 0.42 && warmth <= 0.58 && energy < 0.45) return PALETTES.celadon;
+    return warmth < 0.5 ? PALETTES.mist : PALETTES.blush;
+  }
+  return energy > 0.62 ? PALETTES.fiesta : PALETTES.dawn;
 };
 
 const KIND_ENERGY = { intro: -0.12, verse: 0, lift: 0.08, chorus: 0.2, breath: -0.16, outro: -0.14 };
@@ -132,14 +142,17 @@ const SHELL_TYPES = {
  * @param {(line) => {segment: string, isWordLike: boolean}[]} input.segment word segmentation
  * @param {object} [input.song] for the title card
  * @param {{ bpm: number, confidence: number } | null} [input.tempo] what the stage has heard
+ * @param {'auto' | 'shutter' | 'silk'} [input.fastStyle] dual-engine fast-song routing style
  */
-export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null }) => {
+export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
+  const resolvedFastStyle = normalizeFastStyle(fastStyle);
+  const resolvedFusionStyle = normalizeFusionStyle(fusionStyle);
   const mood = { valence: direction.valence, energy: direction.energy, warmth: direction.warmth };
   // Sad and still: no collage, no bounce, whatever the direction says.
   const quietSad = mood.valence < 0.4 && mood.energy < 0.6;
   // A sad song (not a dark driving one): its words fade in and out without bounce, punch or flash.
   const calm = mood.valence < 0.45 && mood.energy < 0.65;
-  const palette = direction.palette?.length >= 2 ? direction.palette : pickPalette(mood);
+  const palette = direction.palette?.length >= 2 ? sanitizePalette(direction.palette, mood) : pickPalette(mood);
   const base = WEATHERS[direction.weather] ? direction.weather : 'dust';
   const sections = new Map((direction.sections ?? []).map((section) => [section.p, section]));
 
@@ -193,12 +206,13 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     const end = paragraph.end + PARAGRAPH_TAIL;
     const mirror = random() < 0.5;
 
-    let temperament = TEMPERAMENTS[ai?.motion] ? ai.motion : temperamentOf(energy, mood.valence);
+    const aiMotion = normalizeMotion(ai?.motion);
+    let temperament = aiMotion && TEMPERAMENTS[aiMotion] ? aiMotion : temperamentOf(energy, mood.valence);
     // A sad song is never bouncy. A dark but driving one (hard rap, angry rock) may be:
     // the 22 real directions so far gave those valence ~0.3 with energy 0.7+.
     if (temperament === 'punchy' && quietSad) temperament = 'dramatic';
     // Read locally, a chorus boost alone must not make a mid-energy love song bounce.
-    if (temperament === 'punchy' && !ai?.motion && mood.energy < 0.6) temperament = 'dramatic';
+    if (temperament === 'punchy' && !aiMotion && mood.energy < 0.6) temperament = 'dramatic';
 
     paragraphs.push({
       index: paragraph.index,
@@ -221,32 +235,9 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
       variant: random(),
     });
 
-    if (accent === 'fireworks') {
-      const types = mood.valence > 0.65 ? SHELL_TYPES.bright : mood.valence > 0.45 ? SHELL_TYPES.mid : SHELL_TYPES.dark;
-      const add = (t0, rise) => {
-        if (shells.some((shell) => Math.abs(shell.t0 - t0) < 0.3)) return;
-        shells.push({
-          t0,
-          x: 0.16 + 0.68 * random(),
-          y: 0.14 + 0.24 * random(),
-          type: types[Math.floor(random() * types.length)],
-          color: Math.floor(random() * 16),
-          scale: 0.8 + 0.45 * random() * (0.5 + burst),
-          rise,
-          seed: Math.floor(random() * 1e9),
-        });
-      };
-      // A volley that lands on the first sung word, then shells on line starts and on the keyword.
-      const volley = 1 + Math.round(burst * 2);
-      for (let k = 0; k < volley; k += 1) add(firstLine.start + 0.04 + k * 0.34, true);
-      paragraph.lines.slice(1).forEach((index) => {
-        if (random() < burst * 0.75) add(analysis.items[index].start + 0.02, random() < 0.5);
-      });
-      if (keyword) add(keyword.start, true);
-    }
     if (accent === 'sparkler') {
-      // Held at the side away from the text, about mid-height: outside every scene's text and frame.
-      sparklers.push({ t0: show + 0.35, t1: end - 0.3, x: mirror ? 0.09 : 0.91, y: 0.5, intensity: burst });
+      // Held cleanly at the outer margin, well outside the safe text box and its hairlines.
+      sparklers.push({ t0: show + 0.35, t1: end - 0.3, x: mirror ? 0.075 : 0.925, y: 0.48, intensity: burst });
     }
     previous = scene;
   }
@@ -268,8 +259,53 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
   const motif = direction.motif ?? null;
-  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif });
-  const { wipes } = stageParagraphs({ paragraphs, shots, seed, calm });
+  let prevFusion = null;
+  for (const p of paragraphs) {
+    const pPace = paceOf({ density: densityOf(analysis, p), bpm, calm });
+    const pLayout = (pPace === 'rap' || (!calm && p.style === 'world')) && p.kind !== 'chorus' && p.lines.length >= 2 && p.lines.length <= 12 ? 'world' : null;
+    p.fusionScene = resolveFusionScene({
+      calm,
+      mood,
+      paragraph: { ...p, motif },
+      pace: pPace,
+      layout: pLayout,
+      fusionStyle: resolvedFusionStyle,
+      previousFusion: prevFusion,
+    });
+    prevFusion = p.fusionScene;
+    // Strict scene purity: celebratory firework shells & sparks belong ONLY to Hanabi (never cross-contaminating Metaphor, Diorama, Lumiere or Nebbia).
+    if (p.fusionScene !== 'hanabi' && p.accent === 'fireworks') {
+      p.accent = null;
+    }
+    if (p.fusionScene === 'hanabi' && !calm && p.accent === 'fireworks') {
+      const pRand = createRandom((seed ^ hashString(`hb${p.index}`)) >>> 0);
+      const types = mood.valence > 0.65 ? SHELL_TYPES.bright : mood.valence > 0.45 ? SHELL_TYPES.mid : SHELL_TYPES.dark;
+      const addShell = (t0, rise, scaleMul = 1) => {
+        if (shells.some((sh) => Math.abs(sh.t0 - tHitFloor(t0)) < 0.28)) return;
+        shells.push({
+          t0,
+          x: 0.14 + 0.72 * pRand(),
+          y: 0.12 + 0.24 * pRand(),
+          type: types[Math.floor(pRand() * types.length)],
+          color: Math.floor(pRand() * 16),
+          scale: (0.8 + 0.45 * pRand() * (0.5 + p.burst)) * scaleMul,
+          rise,
+          seed: Math.floor(pRand() * 1e9),
+        });
+      };
+      const tHitFloor = (v) => v;
+      const firstItem = analysis.items[p.lines[0]];
+      const volley = 1 + Math.round(p.burst * 2);
+      for (let k = 0; k < volley; k += 1) addShell(firstItem.start + 0.04 + k * 0.34, true);
+      for (const idx of p.lines.slice(1)) {
+        if (pRand() < Math.max(0.65, p.burst * 0.8)) addShell(analysis.items[idx].start + 0.04, true);
+      }
+      if (p.keyword) addShell(p.keyword.start, true, 1.05);
+    }
+  }
+  const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif, fastStyle: resolvedFastStyle, fusionStyle: resolvedFusionStyle });
+  const { wipes, floods, lightsOuts } = stageParagraphs({ paragraphs, shots, seed, calm });
+  planFusionTimeline({ paragraphs, shots, seed, calm });
 
   // Title card: the song's name (and its credits) while the intro plays, when there is room.
   const firstSung = analysis.sung[0];
@@ -285,9 +321,13 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     weather: base,
     motif,
     calm,
+    fastStyle: resolvedFastStyle,
+    fusionStyle: resolvedFusionStyle,
     paragraphs,
     shots,
     wipes,
+    floods,
+    lightsOuts,
     shells: shells.sort((a, b) => a.t0 - b.t0),
     sparklers,
     title,
@@ -302,35 +342,36 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
  * and impacts. A single line may also take a one-line layout.
  */
 const KINDS = {
-  calm: ['tableau', 'stairs', 'drop', 'split', 'orbit', 'column', 'rhythm', 'ribbon'],
+  calm: ['couplet', 'tableau', 'stairs', 'drop', 'split', 'orbit', 'column', 'rhythm', 'ribbon'],
   calmChorus: ['orbit', 'impact', 'drop', 'split', 'column'],
-  gentle: ['tableau', 'stairs', 'drop', 'orbit', 'split', 'ribbon'],
+  gentle: ['couplet', 'tableau', 'stairs', 'drop', 'orbit', 'split', 'ribbon'],
   lyrical: ['orbit', 'stairs', 'drop', 'split', 'rhythm', 'column', 'ribbon'],
   dramatic: ['impact', 'split', 'drop', 'rhythm', 'column', 'scatter', 'orbit'],
   punchy: ['impact', 'rhythm', 'split', 'scatter', 'ribbon', 'drop', 'orbit'],
 };
 const SINGLE_LINE = { calm: ['type'], lively: ['type', 'hero'] };
-const SCENE_KINDS = { whisper: ['tableau'], hero: ['impact', 'orbit'], collage: ['impact', 'ribbon', 'orbit', 'scatter'] };
+const SCENE_KINDS = { whisper: ['couplet', 'tableau'], hero: ['impact', 'orbit'], collage: ['impact', 'ribbon', 'orbit', 'scatter'] };
 /* The background each kind draws: a line-art emblem, a magazine grid, a staff, a few squares. */
-const BACKGROUND = { column: 'mesh', ribbon: 'staff', tableau: 'squares', drop: 'mesh', rhythm: 'squares', cloud: 'guides' };
-/* One guide around the main word. */
-const GUIDES = { calm: ['arches', 'underline', 'frame', 'rule'], lively: ['frame', 'crosshair', 'diamondFrame', 'arches', 'underline'] };
-/* How a shot comes in: the first of a paragraph opens bigger than the ones inside it. */
+const BACKGROUND = { column: 'mesh', ribbon: 'staff', tableau: 'squares', drop: 'mesh', rhythm: 'squares', cloud: 'guides', couplet: 'emblem' };
+/* One guide around the main word (omitted on mesh/staff/guides or calm verses to prevent box clutter). */
+const GUIDES = { calm: ['underline'], lively: ['underline', 'frame', 'crosshair', 'diamondFrame', 'arches'] };
+/* Certified pure 5-Scene Fusion fallbacks (zero whipIn, zero panIn, zero wipeIn). */
 const OPENERS = {
-  gentle: ['dissolve', 'zoomIn', 'dissolve', 'leak'],
-  lyrical: ['pushIn', 'dissolve', 'zoomIn', 'leak'],
-  dramatic: ['flash', 'pushIn', 'zoomIn', 'glitch'],
-  punchy: ['flash', 'whipIn', 'zoomIn', 'glitch'],
+  gentle: ['focusPullIn', 'mistDissolveIn'],
+  lyrical: ['lightsOutIn', 'focusPullIn'],
+  shutter: ['opticalSnapIn', 'floodIn'],
+  silk: ['ascendFlowIn', 'corridorCraneIn', 'bloomBurstIn'],
 };
-/* Cuts inside a paragraph: 商籁's quick blur most often. */
 const CUTS = {
-  gentle: ['flick', 'dissolve', 'flick'],
-  lyrical: ['flick', 'pushIn', 'whipIn', 'flick', 'drift'],
-  dramatic: ['flick', 'whipIn', 'cut', 'zoomIn', 'glitch'],
-  punchy: ['flick', 'whipIn', 'cut', 'zoomIn', 'glitch'],
+  gentle: ['focusPullIn', 'mistDissolveIn'],
+  lyrical: ['focusPullIn'],
+  shutter: ['opticalSnapIn'],
+  silk: ['ascendFlowIn', 'corridorPushIn', 'focusPullIn'],
 };
-/* A sad song's shots: soft cuts, no camera tilt, quiet emblems. */
-const CALM_SHOTS = { opener: ['dissolve', 'leak', 'dissolve'], cut: ['blurIn', 'dissolve', 'blurIn'] };
+const CALM_SHOTS = {
+  opener: ['warmBreathIn', 'mistDissolveIn', 'lightsOutIn'],
+  cut: ['mistDissolveIn', 'focusPullIn'],
+};
 const PAGE_DECOR = { page: ['margin'], vertical: ['grid'], world: ['squares'] };
 
 /*
@@ -442,7 +483,7 @@ const groupLines = (analysis, paragraph, segment) => {
  * close and pushing in slowly. Neighbouring shots never repeat a kind; a returning chorus keeps its
  * motions but is set anew; its last return is set as big as it gets.
  */
-const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null }) => {
+const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = null, fastStyle = 'auto', fusionStyle = 'auto' }) => {
   const shots = [];
   const recipesByParagraph = new Map();
   const emblemPool = emblemsForMotif(motif, calm);
@@ -452,12 +493,8 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
   for (const paragraph of paragraphs) {
     const random = createRandom((seed ^ hashString(`s${paragraph.index}`)) >>> 0);
     const temperament = paragraph.temperament;
-    const pools = calm ? { ...TEMPERAMENTS[temperament], ...CALM } : TEMPERAMENTS[temperament];
-    const openers = calm ? CALM_SHOTS.opener : OPENERS[temperament];
-    const cuts = calm ? CALM_SHOTS.cut : CUTS[temperament];
     const source = paragraph.repeatOf !== undefined ? recipesByParagraph.get(paragraph.repeatOf) : null;
     const recipes = [];
-    const common = { paragraph: paragraph.index, temperament, calm, energy: paragraph.energy, accentWeather: paragraph.accent, weather: paragraph.weather, climax: paragraph.climax };
 
     // Only the first stanza of a song is a manuscript page: with every stanza a page, the verses read
     // line after line (the user found that monotonous). Later ones get word shots; a repeat keeps its page.
@@ -467,18 +504,55 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     if ((pace === 'rap' || (!calm && paragraph.style === 'world')) && paragraph.kind !== 'chorus' && paragraph.lines.length >= 2 && paragraph.lines.length <= 12) page = 'world';
     if (page === 'page' && stanzaPaged && !source?.page) page = null;
     if (page === 'page') stanzaPaged = true;
+
+    const fastEngine = resolveFastEngine({ calm, temperament, layout: page, pace, fastStyle });
+    paragraph.fastEngine = fastEngine;
+    const fusionScene = paragraph.fusionScene ?? (calm ? 'nebbia' : 'lumiere');
+    const fusionPool = FUSION_POOLS[fusionScene] ?? FUSION_POOLS.lumiere;
+    const pools = poolsFor({ temperament, fastEngine, calm });
+    // Strictly seal each scene to its own certified 60fps transition whitelist (never mix global OPENERS/CUTS).
+    const openers = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+      ? CALM_SHOTS.opener
+      : [...fusionPool.openers];
+    const cuts = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+      ? CALM_SHOTS.cut
+      : [...fusionPool.cuts];
+    const common = {
+      paragraph: paragraph.index,
+      temperament,
+      pace,
+      calm,
+      fastStyle,
+      fusionStyle,
+      fastEngine,
+      fusionScene,
+      energy: paragraph.energy,
+      accentWeather: paragraph.accent,
+      weather: paragraph.weather,
+      climax: paragraph.climax,
+    };
+
     if (page) {
       const base = source?.page ? source[0] : null;
       const items = paragraph.lines.map((index) => analysis.items[index]);
       const variant = base?.variant ?? random();
+      // Wide 浮名 rows must not use horizontal-implosion entrances; route to shutter cuts or silk glides by engine.
+      const worldEnters = calm
+        ? ['fade', 'drift']
+        : fastEngine === 'shutter'
+          ? ['shutterCut', 'shutterRise', 'shutterFocus', 'fade']
+          : fastEngine === 'silk'
+            ? ['silkGlide', 'anamorphicRise', 'opticalPull', 'prismFocus']
+            : ['slide', 'rise', 'focus', 'fade'];
+      const enterPool = page === 'world' ? worldEnters : pools.enter;
       const recipe = {
         variant,
         layout: page,
-        enter: base?.enter ?? pickAvoiding(random, pools.enter, [previous?.enter]),
-        // Quiet pages are written as they are sung; louder ones set each line as it arrives.
-        mode: calm || temperament === 'gentle' || temperament === 'lyrical' ? 'sung' : 'line',
-        sing: base?.sing ?? pickAvoiding(random, pools.sing, [previous?.sing]),
-        exit: base?.exit ?? pickAvoiding(random, pools.exit, [previous?.exit]),
+        enter: base?.enter && enterPool.includes(base.enter) ? base.enter : pickAvoiding(random, enterPool, [previous?.enter]),
+        // Every page line emerges softly ahead of the vocal as a cohesive line (never popping char-by-char on timestamps).
+        mode: 'line',
+        sing: base?.sing && pools.sing.includes(base.sing) ? base.sing : pickAvoiding(random, pools.sing, [previous?.sing]),
+        exit: base?.exit && pools.exit.includes(base.exit) ? base.exit : pickAvoiding(random, pools.exit, [previous?.exit]),
         camera: page === 'world' ? 'fly' : 'track',
         transIn: pickAvoiding(random, openers),
         order: 'forward',
@@ -493,6 +567,8 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
       const shot = {
         id: `${paragraph.index}:page`,
         ...common,
+        indexInParagraph: 0,
+        timingClass: 'normal',
         item: paragraph.lines[0],
         items: paragraph.lines,
         first: true,
@@ -524,8 +600,9 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
       // The pool for this shot: word kinds, a one-line layout for a single line, the climax's own.
       let pool = paragraph.climax ? ['impact', 'scatter', 'orbit'] : kindPool;
       if (calm) pool = pool.filter((kind) => kind !== 'scatter');
-      // A ribbon is one row: only a few words fit it at a size worth having.
-      if (words > 7 || items.reduce((n, item) => n + visibleLength(item), 0) > 10) pool = pool.filter((kind) => kind !== 'ribbon');
+      // A ribbon is one single short row: multi-line shots would shrink trailing lines into corner footnotes.
+      if (group.length > 1 || words > 6 || items.reduce((n, item) => n + visibleLength(item), 0) > 8) pool = pool.filter((kind) => kind !== 'ribbon');
+      if (group.length !== 2) pool = pool.filter((kind) => kind !== 'couplet');
       if (!paragraph.wide || paragraph.wide < 0.85) pool = pool.filter((kind) => kind !== 'tableau');
       if (group.length === 1 && random() < 0.35) pool = [...pool, ...(calm ? SINGLE_LINE.calm : SINGLE_LINE.lively).filter((name) => layoutFits(name, items[0], paragraph))];
       pool = [...pool, ...PACE_KINDS[pace]];
@@ -535,22 +612,37 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
       if (!pool.length) pool = ['orbit'];
       // A returning chorus is set anew: another kind than the first time.
       const layout = pickAvoiding(random, pool, [previous?.layout, earlier?.layout, base?.layout]);
-      const enter = base?.enter ?? pickAvoiding(random, pools.enter, [previous?.enter]);
+      const enter = base?.enter && pools.enter.includes(base.enter) ? base.enter : pickAvoiding(random, pools.enter, [previous?.enter]);
       const guides = calm ? GUIDES.calm : GUIDES.lively;
-      const background = BACKGROUND[layout] ?? 'emblem';
+      const rawBg = BACKGROUND[layout] ?? 'emblem';
+      // Diorama uses true 2.5D perspective-converging portal wireframes; ban flat orthogonal 5×4 CAD grids (`mesh` / `guides` / `squares`).
+      const background = (fusionScene === 'diorama' && (rawBg === 'mesh' || rawBg === 'guides' || rawBg === 'squares'))
+        ? 'emblem'
+        : rawBg;
+      const timingClass = items.length === 1 ? (items[0].timingClass ?? 'normal') : 'normal';
+      // Mutual exclusion: mesh, staff, guides, couplet and micro shots stay clean without extra frames.
+      const allowGuide = timingClass !== 'micro' && background !== 'mesh' && background !== 'staff' && background !== 'guides' && layout !== 'couplet';
+      const secondary = !allowGuide
+        ? null
+        : calm
+          ? (chorusLike || paragraph.keyword ? 'underline' : null)
+          : pickAvoiding(random, guides, [previous?.decor?.[1]]);
+      const climaxOpener = calm
+        ? (fusionScene === 'lumiere' ? 'lightsOutIn' : 'warmBreathIn')
+        : (fusionPool.climaxOpener ?? (fastEngine === 'shutter' ? 'opticalSnapIn' : 'ascendFlowIn'));
       const recipe = {
         layout,
         enter,
-        // 流光, 云阶 and 心象 set the whole line out at once and light each unit as it is sung.
-        mode: MOVING_KINDS.includes(layout) ? 'line' : 'sung',
-        sing: base?.sing ?? pickAvoiding(random, pools.sing, [previous?.sing]),
-        exit: base?.exit ?? pickAvoiding(random, pools.exit, [previous?.exit]),
+        // Every layout mists in cohesively ahead of singing and glides optical warmth across the readable base as sung.
+        mode: 'line',
+        sing: base?.sing && pools.sing.includes(base.sing) ? base.sing : pickAvoiding(random, pools.sing, [previous?.sing]),
+        exit: base?.exit && pools.exit.includes(base.exit) ? base.exit : pickAvoiding(random, pools.exit, [previous?.exit]),
         camera: 'focus',
         transIn: k === 0
-          ? (paragraph.climax ? (calm ? 'leak' : temperament === 'gentle' || temperament === 'lyrical' ? 'zoomIn' : 'flash') : pickAvoiding(random, openers))
+          ? (paragraph.climax ? climaxOpener : pickAvoiding(random, openers))
           : pickAvoiding(random, cuts, [previous?.transIn]),
-        order: orderFor(enter, random()),
-        decor: [background, pickAvoiding(random, guides, [previous?.decor?.[1]])],
+        order: timingClass === 'micro' ? 'forward' : orderFor(enter, random()),
+        decor: secondary ? [background, secondary] : [background],
         emblem: pickAvoiding(random, emblemPool, [previous?.emblem, base?.emblem]),
       };
       recipes.push(recipe);
@@ -559,9 +651,12 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
       const kw = paragraph.keyword && group.includes(paragraph.keyword.item)
         ? { line: group.indexOf(paragraph.keyword.item), charIndex: paragraph.keyword.charIndex, length: paragraph.keyword.length }
         : null;
+      const shutter = fastEngine === 'shutter';
       const shot = {
         id: `${paragraph.index}:${k}`,
         ...common,
+        indexInParagraph: k,
+        timingClass,
         item: group[0],
         items: group,
         first: k === 0,
@@ -571,9 +666,9 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
         mirror: ((k % 2 === 1) !== paragraph.mirror) !== Boolean(base),
         dir: { x: dirX, y: dirY },
         keyword: kw,
-        // The camera sits close and leans a little; a sad song's barely moves.
-        zoom: calm ? 1.01 + 0.02 * random() : 1.03 + 0.04 * random() + (paragraph.climax ? 0.03 : 0),
-        tilt: calm ? 0 : (random() - 0.5) * 0.04,
+        // Pure axial scenes (lumiere / metaphor) & shutter/calm/type/world lock 0.00° tilt; hanabi/diorama allow subtle entry breath.
+        zoom: shutter ? 1 : calm ? 1.01 + 0.02 * random() : 1.02 + 0.03 * random() + (paragraph.climax ? 0.02 : 0),
+        tilt: (calm || shutter || layout === 'type' || layout === 'world' || fusionScene === 'lumiere' || fusionScene === 'metaphor' ? 0 : (random() - 0.5) * 0.032),
         // Words already sung stay; only a page's earlier lines step back further.
         pastFade: 0.3,
         show: Math.max(0, items[0].start - pools.lead),
@@ -593,81 +688,167 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
   // would hide its line, but never before its last line has been sung to its end (leaving earlier
   // took the end of a line away, or words that had not appeared yet, wherever lines follow closely).
   // The next shot shows at most 0.35 s before that, yet is in place 0.15 s before its own line.
+  // Initial baseline timing before paragraph transition assignment & single-origin `t0` synchronization.
   shots.forEach((shot, i) => {
     const next = shots[i + 1];
-    if (next) next.show = Math.max(next.show, Math.min(shot.sungEnd - 0.35, next.start - 0.15), shot.show + 0.25);
-    const nextShow = next ? next.show : Infinity;
-    const leave = Math.min(shot.renderEnd + 0.15, nextShow + 0.12);
-    shot.exitStart = Math.max(shot.show + 0.9, shot.sungEnd, Math.min(leave, shot.lastStart + 30));
-    shot.transOut = next && next.show - shot.exitStart < 0.5
-      ? ({ whipIn: 'whipOut', pushIn: 'pushOut', zoomIn: 'pushOut', glitch: 'cutOut', flash: 'cutOut', cut: 'cutOut', flick: 'flickOut', blurIn: 'blurOut' }[next.transIn] ?? 'none')
-      : 'none';
+    const spec = next ? CERTIFIED_TRANS_SPECS[next.transIn] : null;
+    const baseExit = Math.max(shot.show + 0.9, shot.sungEnd);
+    shot.exitStart = baseExit;
+    shot.outAt = baseExit;
+    shot.transOut = next ? (spec?.pairOut ?? 'focusPullOut') : 'none';
     shot.nextDir = next?.dir ?? shot.dir;
   });
   return shots;
 };
 
-// ---------------------------------------------------------------- paragraph transitions
+// ---------------------------------------------------------------- paragraph transitions & single-origin t0 schedule
 
-/* How one paragraph hands over to the next (after 凝彩 and 商籁): a colour band wiping across the
- * frame, a pan of the whole frame, or a blur dissolve. A sad song only blurs or pans, slowly. */
 const TRANSITIONS = {
-  calm: [['blur', 3], ['pan', 1.2]],
-  gentle: [['blur', 2], ['pan', 1]],
-  lyrical: [['pan', 1.4], ['blur', 1.1], ['wipe', 0.9]],
-  dramatic: [['wipe', 1.5], ['pan', 1.2], ['blur', 0.7]],
-  punchy: [['wipe', 1.8], ['pan', 1.2], ['blur', 0.4]],
+  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['mistDissolve', 0.9]],
+  gentle: [['focusPull', 1.8], ['warmBreath', 1.4]],
+  lyrical: [['lightsOut', 1.8], ['focusPull', 1.2]],
+  shutter: [['inkFlood', 2.2], ['opticalSnap', 1.3]],
+  silk: [['ascendFlow', 1.7], ['corridorCrane', 1.5], ['bloomBurst', 1.1]],
 };
-const ANGLES = [0, Math.PI, Math.PI / 2, -Math.PI / 2, 0.35, Math.PI - 0.35, -0.35, Math.PI + 0.35];
+const FLOOD_ANGLES = [0, Math.PI, 0.08, Math.PI - 0.08, -0.08, Math.PI + 0.08];
 
-/** Transitions between paragraphs; returns the wipe bands to draw. */
+/**
+ * Assigns certified inter-paragraph transitions and then unifies every shot pair onto a
+ * Single-Origin Continuous Handoff zero-point (`t0 = old.outAt`, `next.show = t0 + staggerOffset`).
+ */
 const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
   const random = createRandom((seed ^ hashString('staging')) >>> 0);
   const shotsOf = (p) => shots.filter((shot) => shot.paragraph === p.index);
   const wipes = [];
+  const floods = [];
+  const lightsOuts = [];
+
+  // 1. Choose certified inter-paragraph transition kinds strictly from each paragraph's FUSION_POOLS whitelist.
+  const interKinds = new Map();
   for (let i = 1; i < paragraphs.length; i += 1) {
     const before = shotsOf(paragraphs[i - 1]);
     const after = shotsOf(paragraphs[i]);
     if (!before.length || !after.length) continue;
     const old = before[before.length - 1];
     const next = after[0];
-    // A lively song keeps some of its openers (flash, glitch, zoom) for variety.
-    if (!calm && random() < 0.3) continue;
-    const kind = weightedPick(random, TRANSITIONS[calm ? 'calm' : paragraphs[i].temperament] ?? TRANSITIONS.lyrical);
-    const angle = ANGLES[Math.floor(random() * ANGLES.length)];
-    const adjacent = next.show - old.exitStart < 0.6;
-    next.angle = angle;
-    // A wipe hides the whole frame and a pan carries it off: only once the old line has been sung.
-    const done = old.sungEnd <= next.show + 0.05;
-    if (kind === 'wipe' && !done) {
-      next.transIn = 'blurIn';
-      if (adjacent) {
-        old.transOut = 'blurOut';
-        old.angle = angle;
-      }
-    } else if (kind === 'wipe') {
-      // The band covers the frame at `at`: the old shot goes under it, the new one comes out.
-      const at = next.show + 0.2;
-      wipes.push({ t: at, angle, tone: i % 4 });
-      next.transIn = 'wipeIn';
-      next.wipeAt = at;
-      if (old.exitStart > at - 0.45) {
-        old.exitStart = Math.min(old.exitStart, at);
-        old.transOut = 'wipeOut';
-        old.wipeAt = at;
-      }
-    } else {
-      next.transIn = kind === 'pan' ? 'panIn' : 'blurIn';
-      if (adjacent) {
-        old.transOut = kind === 'pan' ? 'panOut' : 'blurOut';
-        old.angle = angle;
-        // A pan moves both frames as one strip: the old one starts leaving as the new one arrives.
-        if (kind === 'pan' && done) old.exitStart = Math.max(old.show + 0.9, next.show);
-        else if (kind === 'pan') old.transOut = 'blurOut';
-      }
+    const fusionScene = paragraphs[i].fusionScene;
+    const sceneTable = FUSION_POOLS[fusionScene]?.transitions ?? null;
+    const transKey = calm ? 'calm' : (paragraphs[i].fastEngine ?? paragraphs[i].temperament);
+    const kind = weightedPick(random, sceneTable ?? TRANSITIONS[transKey] ?? TRANSITIONS.lyrical);
+    interKinds.set(next.id, { kind, old, next, paraIdx: paragraphs[i].index, orderIdx: i });
+  }
+
+  // Ensure any opener shot that got `floodIn` from intra-pool without an inter-paragraph flood falls back to `opticalSnapIn`.
+  for (const s of shots) {
+    if (s.transIn === 'floodIn' && !interKinds.has(s.id)) {
+      s.transIn = 'opticalSnapIn';
     }
   }
-  return { wipes };
+
+  // Apply chosen inter-paragraph transIn onto paragraph openers.
+  for (const { kind, old, next, paraIdx, orderIdx } of interKinds.values()) {
+    const vocalGap = next.start - old.sungEnd;
+    if ((kind === 'inkFlood' || kind === 'flood') && !calm) {
+      if (vocalGap >= 0.42) {
+        const floodAngle = FLOOD_ANGLES[Math.floor(random() * FLOOD_ANGLES.length)];
+        next.angle = floodAngle;
+        next.transIn = 'floodIn';
+        next._floodMeta = { angle: floodAngle, tone: orderIdx % 4, paragraph: paraIdx };
+      } else {
+        next.transIn = 'opticalSnapIn';
+      }
+    } else if (kind === 'ascendFlow' && !calm) {
+      next.transIn = 'ascendFlowIn';
+    } else if (kind === 'bloomBurst' && !calm) {
+      next.transIn = 'bloomBurstIn';
+    } else if (kind === 'corridorCrane' && !calm) {
+      next.transIn = 'corridorCraneIn';
+    } else if (kind === 'corridorPush' && !calm) {
+      next.transIn = 'corridorPushIn';
+    } else if (kind === 'opticalSnap' && !calm) {
+      next.transIn = 'opticalSnapIn';
+    } else if (kind === 'lightsOut') {
+      next.transIn = 'lightsOutIn';
+    } else if (kind === 'warmBreath' || kind === 'breath') {
+      next.transIn = 'warmBreathIn';
+    } else if (kind === 'mistDissolve') {
+      next.transIn = 'mistDissolveIn';
+    } else {
+      next.transIn = calm ? 'warmBreathIn' : 'focusPullIn';
+    }
+  }
+
+  // 2. Single-Origin Continuous Handoff (`t0`) synchronization across all consecutive shots.
+  shots.forEach((shot, i) => {
+    const next = shots[i + 1];
+    if (!next) {
+      shot.exitStart = Math.max(shot.show + 0.9, shot.sungEnd, Math.min(shot.renderEnd + 0.15, shot.lastStart + 30));
+      shot.outAt = shot.exitStart;
+      shot.nextShow = Infinity;
+      shot.transOut = 'none';
+      return;
+    }
+
+    const spec = CERTIFIED_TRANS_SPECS[next.transIn] ?? CERTIFIED_TRANS_SPECS.focusPullIn;
+    const minExit = Math.max(shot.show + 0.9, shot.sungEnd - 0.04);
+    const vocalGap = next.start - shot.sungEnd;
+
+    // Physical full-screen inkFlood curtain: both old & new stand dead-still beneath the wave swap at `at`.
+    if (next.transIn === 'floodIn') {
+      const at = clamp(shot.sungEnd + vocalGap * 0.42, shot.sungEnd + 0.08, Math.max(shot.sungEnd + 0.08, next.start - 0.34));
+      const meta = next._floodMeta ?? { angle: 0, tone: i % 4, paragraph: next.paragraph };
+      floods.push({ t: at, angle: meta.angle, tone: meta.tone, paragraph: meta.paragraph });
+      delete next._floodMeta;
+      shot.exitStart = Math.max(minExit, at);
+      shot.outAt = shot.exitStart;
+      shot.transOut = 'floodOut';
+      shot.floodOutAt = at;
+      next.show = Math.max(shot.show + 0.25, Math.min(at, next.start - 0.34));
+      next.floodInAt = at;
+      next.floodAt = at;
+      shot.nextShow = next.show;
+      return;
+    }
+
+    // Long instrumental break (> 1.35s gap): old shot exits gracefully after its phrase; next shot enters cleanly ahead of its vocal.
+    if (vocalGap > 1.35) {
+      const soloExit = Math.max(minExit, Math.min(shot.renderEnd + 0.12, next.start - spec.inDur - 0.35));
+      shot.exitStart = soloExit;
+      shot.outAt = soloExit;
+      shot.transOut = spec.pairOut;
+      next.show = Math.max(soloExit + 0.28, next.start - Math.max(spec.inDur, 0.56));
+      shot.nextShow = next.show;
+      if (next.transIn === 'lightsOutIn') {
+        next.lightsOutAt = next.show - 0.22;
+        lightsOuts.push({ t: next.show - 0.04, dur: 0.78 });
+      }
+      return;
+    }
+
+    // Connected lyric handoff: unify onto Single-Origin `t0`!
+    const minPreLead = clamp(vocalGap + 0.135, 0.338, 0.44);
+    const latestNextShow = Math.max(shot.show + 0.25, next.start - minPreLead);
+    let t0 = minExit;
+    let nextShow = t0 + spec.stagger;
+    if (nextShow > latestNextShow) {
+      nextShow = latestNextShow;
+      // Nudge outAt smoothly by <= 0.045s on tight zero-gap lines while keeping shot.exitStart === shot.outAt === t0
+      // (preserving >= end - 0.05 on-screen rule and 0.000000px SING dwell up to exitStart - 0.01).
+      t0 = Math.max(shot.show + 0.9, shot.sungEnd - 0.045, Math.min(minExit, nextShow));
+    }
+    shot.exitStart = t0;
+    shot.outAt = t0;
+    shot.transOut = spec.pairOut;
+    next.show = nextShow;
+    shot.nextShow = nextShow;
+
+    if (next.transIn === 'lightsOutIn') {
+      next.lightsOutAt = t0;
+      lightsOuts.push({ t: t0 + 0.22, dur: 0.78 });
+    }
+  });
+
+  return { wipes, floods, lightsOuts };
 };
 
 /** The paragraph on screen (or coming up within `ahead` seconds) at time `t`, or null. */

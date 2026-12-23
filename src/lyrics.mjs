@@ -1,6 +1,6 @@
-// Lyric analysis shared by the planner and the stage: which lines are credits,
-// which belong to the chorus, when each character lights up, and how the song
-// falls into paragraphs (the unit a scene is chosen for).
+// Lyric analysis shared by the planner and the stage: which lines are credits or
+// pure-music placeholders, which belong to the chorus, duet singer roles, ruby
+// annotations, syllable-accurate character timings, and paragraph structure.
 //
 // Paragraphs follow the rules Folia's own paragraph analysis uses: split where
 // the gap between lines is well above the song's usual gap (median × 2.5,
@@ -9,8 +9,10 @@
 
 import { clamp } from './motion.mjs';
 
-const CREDIT_PATTERN = /^\s*(作词|作曲|编曲|词|曲|制作人|监制|出品|发行|混音|母带|录音|和声|和音|配唱|吉他|贝斯|鼓|键盘|弦乐|钢琴|企划|统筹|OP|SP|ISRC|Lyrics?|Lyricist|Composer|Compose[rd]?|Arrange[rd]?|Arrangement|Producer|Produced|Mix(?:ed|ing)?|Master(?:ed|ing)?)\s*(by)?\s*[:：]/i;
+const CREDIT_PATTERN = /^\s*(作词|作曲|编曲|词|曲|制作人|监制|出品|发行|混音|母带|录音|和声|和音|配唱|吉他|贝斯|鼓|键盘|弦乐|钢琴|企划|统筹|文案|封面|视觉|录音棚|混音室|OP|SP|ISRC|Lyrics?|Lyricist|Composer|Compose[rd]?|Arrange[rd]?|Arrangement|Producer|Produced|Mix(?:ed|ing)?|Master(?:ed|ing)?|Vocal)\s*(by)?\s*[:：]/i;
 const NOTICE_PATTERN = /(未经|著作权|版权所有|享有本翻译作品|TME|QQ音乐|网易云音乐|酷狗)/;
+const PURE_MUSIC_PATTERN = /^(?:[此本](?:首)?(?:歌曲|曲目|作品|乐曲|曲)?[为是]?)?(?:(?:没有|无)(?:填词|歌词)的)?[纯純]音[乐樂](?:敬?[请請][您你]?欣[赏賞])?$|^instrumental$/i;
+const GROUP_AGENT_PATTERN = /^(?:all|both|chorus|group|choir|ensemble|duet|v1000|v2000)$/i;
 export const WIDE = /[ᄀ-ᇿ⺀-鿿가-힯豈-﫿︰-﹏＀-￯]/u;
 const SPACE = /\s/u;
 const LIFT_PUNCT = /[!?！？…]/g;
@@ -28,6 +30,7 @@ export const songKeyOf = (song) => {
 
 export const normalizeText = (text) => String(text ?? '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
 export const isCredit = (text) => CREDIT_PATTERN.test(text) || NOTICE_PATTERN.test(text);
+export const isPureMusicLine = (text) => PURE_MUSIC_PATTERN.test(normalizeText(text));
 
 /** Share of wide (CJK) characters among the visible ones. */
 export const wideShare = (text) => {
@@ -43,36 +46,160 @@ const wordCount = (text) => {
   return latin + wide / 2;
 };
 
+/* Finds `needle` (non-space code points) inside `chars` from `from`, skipping spaces. */
+const findSubsequence = (chars, needle, from) => {
+  if (!needle.length) return null;
+  outer: for (let start = from; start < chars.length; start += 1) {
+    if (chars[start] !== needle[0]) continue;
+    const indices = [start];
+    let cursor = start + 1;
+    for (let k = 1; k < needle.length; k += 1) {
+      while (cursor < chars.length && SPACE.test(chars[cursor])) cursor += 1;
+      if (cursor >= chars.length || chars[cursor] !== needle[k]) continue outer;
+      indices.push(cursor);
+      cursor += 1;
+    }
+    return indices;
+  }
+  return null;
+};
+
 /**
  * When each character lights up: one entry per character of `Array.from(line.fullText)`,
- * `{ start, end }` in lyric seconds, or null for spaces. Word timings are used when they
- * match the visible characters; otherwise the line's time is spread evenly.
+ * `{ start, end, emptyBeat, wordIndex }` in lyric seconds, or null for spaces.
+ * Consumes Folia 0.8 `word.syllables` when available and aligns by substring so omitted
+ * punctuation in TTML/YRC/QRC never discards word-level karaoke timings.
  */
 export const charTimings = (line) => {
   const chars = Array.from(String(line?.fullText ?? ''));
-  const visible = chars.filter((char) => !SPACE.test(char)).length;
-  const fromWords = [];
-  for (const word of line?.words ?? []) {
-    const wordChars = Array.from(String(word.text ?? '')).filter((char) => !SPACE.test(char));
-    const duration = Math.max(0.001, word.endTime - word.startTime);
-    wordChars.forEach((_, index) => {
-      fromWords.push({
-        start: word.startTime + (duration * index) / wordChars.length,
-        end: word.startTime + (duration * (index + 1)) / wordChars.length,
-      });
+  const visibleIndices = [];
+  chars.forEach((char, i) => {
+    if (!SPACE.test(char)) visibleIndices.push(i);
+  });
+  const visible = visibleIndices.length;
+  if (visible === 0) return chars.map(() => null);
+
+  const lineStart = Number(line?.startTime) || 0;
+  const lineEnd = Math.max(lineStart + 0.2, Number(line?.endTime) || lineStart + 1);
+  const words = Array.isArray(line?.words) ? line.words : [];
+
+  if (words.length > 0) {
+    const out = new Array(chars.length).fill(null);
+    let cursor = 0;
+    let lastTime = lineStart;
+    let matchedCount = 0;
+
+    words.forEach((word, wordIndex) => {
+      const atoms = Array.isArray(word?.syllables) && word.syllables.length > 0
+        ? word.syllables
+        : [word];
+      for (const atom of atoms) {
+        const atomChars = Array.from(String(atom?.text ?? '')).filter((c) => !SPACE.test(c));
+        if (!atomChars.length) continue;
+        const aStart = Number.isFinite(atom.startTime) ? atom.startTime : lastTime;
+        const aEnd = Math.max(aStart + 0.001, Number.isFinite(atom.endTime) ? atom.endTime : aStart + 0.12);
+        const dur = aEnd - aStart;
+        const emptyBeat = Number(atom.emptyBeat) > 0 ? Number(atom.emptyBeat) : 0;
+
+        let matched = findSubsequence(chars, atomChars, cursor);
+        if (!matched) {
+          // Fallback: take the next unmatched visible characters in order.
+          const remaining = visibleIndices.filter((idx) => idx >= cursor && out[idx] === null);
+          if (remaining.length >= atomChars.length) matched = remaining.slice(0, atomChars.length);
+        }
+        if (!matched) continue;
+
+        // Fill any skipped punctuation before this word with the boundary timestamp.
+        for (let idx = cursor; idx < matched[0]; idx += 1) {
+          if (!SPACE.test(chars[idx]) && out[idx] === null) {
+            out[idx] = { start: lastTime, end: Math.max(lastTime + 0.02, aStart), emptyBeat: 0, wordIndex };
+          }
+        }
+        matched.forEach((charIdx, k) => {
+          out[charIdx] = {
+            start: aStart + (dur * k) / atomChars.length,
+            end: aStart + (dur * (k + 1)) / atomChars.length,
+            emptyBeat: k === atomChars.length - 1 ? emptyBeat : 0,
+            wordIndex,
+          };
+          matchedCount += 1;
+        });
+        cursor = matched[matched.length - 1] + 1;
+        lastTime = aEnd;
+      }
     });
+
+    if (matchedCount > 0) {
+      const tailIndex = Math.max(0, words.length - 1);
+      for (const idx of visibleIndices) {
+        if (out[idx] === null) {
+          out[idx] = { start: lastTime, end: Math.max(lastTime + 0.04, lineEnd), emptyBeat: 0, wordIndex: tailIndex };
+        }
+      }
+      return out;
+    }
   }
-  const useWords = fromWords.length === visible && visible > 0;
-  const start = Number(line?.startTime) || 0;
-  const span = Math.max(0.2, ((Number(line?.endTime) || start + 1) - start) * 0.85);
-  let cursor = 0;
+
+  const span = Math.max(0.2, (lineEnd - lineStart) * 0.85);
+  let k = 0;
   return chars.map((char) => {
     if (SPACE.test(char)) return null;
-    const index = cursor;
-    cursor += 1;
-    if (useWords) return fromWords[index];
-    return { start: start + (span * index) / visible, end: start + (span * (index + 1)) / visible };
+    const index = k;
+    k += 1;
+    return {
+      start: lineStart + (span * index) / visible,
+      end: lineStart + (span * (index + 1)) / visible,
+      emptyBeat: 0,
+      wordIndex: 0,
+    };
   });
+};
+
+/**
+ * Extracts Folia 0.8 furigana / ruby annotations (`word.syllables[].ruby`) mapped to
+ * character spans `[startChar, endChar)` in `Array.from(line.fullText)`.
+ */
+export const lineRubies = (line) => {
+  const chars = Array.from(String(line?.fullText ?? ''));
+  const words = Array.isArray(line?.words) ? line.words : [];
+  if (!chars.length || !words.length) return [];
+  const rubies = [];
+  let cursor = 0;
+  for (const word of words) {
+    const syllables = Array.isArray(word?.syllables) ? word.syllables : [];
+    if (!syllables.length) {
+      const wc = Array.from(String(word?.text ?? '')).filter((c) => !SPACE.test(c));
+      const m = findSubsequence(chars, wc, cursor);
+      if (m) cursor = m[m.length - 1] + 1;
+      continue;
+    }
+    for (const syl of syllables) {
+      const sc = Array.from(String(syl?.text ?? '')).filter((c) => !SPACE.test(c));
+      if (!sc.length) continue;
+      const m = findSubsequence(chars, sc, cursor);
+      if (!m) continue;
+      cursor = m[m.length - 1] + 1;
+      if (!Array.isArray(syl.ruby) || !syl.ruby.length) continue;
+      const text = syl.ruby.map((r) => String(r?.text ?? '').trim()).join('');
+      if (!text) continue;
+      const start = Math.min(...syl.ruby.map((r) => (Number.isFinite(r?.startTime) ? r.startTime : syl.startTime)));
+      const end = Math.max(...syl.ruby.map((r) => (Number.isFinite(r?.endTime) ? r.endTime : syl.endTime)));
+      // Strip trailing okurigana kana not covered by the ruby reading so furigana centers over the kanji stem.
+      let spanEnd = m.length;
+      const KANA = /^[\u3040-\u30ff]$/u;
+      while (spanEnd > 1 && KANA.test(chars[m[spanEnd - 1]]) && !text.endsWith(chars[m[spanEnd - 1]])) {
+        spanEnd -= 1;
+      }
+      rubies.push({
+        text,
+        startChar: m[0],
+        endChar: m[spanEnd - 1] + 1,
+        start: Number.isFinite(start) ? start : (Number(line?.startTime) || 0),
+        end: Number.isFinite(end) ? Math.max(start + 0.05, end) : (Number(line?.endTime) || 0),
+      });
+    }
+  }
+  return rubies;
 };
 
 /* Lengths of runs of equal chorus marks, so a lone repeated line does not split a paragraph. */
@@ -120,20 +247,47 @@ const kindOf = (paragraph, items, isFirst, isLast) => {
   return 'verse';
 };
 
+const soloAgentOf = (agentId) => {
+  const id = String(agentId ?? '').trim();
+  if (!id || GROUP_AGENT_PATTERN.test(id)) return null;
+  return id;
+};
+
 /**
- * `{ items, paragraphs, sung }`: items are the non-empty lines with their timing and
- * marks; paragraphs index into items. Credits at the top of the lyric form their own
- * `credits` paragraph.
+ * `{ items, paragraphs, sung, duet, hasHarmony, hasSubtitles }`: items are the non-empty
+ * lines with their timing and marks; paragraphs index into items. Credits at the top of
+ * the lyric form their own `credits` paragraph; pure-music placeholder lines are dropped.
  */
-export const analyzeLyrics = (lines) => {
+export const analyzeLyrics = (lines, { isPureMusicText = null } = {}) => {
   const items = [];
+  let hasHarmony = false;
+  let hasSubtitles = false;
   (Array.isArray(lines) ? lines : []).forEach((line, index) => {
     const text = String(line?.fullText ?? '').replace(/\s+/g, ' ').trim();
     if (!text) return;
+    if (isPureMusicLine(text) || (typeof isPureMusicText === 'function' && isPureMusicText(text))) return;
     const start = Number(line.startTime) || 0;
     const end = Math.max(start + 0.2, Number(line.endTime) || start + 0.2);
     const renderEnd = Math.max(end, Number(line.renderHints?.renderEndTime) || end);
-    items.push({ index, line, text, start, end, renderEnd, credit: isCredit(text), wide: wideShare(text), chorus: false });
+    const rawClass = line.renderHints?.timingClass;
+    const timingClass = rawClass === 'micro' || rawClass === 'short' ? rawClass : 'normal';
+    if (Array.isArray(line.backgroundVocals) && line.backgroundVocals.length > 0) hasHarmony = true;
+    if (line.translation || line.romanization || (Array.isArray(line.alternateTexts) && line.alternateTexts.length > 0)) hasSubtitles = true;
+    items.push({
+      index,
+      line,
+      text,
+      start,
+      end,
+      renderEnd,
+      timingClass,
+      agent: soloAgentOf(line.agentId),
+      singer: 0,
+      rubies: lineRubies(line),
+      credit: isCredit(text),
+      wide: wideShare(text),
+      chorus: false,
+    });
   });
 
   // Credits count only before the first sung line; later look-alikes are lyrics.
@@ -143,8 +297,19 @@ export const analyzeLyrics = (lines) => {
     else if (sungYet) item.credit = false;
   }
 
-  // Chorus: the source's mark, or a recurring line inside a run of recurring lines
-  // (sources tag only part of the chorus; a lone repeated "oh" is not one).
+  // Duet voice roles: enabled only when the song carries at least two distinct solo agentIds.
+  const soloOrder = [];
+  for (const item of items) {
+    if (!item.credit && item.agent && !soloOrder.includes(item.agent)) soloOrder.push(item.agent);
+  }
+  const duet = soloOrder.length >= 2;
+  if (duet) {
+    for (const item of items) {
+      if (!item.credit && item.agent) item.singer = (soloOrder.indexOf(item.agent) % 2) + 1;
+    }
+  }
+
+  // Chorus: the source's mark, or a recurring line inside a run of recurring lines.
   const counts = new Map();
   for (const item of items) {
     const key = normalizeText(item.text);
@@ -214,7 +379,7 @@ export const analyzeLyrics = (lines) => {
     else firstByText.set(key, paragraph.index);
   }
 
-  return { items, paragraphs, sung: items.filter((item) => !item.credit) };
+  return { items, paragraphs, sung: items.filter((item) => !item.credit), duet, hasHarmony, hasSubtitles };
 };
 
 /** A fingerprint of the sung text: cached directions are only reused for the same lyric. */

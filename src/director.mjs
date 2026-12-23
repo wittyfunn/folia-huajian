@@ -92,16 +92,17 @@ export const createDirector = ({ folium, store, getConfig }) => {
         loaded: null,
         failedAt: 0,
         queued: false,
+        askSeq: 0,
         audio: null,
         audioState: null,
         audioLoaded: null,
       };
       entries.set(key, entry);
-      // Keep memory small: forget songs nobody watches, beyond the last few.
+      // Keep memory small: forget songs nobody watches or waits on, beyond the last few.
       if (entries.size > 12) {
         for (const [otherKey, other] of entries) {
           if (entries.size <= 12) break;
-          if (other !== entry && other.listeners.size === 0) entries.delete(otherKey);
+          if (other !== entry && other.listeners.size === 0 && !other.queued) entries.delete(otherKey);
         }
       }
     } else if (duration > 0) {
@@ -199,14 +200,18 @@ export const createDirector = ({ folium, store, getConfig }) => {
       return;
     }
     setStatus(entry, 'asking');
+    const seq = (entry.askSeq ?? 0) + 1;
+    entry.askSeq = seq;
     try {
       const { direction, result } = await requestDirection(entry);
+      if (entry.askSeq !== seq || disposed) return;
       entry.ai = direction;
       entry.lastCall = { ms: result.ms, input: result.usage.input, output: result.usage.output, thought: result.thought };
       setStatus(entry, 'ai');
       await store.putDirection(entry.key, entry.fingerprint, direction);
       log.info('AI 导演完成', { song: entry.song?.title, ms: result.ms, tokens: result.usage.input + result.usage.output });
     } catch (error) {
+      if (entry.askSeq !== seq || disposed) return;
       entry.failedAt = Date.now();
       const message = String(error?.message ?? error).slice(0, 200);
       log.warn('AI 导演失败，继续用本地导演', { song: entry.song?.title, message });
@@ -385,6 +390,7 @@ export const createDirector = ({ folium, store, getConfig }) => {
         return `已清除《${song.title ?? '当前歌曲'}》的旧缓存；切回播放页选中“花笺”歌词模式后会自动用新模型重新分析`;
       }
       await store.forget(entry.key);
+      entry.askSeq = (entry.askSeq ?? 0) + 1;
       entry.ai = null;
       entry.failedAt = 0;
       notify(entry);

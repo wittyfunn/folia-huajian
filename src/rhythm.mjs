@@ -64,39 +64,50 @@ export const keyOf = (chroma) => {
  * Returns `{ bpm, confidence, phase, downbeat }` (phase and downbeat in seconds) or null.
  */
 export const tempoOf = (novelty, mask, rate) => {
-  const n = novelty.length;
-  const heard = mask.reduce((s, v) => s + (v ? 1 : 0), 0);
+  let first = -1;
+  let last = -1;
+  let heard = 0;
+  for (let i = 0; i < mask.length; i += 1) {
+    if (mask[i]) {
+      if (first < 0) first = i;
+      last = i;
+      heard += 1;
+    }
+  }
   if (heard < rate * 12) return null;
+  // Slice to the active span so early estimates do not scan 4 minutes of trailing zeros.
+  const offset = first;
+  const n = last - first + 1;
   // Detrend against a ±0.35 s mean and compress big transients.
   const env = new Float64Array(n);
   const radius = Math.ceil(rate * 0.35);
   let window = 0;
   let count = 0;
   for (let i = 0; i < Math.min(n, radius); i += 1) {
-    window += novelty[i];
+    window += novelty[offset + i];
     count += 1;
   }
   for (let i = 0; i < n; i += 1) {
     const add = i + radius;
     const drop = i - radius - 1;
     if (add < n) {
-      window += novelty[add];
+      window += novelty[offset + add];
       count += 1;
     }
     if (drop >= 0) {
-      window -= novelty[drop];
+      window -= novelty[offset + drop];
       count -= 1;
     }
-    env[i] = mask[i] ? Math.sqrt(Math.max(0, novelty[i] - (0.7 * window) / count)) : 0;
+    env[i] = mask[offset + i] ? Math.sqrt(Math.max(0, novelty[offset + i] - (0.7 * window) / count)) : 0;
   }
   let mean = 0;
-  for (let i = 0; i < n; i += 1) if (mask[i]) mean += env[i];
+  for (let i = 0; i < n; i += 1) if (mask[offset + i]) mean += env[i];
   mean /= heard;
-  for (let i = 0; i < n; i += 1) env[i] = mask[i] ? env[i] - mean : 0;
+  for (let i = 0; i < n; i += 1) env[i] = mask[offset + i] ? env[i] - mean : 0;
   // A light [1 2 1] blur: a period that is not a whole number of cells splits each pulse
   // between two cells, which otherwise makes twice the period correlate better.
   const raw = Float64Array.from(env);
-  for (let i = 1; i < n - 1; i += 1) env[i] = mask[i] ? 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1] : 0;
+  for (let i = 1; i < n - 1; i += 1) env[i] = mask[offset + i] ? 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1] : 0;
 
   const minLag = Math.floor((60 * rate) / 220);
   const maxLag = Math.ceil((60 * rate) / 45);
@@ -106,7 +117,7 @@ export const tempoOf = (novelty, mask, rate) => {
     let a = 0;
     let b = 0;
     for (let i = lag; i < n; i += 1) {
-      if (!mask[i] || !mask[i - lag]) continue;
+      if (!mask[offset + i] || !mask[offset + i - lag]) continue;
       cross += env[i] * env[i - lag];
       a += env[i] * env[i];
       b += env[i - lag] * env[i - lag];
@@ -141,7 +152,7 @@ export const tempoOf = (novelty, mask, rate) => {
   // (the magnitude of the accents' Fourier component at that rate). Over a whole song this
   // pins the tempo far finer than one grid cell, and its angle gives the beat phase.
   const accents = [];
-  for (let i = 0; i < n; i += 1) if (mask[i] && env[i] > 0) accents.push(i, env[i]);
+  for (let i = 0; i < n; i += 1) if (mask[offset + i] && env[i] > 0) accents.push(offset + i, env[i]);
   let period = best.lag;
   let phaseCells = 0;
   let bestPower = -1;
@@ -164,9 +175,10 @@ export const tempoOf = (novelty, mask, rate) => {
   const bars = new Float64Array(4);
   // Downbeat: which beat of four carries the most weight.
   for (let i = 0; i < n; i += 1) {
-    if (!mask[i] || env[i] <= 0) continue;
-    const beat = Math.round((i - phaseCells) / period);
-    if (Math.abs(i - phaseCells - beat * period) < period * 0.15) bars[((beat % 4) + 4) % 4] += env[i];
+    if (!mask[offset + i] || env[i] <= 0) continue;
+    const cellIndex = offset + i;
+    const beat = Math.round((cellIndex - phaseCells) / period);
+    if (Math.abs(cellIndex - phaseCells - beat * period) < period * 0.15) bars[((beat % 4) + 4) % 4] += env[i];
   }
   const downbeatIndex = bars.indexOf(Math.max(...bars));
   return {
@@ -208,6 +220,7 @@ const sampleRate = () => {
 export const createRhythm = ({ rate = null } = {}) => {
   let novelty = new Float32Array(GRID_HZ * 240);
   let mask = new Uint8Array(novelty.length);
+  let heardCells = 0;
   let previous = null;
   const chroma = new Float64Array(12);
   let chromaFrames = 0;
@@ -268,6 +281,7 @@ export const createRhythm = ({ rate = null } = {}) => {
       // (60 frames a second on a 50 Hz grid), and summing would add a false rhythm of its own.
       const cell = Math.floor(time * GRID_HZ);
       if (cell >= 0 && grow(cell + 1)) {
+        if (mask[cell] === 0) heardCells += 1;
         mask[cell] = Math.min(255, mask[cell] + 1);
         novelty[cell] += (flux / 255 - novelty[cell]) / mask[cell];
       }
@@ -298,7 +312,7 @@ export const createRhythm = ({ rate = null } = {}) => {
 
     /** Seconds of song heard so far (grid cells with data). */
     get heard() {
-      return mask.reduce((s, v) => s + (v ? 1 : 0), 0) / GRID_HZ;
+      return heardCells / GRID_HZ;
     },
 
     estimate() {

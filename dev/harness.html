@@ -16,29 +16,58 @@
   #hud { position: absolute; right: 10px; top: 8px; color: rgba(255,255,255,.55); white-space: pre; z-index: 5; text-align: right; }
   body.day #hud { color: rgba(0,0,0,.5); }
   body.shot #hud { display: none; }
+  #folia-harmony { display: none; position: absolute; left: 50%; top: 76px; transform: translateX(-50%); padding: 5px 18px; border-radius: 999px; background: rgba(255,255,255,.06); color: rgba(242,239,233,.68); font: 400 14px/1.4 "PingFang SC", "Noto Sans SC", sans-serif; letter-spacing: .06em; z-index: 30; pointer-events: none; }
+  #folia-sub { display: none; position: absolute; left: 8%; right: 8%; bottom: 86px; text-align: center; color: rgba(242,239,233,.72); font: 400 15px/1.55 "PingFang SC", "Noto Sans SC", sans-serif; text-shadow: 0 1px 6px rgba(0,0,0,.55); z-index: 20; pointer-events: none; }
+  #folia-chrome { display: none; position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); width: min(640px, 78%); height: 50px; border-radius: 16px; background: rgba(18,22,30,.62); border: 1px solid rgba(255,255,255,.09); backdrop-filter: blur(8px); z-index: 20; pointer-events: none; }
+  body.sub-overlay #folia-sub, body.sub-overlay #folia-chrome { display: block; }
+  body.harmony-overlay #folia-harmony { display: block; }
 </style>
 </head>
 <body>
 <div id="bg"></div>
 <div id="stage"></div>
+<div id="folia-harmony">（伴唱）ah… 远方的回响</div>
+<div id="folia-sub">yoake no kaze kimi no koe ga suru<br>黎明的风里 传来你的声音</div>
+<div id="folia-chrome"></div>
 <div id="hud"></div>
 <script type="module">
-import { SONGS, fakeAiAnswer } from './fixtures.mjs';
+import { EXTRA_SONGS, SONGS, fakeAiAnswer } from './fixtures.mjs';
 
 const params = new URLSearchParams(location.search);
 globalThis.__HUAJIAN_DEBUG__ = true;
 if (params.get('gctest') === '1') globalThis.__HUAJIAN_GC_TEST__ = true;
 // dpr=1.5 imitates a scaled display (Folia users on Windows often run 125–200 %).
 if (params.get('dpr')) Object.defineProperty(window, 'devicePixelRatio', { get: () => Number(params.get('dpr')) });
-const picked = SONGS[params.get('song') ?? 'ballad'];
-// ?rap=1: every line sung in 1.2 s, as dense as a rapped verse (for the 浮名 sheet).
-const fixture = params.get('rap') === '1' ? { ...picked, lines: picked.lines.map((line) => ({ ...line, endTime: line.startTime + 1.2, words: undefined })) } : picked;
+const songKey = params.get('song') ?? 'ballad';
+const picked = SONGS[songKey] ?? EXTRA_SONGS[songKey] ?? SONGS.ballad;
+// ?rap=1: every line sung in 1.2 s, as dense as a rapped verse (for the 浮名 sheet in `烈` dramatic mode).
+const isRap = params.get('rap') === '1';
+const fixture = isRap
+  ? {
+      ...picked,
+      lines: picked.lines.map((line) => ({ ...line, endTime: line.startTime + 1.2, words: undefined })),
+      ai: picked.ai?.byKind
+        ? {
+            ...picked.ai,
+            byKind: {
+              ...picked.ai.byKind,
+              intro: { ...picked.ai.byKind.intro, motion: 'dramatic', style: 'world', energy: 0.86 },
+              verse: { ...picked.ai.byKind.verse, motion: 'dramatic', style: 'world', energy: 0.86 },
+            },
+          }
+        : picked.ai,
+    }
+  : picked;
 const day = params.get('day') === '1';
 const transparent = params.get('transparent') === '1';
+const subOverlay = params.get('sub') === '1';
+const harmonyOverlay = params.get('harmony') === '1';
 const useAi = params.get('ai') !== '0';
 document.body.classList.toggle('day', day);
 document.body.classList.toggle('transparent', transparent);
-document.body.classList.add(params.get('song') ?? 'ballad');
+document.body.classList.toggle('sub-overlay', subOverlay);
+document.body.classList.toggle('harmony-overlay', harmonyOverlay);
+document.body.classList.add(songKey);
 if (params.get('shot') === '1') document.body.classList.add('shot');
 
 // ---------------------------------------------------------------- clock
@@ -83,15 +112,15 @@ const theme = day
   ? { ...fixture.theme, primaryColor: '#1f1c19', accentColor: '#a3532d', secondaryColor: '#6b625a', backgroundColor: '#f3eee6', isDaylight: true }
   : { ...fixture.theme };
 if (params.get('wc') === '1') theme.wordColors = [{ word: '雨停', color: '#8fb8ff' }, { word: '明天', color: '#ffd27a' }, { word: '向光', color: '#ff9f6b' }, { word: '烟花', color: '#ff7fb0' }, { word: 'light', color: '#ffd27a' }];
-const SANS = '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
-const SERIF = '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif';
+const SANS = '"Inter", "SF Pro Display", "Segoe UI Variable Display", "Helvetica Neue", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+const SERIF = '"Cormorant Garamond", "Georgia", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STZhongsong", "STSong", "LXGW WenKai", "SimSun", serif';
 let section = null;
 let visualizer = null;
 const commands = {};
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 const folium = {
   modId: 'huajian',
-  host: { folium: { major: 1, minor: 7 }, folia: '0.7.23' },
+  host: { folium: { major: 2, minor: 2 }, folia: '0.8.4' },
   env: { context: 'main' },
   log: { info: (...a) => console.log('[info]', ...a), warn: (...a) => console.warn('[warn]', ...a), error: (...a) => console.error('[error]', ...a) },
   registries: {
@@ -137,7 +166,9 @@ const folium = {
       }
       return ranges.sort((a, b) => a.startOffset - b.startOffset);
     },
+    isPureMusicText: (text) => /纯音乐/.test(String(text ?? '')),
   },
+  visualizer: { getRenderQuality: () => ({ preset: 'balanced', scale: 1, antialias: 'auto' }) },
   theme: { resolveFontStack: (t) => (t.fontStyle === 'serif' ? SERIF : SANS), resolveFontWeight: (t, fallback) => t?.fontWeight ?? fallback },
   // Stand-in online sources for the evaluator: every search finds "the song", and its lyric is the
   // fixture closest to its band (instrumental for the instrumental band).
@@ -172,7 +203,17 @@ const visualValues = Object.fromEntries(visualizer.settings.map((s) => [s.key, s
 for (const [key, value] of params) if (key in visualValues) visualValues[key] = typeof visualValues[key] === 'number' ? Number(value) : typeof visualValues[key] === 'boolean' ? value === '1' : value;
 const container = document.getElementById('stage');
 const changeListeners = new Set();
-const display = { showText: true, lyricsFontScale: 1, visualizerOpacity: 1 };
+const display = {
+  showText: true,
+  lyricsFontScale: 1,
+  visualizerOpacity: 1,
+  showSubtitleTranslation: subOverlay,
+  hideTranslationSubtitle: false,
+  subtitleContentMode: subOverlay ? 'both' : 'none',
+  forceSubtitles: subOverlay,
+  showHarmonySubtitle: harmonyOverlay,
+  isPlayerChromeHidden: params.get('chrome') === '0',
+};
 window.__setShowText = (on) => { display.showText = on; changeListeners.forEach((l) => l()); };
 const lineIndexAt = (t) => fixture.lines.findIndex((l) => t >= l.startTime && t <= l.renderHints.renderEndTime);
 const ctx = {
@@ -233,6 +274,7 @@ window.__remount = () => { dispose?.(); dispose = visualizer.mount(container, ct
 // Fires the host's change notification, as Folia does for line, theme, display and settings changes.
 window.__notify = () => changeListeners.forEach((l) => l());
 window.__setTheme = (patch) => { Object.assign(theme, patch); window.__notify(); };
+window.__setSettings = (patch) => { Object.assign(visualValues, patch); window.__notify(); };
 // A second, preview-style mount (as Folia's mode picker shows), torn down after `ms`.
 window.__previewMount = (ms) => {
   const box = document.createElement('div');
@@ -253,6 +295,8 @@ window.__fuzz = async (seconds) => {
     ['pause', () => clock.toggle()],
     ['theme', () => window.__setTheme({ accentColor: Math.random() < 0.5 ? '#ffb35c' : '#7fd6ff' })],
     ['day', () => window.__setTheme({ isDaylight: Math.random() < 0.3 })],
+    ['fastStyle', () => window.__setSettings({ fastStyle: ['auto', 'shutter', 'silk'][Math.floor(Math.random() * 3)] })],
+    ['fusionStyle', () => window.__setSettings({ fusionStyle: ['auto', 'hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'][Math.floor(Math.random() * 6)] })],
     ['text', () => window.__setShowText(Math.random() < 0.7)],
     ['notify', () => window.__notify()],
     ['resize', () => { container.style.right = Math.random() < 0.5 ? '0px' : '120px'; }],

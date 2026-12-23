@@ -163,6 +163,181 @@ export const SONGS = {
   }),
 };
 
+/** Extra Folia 0.8.4 showcase fixtures (furigana rubies, duet agentId, bilingual subtitles, harmony). */
+export const EXTRA_SONGS = {
+  jpduet: {
+    song: { id: 'jpduet', title: '夜明けの詩', artist: 'Aoi / Ren', album: 'Folia 0.8 Showcase', source: 'fixture', ref: null },
+    duration: 42,
+    bpm: 78,
+    theme: { name: '暁の紙', description: '静かな二重唱', backgroundColor: '#0c1018', primaryColor: '#f2efe9', accentColor: '#dfb888', secondaryColor: '#94b4d8', fontStyle: 'serif', animationIntensity: 'normal', isDaylight: false },
+    ai: {
+      summary: '夜明け前の静かな対話',
+      valence: 0.36,
+      energy: 0.38,
+      warmth: 0.44,
+      palette: ['#e4eef8', '#a8c2dc', '#f5e3cf'],
+      weather: 'stars',
+      motif: 'celestial',
+      byKind: {
+        intro: { scene: 'stanza', motion: 'gentle', weather: 'stars', energy: 0.3, burst: 0 },
+        verse: { scene: 'center', motion: 'gentle', weather: 'stars', energy: 0.36, burst: 0 },
+        chorus: { scene: 'hero', motion: 'lyrical', weather: 'sparkler', energy: 0.48, burst: 0.55 },
+        outro: { scene: 'whisper', motion: 'gentle', weather: 'stars', energy: 0.25, burst: 0 },
+      },
+    },
+    lines: [
+      {
+        fullText: '夜明けの風 君の声がする',
+        agentId: 'v1',
+        translation: '黎明的风里 传来你的声音',
+        romanization: 'yoake no kaze kimi no koe ga suru',
+        backgroundVocals: [{ fullText: 'ah...', startTime: 4.0, endTime: 7.5 }],
+        startTime: 4.0,
+        endTime: 8.4,
+        isChorus: false,
+        renderHints: { rawDuration: 4.4, timingClass: 'normal', renderEndTime: 9.0 },
+        words: [
+          {
+            text: '夜明け',
+            startTime: 4.0,
+            endTime: 5.2,
+            syllables: [{ text: '夜明け', startTime: 4.0, endTime: 5.2, ruby: [{ text: 'よあ', startTime: 4.0, endTime: 4.8 }] }],
+          },
+          { text: 'の', startTime: 5.2, endTime: 5.5 },
+          {
+            text: '風',
+            startTime: 5.5,
+            endTime: 6.2,
+            syllables: [{ text: '風', startTime: 5.5, endTime: 6.2, emptyBeat: 1, ruby: [{ text: 'かぜ', startTime: 5.5, endTime: 6.2 }] }],
+          },
+          {
+            text: '君',
+            startTime: 6.4,
+            endTime: 7.0,
+            syllables: [{ text: '君', startTime: 6.4, endTime: 7.0, ruby: [{ text: 'きみ', startTime: 6.4, endTime: 7.0 }] }],
+          },
+          { text: 'の', startTime: 7.0, endTime: 7.3 },
+          {
+            text: '声',
+            startTime: 7.3,
+            endTime: 7.9,
+            syllables: [{ text: '声', startTime: 7.3, endTime: 7.9, ruby: [{ text: 'こえ', startTime: 7.3, endTime: 7.9 }] }],
+          },
+          { text: 'がする', startTime: 7.9, endTime: 8.4 },
+        ],
+      },
+      {
+        fullText: '遠い空へ 光を探して',
+        agentId: 'v2',
+        translation: '向着遥远天空 寻觅微光',
+        romanization: 'tooi sora e hikari o sagashite',
+        startTime: 9.2,
+        endTime: 13.6,
+        isChorus: false,
+        renderHints: { rawDuration: 4.4, timingClass: 'normal', renderEndTime: 14.2 },
+        words: [
+          {
+            text: '遠い',
+            startTime: 9.2,
+            endTime: 10.1,
+            syllables: [{ text: '遠', startTime: 9.2, endTime: 9.8, ruby: [{ text: 'とお', startTime: 9.2, endTime: 9.8 }] }, { text: 'い', startTime: 9.8, endTime: 10.1 }],
+          },
+          {
+            text: '空',
+            startTime: 10.1,
+            endTime: 10.8,
+            syllables: [{ text: '空', startTime: 10.1, endTime: 10.8, ruby: [{ text: 'そら', startTime: 10.1, endTime: 10.8 }] }],
+          },
+          { text: 'へ', startTime: 10.8, endTime: 11.2 },
+          {
+            text: '光',
+            startTime: 11.4,
+            endTime: 12.3,
+            syllables: [{ text: '光', startTime: 11.4, endTime: 12.3, ruby: [{ text: 'ひかり', startTime: 11.4, endTime: 12.3 }] }],
+          },
+          { text: 'を', startTime: 12.3, endTime: 12.6 },
+          {
+            text: '探',
+            startTime: 12.6,
+            endTime: 13.2,
+            syllables: [{ text: '探', startTime: 12.6, endTime: 13.2, ruby: [{ text: 'さが', startTime: 12.6, endTime: 13.2 }] }],
+          },
+          { text: 'して', startTime: 13.2, endTime: 13.6 },
+        ],
+      },
+      {
+        fullText: '未来の約束 忘れないで',
+        agentId: 'v1',
+        translation: '未来的约定 请不要遗忘',
+        startTime: 16.0,
+        endTime: 20.6,
+        isChorus: true,
+        renderHints: { rawDuration: 4.6, timingClass: 'normal', renderEndTime: 21.2 },
+        words: [
+          {
+            text: '未来',
+            startTime: 16.0,
+            endTime: 17.2,
+            syllables: [{ text: '未来', startTime: 16.0, endTime: 17.2, ruby: [{ text: 'みらい', startTime: 16.0, endTime: 17.2 }] }],
+          },
+          { text: 'の', startTime: 17.2, endTime: 17.5 },
+          {
+            text: '約束',
+            startTime: 17.5,
+            endTime: 19.0,
+            syllables: [{ text: '約束', startTime: 17.5, endTime: 19.0, ruby: [{ text: 'やくそく', startTime: 17.5, endTime: 19.0 }] }],
+          },
+          {
+            text: '忘',
+            startTime: 19.2,
+            endTime: 19.9,
+            syllables: [{ text: '忘', startTime: 19.2, endTime: 19.9, ruby: [{ text: 'わす', startTime: 19.2, endTime: 19.9 }] }],
+          },
+          { text: 'れないで', startTime: 19.9, endTime: 20.6 },
+        ],
+      },
+      {
+        fullText: '朝焼けの海 二人で歩く',
+        agentId: 'v2',
+        translation: '朝霞映照的海边 两人并肩同行',
+        startTime: 21.4,
+        endTime: 26.0,
+        isChorus: true,
+        renderHints: { rawDuration: 4.6, timingClass: 'normal', renderEndTime: 26.6 },
+        words: [
+          {
+            text: '朝焼け',
+            startTime: 21.4,
+            endTime: 22.8,
+            syllables: [{ text: '朝焼け', startTime: 21.4, endTime: 22.8, ruby: [{ text: 'あさやけ', startTime: 21.4, endTime: 22.8 }] }],
+          },
+          { text: 'の', startTime: 22.8, endTime: 23.1 },
+          {
+            text: '海',
+            startTime: 23.1,
+            endTime: 23.9,
+            syllables: [{ text: '海', startTime: 23.1, endTime: 23.9, ruby: [{ text: 'うみ', startTime: 23.1, endTime: 23.9 }] }],
+          },
+          {
+            text: '二人',
+            startTime: 24.1,
+            endTime: 25.0,
+            syllables: [{ text: '二人', startTime: 24.1, endTime: 25.0, ruby: [{ text: 'ふたり', startTime: 24.1, endTime: 25.0 }] }],
+          },
+          { text: 'で', startTime: 25.0, endTime: 25.3 },
+          {
+            text: '歩',
+            startTime: 25.3,
+            endTime: 25.7,
+            syllables: [{ text: '歩', startTime: 25.3, endTime: 25.7, ruby: [{ text: 'ある', startTime: 25.3, endTime: 25.7 }] }],
+          },
+          { text: 'く', startTime: 25.7, endTime: 26.0 },
+        ],
+      },
+    ],
+  },
+};
+
 /** A stand-in for the AI: reads the paragraph list in the prompt and answers as the fixture says. */
 export const fakeAiAnswer = (fixture, prompt) => {
   const sections = [];

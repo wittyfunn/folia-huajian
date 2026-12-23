@@ -14,6 +14,12 @@ const makeCanvas = (width, height) => {
 const sourceOf = (canvas, resolution = 1) => new PIXI.CanvasSource({ resource: canvas, resolution, autoGenerateMipmaps: false });
 const sub = (source, x, y, w, h) => new PIXI.Texture({ source, frame: new PIXI.Rectangle(x, y, w, h) });
 
+let sharedProbe = null;
+const measureContext = () => {
+  sharedProbe ??= makeCanvas(4, 4).getContext('2d');
+  return sharedProbe;
+};
+
 /**
  * One atlas for every particle shape, so each particle container draws in a
  * single batch. Shapes are white; particles are tinted.
@@ -170,9 +176,9 @@ export const GLOW_RES = 0.5;
  * The glow sheet is drawn by a separate call, `buildGlow()`, so the two can land in different frames.
  * Returns `{ get(char) -> { sharp, glow, width }, sharpSource, buildGlow() -> glowSource, destroy }`.
  */
-export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.42 }) => {
+export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.22 }) => {
   const unique = [...new Set(chars.filter((char) => !/\s/u.test(char)))];
-  const probe = makeCanvas(4, 4).getContext('2d');
+  const probe = measureContext();
   probe.font = font(size);
   const advances = unique.map((char) => probe.measureText(char).width);
 
@@ -182,16 +188,15 @@ export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.42 }) => {
   const sharpW = advances.map((a) => Math.ceil(Math.max(a, size * 0.3) + pad * 2));
   const sharp = pack(sharpW, cellH, 2048);
   const sharpCanvas = makeCanvas(sharp.width * dpr, sharp.height * dpr);
-  let c = sharpCanvas.getContext('2d');
-  c.scale(dpr, dpr);
-  c.font = font(size);
-  c.textAlign = 'center';
-  c.textBaseline = 'middle';
-  c.fillStyle = '#ffffff';
+  const sharpContext = sharpCanvas.getContext('2d');
+  sharpContext.scale(dpr, dpr);
+  sharpContext.font = font(size);
+  sharpContext.textAlign = 'center';
+  sharpContext.textBaseline = 'middle';
+  sharpContext.fillStyle = '#ffffff';
   // Large glyphs are slow to rasterize: the sheet is filled a few characters per call.
   let drawn = 0;
   const drawSharp = (count = Infinity) => {
-    const sharpContext = sharpCanvas.getContext('2d');
     const end = Math.min(unique.length, drawn + count);
     for (; drawn < end; drawn += 1) {
       sharpContext.fillText(unique[drawn], sharp.spots[drawn].x + sharpW[drawn] / 2, sharp.spots[drawn].y + cellH / 2);
@@ -205,11 +210,12 @@ export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.42 }) => {
     glow: null,
     width: advances[i],
   }]));
-  // Glow sheet at GLOW_RES of the size, drawn a few characters per call like the sharp sheet.
+  // Dual-pass film halation sheet at GLOW_RES of the size: tight contour + soft outer aura, capped
+  // so 300 px hero glyphs never balloon into muddy powder clouds.
   const gr = Math.min(1.5, dpr);
   const small = size * GLOW_RES;
-  const blur = Math.max(1.5, small * glow);
-  const gPad = Math.ceil(blur * 1.7 + 2);
+  const blur = Math.max(1.5, Math.min(22, small * glow));
+  const gPad = Math.ceil(blur * 1.65 + 3);
   const gCellH = Math.ceil(small * 1.32 + gPad * 2);
   const glowW = advances.map((a) => Math.ceil(Math.max(a, size * 0.3) * GLOW_RES + gPad * 2));
   const glowSheet = pack(glowW, gCellH, 1400);
@@ -229,17 +235,23 @@ export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.42 }) => {
       glowContext.textBaseline = 'middle';
       glowContext.fillStyle = '#ffffff';
       glowContext.shadowColor = '#ffffff';
-      // The shadow blur is in device pixels: it ignores the context transform.
-      glowContext.shadowBlur = blur * gr;
+      glowContext.shadowOffsetX = 0;
+      glowContext.shadowOffsetY = 0;
     }
     const end = Math.min(unique.length, glowDrawn + count);
     for (; glowDrawn < end; glowDrawn += 1) {
-      // Drawn twice: one pass of shadow is too faint to read as light.
       const gx = glowSheet.spots[glowDrawn].x + glowW[glowDrawn] / 2;
       const gy = glowSheet.spots[glowDrawn].y + gCellH / 2;
+      // Pass 1: soft film halation aura.
+      glowContext.globalAlpha = 0.6;
+      glowContext.shadowBlur = blur * gr;
       glowContext.fillText(unique[glowDrawn], gx, gy);
+      // Pass 2: crisp stroke-hugging core light.
+      glowContext.globalAlpha = 0.44;
+      glowContext.shadowBlur = blur * 0.32 * gr;
       glowContext.fillText(unique[glowDrawn], gx, gy);
     }
+    glowContext.globalAlpha = 1;
     if (glowDrawn < unique.length) return null;
     glowSource = sourceOf(glowCanvas, gr);
     unique.forEach((char, i) => {
@@ -259,24 +271,54 @@ export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.42 }) => {
   };
 };
 
-/** One line of text as a single texture (labels, numerals, captions). */
-export const createLabelTexture = (text, { font, size, dpr, letterSpacing = 0 }) => {
-  const probe = makeCanvas(4, 4).getContext('2d');
+/** One line of text as a single texture (labels, ruby furigana, titles), preserving native kerning. */
+export const createLabelTexture = (text, { font, size, dpr, letterSpacing = 0, vertical = false }) => {
+  const probe = measureContext();
   probe.font = font;
-  const chars = Array.from(String(text));
-  const widths = chars.map((char) => probe.measureText(char).width);
-  const width = widths.reduce((sum, w) => sum + w, 0) + letterSpacing * Math.max(0, chars.length - 1);
-  const pad = Math.ceil(size * 0.3);
-  const canvas = makeCanvas((width + pad * 2) * dpr, (size * 1.5 + pad * 2) * dpr);
+  const str = String(text);
+  const chars = Array.from(str);
+  const pad = Math.ceil(size * 0.28 + 2);
+  if (vertical) {
+    const pitch = size * 1.06 + letterSpacing;
+    const height = Math.max(size, chars.length * pitch);
+    const canvas = makeCanvas((size * 1.36 + pad * 2) * dpr, (height + pad * 2) * dpr);
+    const c = canvas.getContext('2d');
+    c.scale(dpr, dpr);
+    c.font = font;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillStyle = '#ffffff';
+    const cx = pad + size * 0.68;
+    chars.forEach((char, i) => {
+      c.fillText(char, cx, pad + (i + 0.5) * pitch);
+    });
+    return new PIXI.Texture({ source: sourceOf(canvas, dpr) });
+  }
+  // Prefix difference preserves native pair kerning ("Hold", "To", "Away") while allowing custom tracking.
+  let prefix = '';
+  let prevW = 0;
+  const advances = chars.map((char) => {
+    prefix += char;
+    const nextW = probe.measureText(prefix).width;
+    const adv = Math.max(0, nextW - prevW);
+    prevW = nextW;
+    return adv;
+  });
+  const width = advances.reduce((sum, w) => sum + w, 0) + letterSpacing * Math.max(0, chars.length - 1);
+  const canvas = makeCanvas((width + pad * 2) * dpr, (size * 1.48 + pad * 2) * dpr);
   const c = canvas.getContext('2d');
   c.scale(dpr, dpr);
   c.font = font;
   c.textBaseline = 'middle';
   c.fillStyle = '#ffffff';
-  let x = pad;
-  chars.forEach((char, i) => {
-    c.fillText(char, x, pad + size * 0.75);
-    x += widths[i] + letterSpacing;
-  });
+  if (Math.abs(letterSpacing) < 0.05) {
+    c.fillText(str, pad, pad + size * 0.74);
+  } else {
+    let x = pad;
+    chars.forEach((char, i) => {
+      c.fillText(char, x, pad + size * 0.74);
+      x += advances[i] + letterSpacing;
+    });
+  }
   return new PIXI.Texture({ source: sourceOf(canvas, dpr) });
 };

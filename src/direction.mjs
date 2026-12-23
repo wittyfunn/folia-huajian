@@ -42,10 +42,26 @@ export const WEATHERS = {
   stars: '星空：闪烁的星和偶尔的流星，夜晚、遥远、孤独',
 };
 export const MOTIONS = {
-  gentle: '静：字像墨晕开、雨滴落下、镜头对焦那样慢慢出现，缓慢推拉，溶解转场',
-  lyrical: '抒：字升起、翻转、波浪式出现，演唱时轻轻鼓起，推拉摇移，柔和转场',
-  dramatic: '烈而不闹：盖章、冲镜、拉伸、乱码解码，闪白和故障切换，适合伤感或悲壮的高潮',
-  punchy: '燃：弹跳、落下回弹、爆开、故障，甩镜和闪切，只适合欢快热烈的段落',
+  gentle: '静：字如墨晕开、柔焦渐清或轻漂浮现，演唱时仅微光呼吸，溶解与慢推转场，最适合伤感与静谧段落',
+  lyrical: '抒：字轻盈升起、柔焦聚拢或平稳滑入，演唱时温润舒展，推拉与柔和转场，适合抒情与叙事',
+  dramatic: '张力：快门切入锁死、景深扣焦与高锐度聚光切词，靠字号对比与 Z 轴景深视差制造悲壮、硬核说唱或蓄势高潮（零抖动不乱跳）',
+  punchy: '燃：流光宽银幕滑移、琥珀追光扫掠与纵深微推镜，丝滑传递澎湃旋律节拍能量（零抖动不乱蹦），只适合真正欢快、热烈、高能副歌或爆发段',
+};
+export const MOTION_ALIASES = {
+  gentle: 'gentle',
+  lyrical: 'lyrical',
+  dramatic: 'dramatic',
+  punchy: 'punchy',
+  静: 'gentle',
+  抒: 'lyrical',
+  烈: 'dramatic',
+  张力: 'dramatic',
+  燃: 'punchy',
+};
+export const normalizeMotion = (value) => {
+  if (typeof value !== 'string') return null;
+  const key = value.trim();
+  return Object.hasOwn(MOTION_ALIASES, key) ? MOTION_ALIASES[key] : null;
 };
 export const ACCENTS = {
   sparkler: '线香花火：一点小小的火花噼啪作响，伤感歌的高潮和回忆最合适',
@@ -64,38 +80,46 @@ const clip = (text, max) => {
 };
 const list = (vocab) => Object.entries(vocab).map(([key, text]) => `  - ${key}：${text}`).join('\n');
 
-const SYSTEM = `你是歌词动画的视觉导演。读懂一首歌后，为它写一份分镜方向，供渲染器执行。只输出一个 JSON 对象，不要任何解释。
+const SYSTEM = `你是高级音乐影像（MV）与平面排版视觉导演。读懂一首歌的词意、情绪暗流与段落起伏后，为渲染器写一份克制、有电影感的分镜方向。只输出一个 JSON 对象，不要任何解释或 Markdown 包裹。
 
-字段：
-- summary：一句话（不超过 24 字）说出这首歌的情绪和画面。
-- valence：0~1，情绪明暗。0 极度伤感，0.5 平静或复杂，1 明亮欢快。
-- energy：0~1，整首歌的能量。0 静谧，1 激烈。
-- warmth：0~1，色温。0 冷，1 暖。
-- palette：2~4 个 #rrggbb，用于粒子和装饰。要和情绪一致、彼此和谐、偏柔和；只有热烈欢快的歌才用高饱和色。
-- weather：整首歌的氛围元素，从下面选一个：
+字段（严格遵守键名与取值范围）：
+- summary：一句话（不超过 24 字）精准点出这首歌的核心情绪与画面意象，有文学感，避免空洞套话。
+- valence：0~1，歌词真实情绪明暗。0 极度悲伤破碎，0.45 惆怅克制，0.55 平静温暖，1 明亮欢欣。
+- energy：0~1，整首歌的动态能量。0 极静谧，1 极炽烈。
+- warmth：0~1，整体光影色温。0 清冷月色/雨雪，0.5 中性，1 暖阳/夕照/灯火。
+- palette：2~4 个 #rrggbb 十六进制色，用于氛围粒子与极细装饰。遵循“电影胶片莫兰迪调色法则”：
+  - 主色与辅色必须在色相上彼此和谐（同类色或低饱和邻近色 + 至多 1 个克制点睛色），明度保持清透（L 约 62%~88%）；
+  - 严禁廉价荧光霓虹色（如 #ff00ff、#00ffff、#00ff00）与浑浊暗泥色/脏土黄（如深褐 #7a5533、暗土黄 #997733）；
+  - 伤感冷歌偏向月白、雾蓝、淡靛、银灰；怀旧暖歌偏向象牙纸白、柔杏金、浅陶粉；只有高能欢快燃曲才适度提高饱和度，仍须像晚霞与电影灯光般协调，不要彩虹糖拼盘。
+- weather：整首歌的主氛围元素，从下面选一个：
 ${list(WEATHERS)}
-- motif：整首歌背景线描徽章的意象风格，从下面选一个：
+- motif：整首歌背景水印线描的意象风格，从下面选一个：
 ${list(MOTIFS)}
-- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "style": 镜头语言偏好, "weather": 这一段的元素, "burst": 0~1 火花或烟花的强度, "keyword": 这一段最值得放大的一个词}
-  motion 决定字怎么进场、怎么唱、怎么退场，以及镜头和转场的力度，从下面选：
+- sections：数组。对用户给出的每个段落 P 各给一项：{"p": 段落编号, "energy": 0~1 这一段的能量, "motion": 动态风格, "scene": 版式, "style": 镜头语言偏好, "weather": 这一段的元素, "burst": 0~1 点睛火花强度, "keyword": 这一段最具画面感的核心词}
+  motion 从下面选：
 ${list(MOTIONS)}
   scene 从下面选：
 ${list(SCENES)}
-  style 可选，决定是否偏向某套特色镜头语言，从下面选（不确定填 auto）：
+  style 可选，从下面选（不确定填 auto）：
 ${list(STYLES)}
-  weather 可以沿用整首的元素，也可以从上面的氛围元素或下面的点睛元素里选：
+  weather 可以沿用整首的元素，也可以选下面的点睛元素：
 ${list(ACCENTS)}
-  点睛元素要省着用：一首歌最多 2~4 个段落用 sparkler 或 fireworks，留给副歌和最高潮，其余段落用氛围元素。
-  burst 只在 weather 是 sparkler 或 fireworks 时有意义，其他填 0。
-  keyword 必须是这一段歌词里原样出现的词（2~6 个字或 1~2 个英文单词），用歌词原文的语言，英文歌给英文、日文歌给日文原文，不要翻译；没有合适的就给空字符串。
+  点睛元素务必留白省用：全曲最多 2~3 个段落用 sparkler 或 fireworks（只给副歌或最高潮），其余保持氛围元素；burst 仅在 sparkler/fireworks 时非 0，其他填 0。
+  keyword 选词铁律：
+  - 必须是该段歌词里原样连续出现的词，使用原文语言（绝不翻译）；
+  - 优先挑最具诗意、具象画面或情绪重锤的【实词/意象词】（中文严格优先 2~4 字，如“雨停”“长巷”“烟花”“明天”；英文优先 1~2 个核心实词，如“lanterns”“glow”“fireworks”）；
+  - 严禁挑选虚词、代词、助词或平庸口语连接词（如“你的”“我们的”“会不会”“然后”“just”“and the”），也不要挑超过 5 字的半句；若整段无合适焦点词则留空字符串 ""。
 
-导演原则：
-1. 以歌词的真实情绪为准。旋律欢快但歌词伤感（悲伤的快歌、强颜欢笑）时，压低 valence，但保留 energy。
-2. 整首要有起伏：主歌克制，副歌展开，尾声收束。相邻段落尽量不用同一个 scene。
-3. 伤感、安静的歌不要用 fireworks、collage 和 punchy；它的高潮用 dramatic、hero、sparkler 或更浓的氛围元素来表达。
-3.1 动态要有层次：前奏和主歌多用 gentle 或 lyrical，副歌升一级，最后一次副歌最强，尾声回到 gentle。
-4. 重复出现的副歌可以沿用第一次的 scene，最后一次副歌可以更满。
-5. 留白也是表达，不要每段都很满。`;
+导演美学原则：
+1. 情绪以歌词内核为准：旋律轻快但词意悲凉（强颜欢笑、遗憾告别）时，压低 valence（< 0.42）而保留适度 energy。
+2. 伤感与安静铁律（valence < 0.45 且 energy < 0.65）：严禁使用 fireworks、collage、shards 和 punchy；高潮克制地通过 hero 大字比例、dramatic/lyrical 柔光呼吸、sparkler（线香花火）或加浓雨雪来传达撕裂与不舍。
+3. 电影剪辑级起承转合（呼吸感 > 堆砌感）：
+   - 前奏/首段主歌以 whisper、stanza 或 vertical（仅限中文短句古风/抒情）沉静铺垫，motion 用 gentle；
+   - 推进段（lift）或第一遍副歌开始展开（center / hero），motion 升一级；
+   - 桥段或气口（breath）果断收束留白（whisper + gentle），为终极高潮蓄力；
+   - 最后一次副歌给全曲最饱满的视觉重心（hero / collage + 点睛火花），尾声（outro）回归 whisper / stanza 与 gentle 余韵散场。
+4. 相邻段落尽量避免重复同一 scene；重复出现的副歌可在首次与终次拉开能量层次（首副克制、终副最满）。
+5. 留白是最高级的镜头语言，绝不让每一段都塞满特效。`;
 
 /**
  * `{ system, user }` for one song. Paragraph numbers are the analysis' paragraph
@@ -169,7 +193,7 @@ export const validateDirection = (json, analysis) => {
     sections.push({
       p,
       energy: unit(raw?.energy),
-      motion: ownKey(MOTIONS, raw?.motion),
+      motion: normalizeMotion(raw?.motion),
       scene,
       style,
       weather,
