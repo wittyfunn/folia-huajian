@@ -356,8 +356,32 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     }
   });
   const shots = buildShots({ analysis, paragraphs, seed, calm, segment, bpm, motif, fastStyle: resolvedFastStyle, fusionStyle: resolvedFusionStyle });
-  const { wipes, floods, lightsOuts } = stageParagraphs({ paragraphs, shots, seed, calm });
+  const { wipes, floods, lightsOuts, blackouts } = stageParagraphs({ paragraphs, shots, seed, calm });
   planFusionTimeline({ paragraphs, shots, seed, calm });
+
+  // Hanabi `bloomBurst` safety flank salute: if a `bloomBurstIn` handoff has no firework shell within 0.35s,
+  // fire one low-wing non-text-colliding celebratory spark/peony shell at `t0 + 0.10s` via `pickFireworkSkyAnchor`.
+  if (!calm) {
+    const burstRand = createRandom((seed ^ hashString('bloomSalute')) >>> 0);
+    let saluteSlot = 3;
+    shots.forEach((s, idx) => {
+      if (s.fusionScene !== 'hanabi' || s.transIn !== 'bloomBurstIn') return;
+      const prevShot = idx > 0 ? shots[idx - 1] : null;
+      const burstT = prevShot ? (prevShot.outAt ?? prevShot.exitStart) + 0.1 : s.show + 0.08;
+      if (shells.some((sh) => Math.abs(sh.t0 - burstT) < 0.35)) return;
+      const anchor = pickFireworkSkyAnchor(burstRand(), burstRand(), saluteSlot++);
+      shells.push({
+        t0: burstT,
+        x: anchor.x,
+        y: anchor.y,
+        type: s.climax ? 'peony' : 'spark',
+        color: Math.floor(burstRand() * 16),
+        scale: (s.climax ? 0.96 : 0.82) * anchor.scaleMul,
+        rise: false,
+        seed: Math.floor(burstRand() * 1e9),
+      });
+    });
+  }
 
   // Title card: the song's name (and its credits) while the intro plays, when there is room.
   const firstSung = analysis.sung[0];
@@ -382,6 +406,7 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
     wipes,
     floods,
     lightsOuts,
+    blackouts,
     shells: shells.sort((a, b) => a.t0 - b.t0),
     sparklers,
     title,
@@ -411,20 +436,20 @@ const BACKGROUND = { column: 'mesh', ribbon: 'staff', tableau: 'squares', drop: 
 const GUIDES = { calm: ['underline'], lively: ['underline', 'frame', 'crosshair', 'diamondFrame', 'arches'] };
 /* Certified pure 5-Scene Fusion fallbacks (zero whipIn, zero panIn, zero wipeIn). */
 const OPENERS = {
-  gentle: ['focusPullIn', 'mistDissolveIn'],
-  lyrical: ['lightsOutIn', 'focusPullIn'],
-  shutter: ['opticalSnapIn', 'floodIn'],
+  gentle: ['beamSweepIn', 'rainWashIn'],
+  lyrical: ['lightsOutIn', 'beamSweepIn'],
+  shutter: ['razorSnapIn', 'floodIn', 'shutterBlackoutIn'],
   silk: ['ascendFlowIn', 'corridorCraneIn', 'bloomBurstIn'],
 };
 const CUTS = {
-  gentle: ['focusPullIn', 'mistDissolveIn'],
-  lyrical: ['focusPullIn'],
-  shutter: ['opticalSnapIn'],
-  silk: ['ascendFlowIn', 'corridorPushIn', 'focusPullIn'],
+  gentle: ['beamSweepIn', 'rainWashIn'],
+  lyrical: ['beamSweepIn'],
+  shutter: ['razorSnapIn'],
+  silk: ['ascendFlowIn', 'corridorPushIn', 'beamSweepIn'],
 };
 const CALM_SHOTS = {
-  opener: ['warmBreathIn', 'mistDissolveIn', 'lightsOutIn'],
-  cut: ['mistDissolveIn', 'focusPullIn'],
+  opener: ['warmBreathIn', 'rainWashIn', 'lightsOutIn'],
+  cut: ['rainWashIn', 'beamSweepIn'],
 };
 const PAGE_DECOR = { page: ['margin'], vertical: ['grid'], world: ['squares'] };
 
@@ -705,7 +730,14 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
           : pickAvoiding(random, guides, [previous?.decor?.[1]]);
       const climaxOpener = calm
         ? (fusionScene === 'lumiere' ? 'lightsOutIn' : 'warmBreathIn')
-        : (fusionPool.climaxOpener ?? (fastEngine === 'shutter' ? 'opticalSnapIn' : 'ascendFlowIn'));
+        : (fusionPool.climaxOpener ?? (fastEngine === 'shutter' ? 'razorSnapIn' : 'ascendFlowIn'));
+      // Break Hanabi intra-chorus monotony: weave `bloomBurstIn` periodically into high-energy chorus phrases alongside `ascendFlowIn`.
+      const hanabiIntraBloom = fusionScene === 'hanabi'
+        && !calm
+        && k > 0
+        && chorusLike
+        && previous?.transIn !== 'bloomBurstIn'
+        && (k % 3 === 2 || ((paragraph.energy ?? 0.65) >= 0.78 && random() < 0.34));
       const recipe = {
         layout,
         enter,
@@ -716,7 +748,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
         camera: 'focus',
         transIn: k === 0
           ? (paragraph.climax ? climaxOpener : pickAvoiding(random, openers))
-          : pickAvoiding(random, cuts, [previous?.transIn]),
+          : (hanabiIntraBloom ? 'bloomBurstIn' : pickAvoiding(random, cuts, [previous?.transIn])),
         order: timingClass === 'micro' ? 'forward' : orderFor(enter, random()),
         decor: secondary ? [background, secondary] : [background],
         emblem: pickAvoiding(random, emblemPool, [previous?.emblem, base?.emblem]),
@@ -771,7 +803,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     const baseExit = Math.max(shot.show + 0.9, shot.sungEnd);
     shot.exitStart = baseExit;
     shot.outAt = baseExit;
-    shot.transOut = next ? (spec?.pairOut ?? 'focusPullOut') : 'none';
+    shot.transOut = next ? (spec?.pairOut ?? 'beamSweepOut') : 'none';
     shot.nextDir = next?.dir ?? shot.dir;
   });
   return shots;
@@ -780,17 +812,17 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
 // ---------------------------------------------------------------- paragraph transitions & single-origin t0 schedule
 
 const TRANSITIONS = {
-  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['mistDissolve', 0.9]],
-  gentle: [['focusPull', 1.8], ['warmBreath', 1.4]],
-  lyrical: [['lightsOut', 1.8], ['focusPull', 1.2]],
-  shutter: [['inkFlood', 2.2], ['opticalSnap', 1.3]],
-  silk: [['ascendFlow', 1.7], ['corridorCrane', 1.5], ['bloomBurst', 1.1]],
+  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['rainWash', 0.9]],
+  gentle: [['beamSweep', 1.8], ['warmBreath', 1.4]],
+  lyrical: [['lightsOut', 1.8], ['beamSweep', 1.2]],
+  shutter: [['inkFlood', 4.0], ['shutterBlackout', 1.8], ['razorSnap', 1.0]],
+  silk: [['ascendFlow', 1.7], ['corridorCrane', 1.5], ['bloomBurst', 1.4]],
 };
 const FLOOD_ANGLES = [0, Math.PI, 0.08, Math.PI - 0.08, -0.08, Math.PI + 0.08];
 
 /**
- * Assigns certified inter-paragraph transitions and then unifies every shot pair onto a
- * Single-Origin Continuous Handoff zero-point (`t0 = old.outAt`, `next.show = t0 + staggerOffset`).
+ * Assigns certified inter-paragraph transitions (plus at most 1 intra-paragraph sumi-ink wave inside long Metaphor sections)
+ * and unifies every shot pair onto a Single-Origin Continuous Handoff zero-point (`t0 = old.outAt`).
  */
 const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
   const random = createRandom((seed ^ hashString('staging')) >>> 0);
@@ -798,6 +830,7 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
   const wipes = [];
   const floods = [];
   const lightsOuts = [];
+  const blackouts = [];
 
   // 1. Choose certified inter-paragraph transition kinds strictly from each paragraph's FUSION_POOLS whitelist.
   const interKinds = new Map();
@@ -810,28 +843,40 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
     const fusionScene = paragraphs[i].fusionScene;
     const sceneTable = FUSION_POOLS[fusionScene]?.transitions ?? null;
     const transKey = calm ? 'calm' : (paragraphs[i].fastEngine ?? paragraphs[i].temperament);
-    const kind = weightedPick(random, sceneTable ?? TRANSITIONS[transKey] ?? TRANSITIONS.lyrical);
-    interKinds.set(next.id, { kind, old, next, paraIdx: paragraphs[i].index, orderIdx: i });
+    const kind = paragraphs[i].climax && fusionScene === 'metaphor' && !calm && (next.start - old.sungEnd) < 0.28
+      ? 'shutterBlackout'
+      : weightedPick(random, sceneTable ?? TRANSITIONS[transKey] ?? TRANSITIONS.lyrical);
+    interKinds.set(next.id, { kind, old, next, paraIdx: paragraphs[i].index, orderIdx: i, climax: Boolean(paragraphs[i].climax) });
   }
 
-  // Ensure any opener shot that got `floodIn` from intra-pool without an inter-paragraph flood falls back to `opticalSnapIn`.
+  // Ensure any opener shot that got `floodIn` or `shutterBlackoutIn` from intra-pool without staging falls back cleanly.
   for (const s of shots) {
-    if (s.transIn === 'floodIn' && !interKinds.has(s.id)) {
-      s.transIn = 'opticalSnapIn';
+    if ((s.transIn === 'floodIn' || s.transIn === 'shutterBlackoutIn') && !interKinds.has(s.id)) {
+      s.transIn = 'razorSnapIn';
     }
   }
 
   // Apply chosen inter-paragraph transIn onto paragraph openers.
-  for (const { kind, old, next, paraIdx, orderIdx } of interKinds.values()) {
+  for (const { kind, old, next, paraIdx, orderIdx, climax } of interKinds.values()) {
     const vocalGap = next.start - old.sungEnd;
     if ((kind === 'inkFlood' || kind === 'flood') && !calm) {
-      if (vocalGap >= 0.42) {
+      if (vocalGap >= 0.28) {
         const floodAngle = FLOOD_ANGLES[Math.floor(random() * FLOOD_ANGLES.length)];
         next.angle = floodAngle;
         next.transIn = 'floodIn';
         next._floodMeta = { angle: floodAngle, tone: orderIdx % 4, paragraph: paraIdx };
+      } else if (climax && vocalGap >= 0.38) {
+        next.transIn = 'shutterBlackoutIn';
       } else {
-        next.transIn = 'opticalSnapIn';
+        next.transIn = 'razorSnapIn';
+      }
+    } else if (kind === 'shutterBlackout' && !calm) {
+      // Require enough gap (>= 0.60s) so `next.show = t0 + 0.30 <= next.start - 0.34` hosts 100ms dark valley + pre-vocal slam!
+      next.transIn = vocalGap >= 0.6 ? 'shutterBlackoutIn' : (vocalGap >= 0.28 ? 'floodIn' : 'razorSnapIn');
+      if (next.transIn === 'floodIn') {
+        const floodAngle = FLOOD_ANGLES[Math.floor(random() * FLOOD_ANGLES.length)];
+        next.angle = floodAngle;
+        next._floodMeta = { angle: floodAngle, tone: orderIdx % 4, paragraph: paraIdx };
       }
     } else if (kind === 'ascendFlow' && !calm) {
       next.transIn = 'ascendFlowIn';
@@ -841,16 +886,46 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
       next.transIn = 'corridorCraneIn';
     } else if (kind === 'corridorPush' && !calm) {
       next.transIn = 'corridorPushIn';
-    } else if (kind === 'opticalSnap' && !calm) {
-      next.transIn = 'opticalSnapIn';
+    } else if ((kind === 'razorSnap' || kind === 'opticalSnap') && !calm) {
+      next.transIn = 'razorSnapIn';
     } else if (kind === 'lightsOut') {
-      next.transIn = 'lightsOutIn';
+      next.transIn = vocalGap >= 0.22 ? 'lightsOutIn' : 'beamSweepIn';
     } else if (kind === 'warmBreath' || kind === 'breath') {
-      next.transIn = 'warmBreathIn';
-    } else if (kind === 'mistDissolve') {
-      next.transIn = 'mistDissolveIn';
+      next.transIn = vocalGap >= 0.46 ? 'warmBreathIn' : 'rainWashIn';
+    } else if (kind === 'rainWash' || kind === 'mistDissolve') {
+      next.transIn = 'rainWashIn';
+    } else if (kind === 'beamSweep' || kind === 'focusPull') {
+      next.transIn = 'beamSweepIn';
     } else {
-      next.transIn = calm ? 'warmBreathIn' : 'focusPullIn';
+      next.transIn = calm ? 'warmBreathIn' : 'beamSweepIn';
+    }
+  }
+
+  // Allow at most 1 intra-paragraph `inkFlood` inside long Metaphor paragraphs (`shots.length >= 4` & `intraGap >= 0.48s`).
+  if (!calm) {
+    for (const para of paragraphs) {
+      if (para.fusionScene !== 'metaphor') continue;
+      const pShots = shotsOf(para);
+      if (pShots.length < 4) continue;
+      let bestIdx = -1;
+      let bestGap = 0.479;
+      const minGap = para.kind === 'chorus' || para.climax ? 0.36 : 0.48;
+      bestGap = minGap - 1e-4;
+      for (let k = 1; k < pShots.length; k += 1) {
+        if (pShots[k].camera === 'fly' || pShots[k - 1].camera === 'fly') continue;
+        const g = pShots[k].start - pShots[k - 1].sungEnd;
+        if (g > bestGap) {
+          bestGap = g;
+          bestIdx = k;
+        }
+      }
+      if (bestIdx > 0) {
+        const target = pShots[bestIdx];
+        const floodAngle = FLOOD_ANGLES[Math.floor(random() * FLOOD_ANGLES.length)];
+        target.angle = floodAngle;
+        target.transIn = 'floodIn';
+        target._floodMeta = { angle: floodAngle, tone: (para.index + bestIdx) % 4, paragraph: para.index };
+      }
     }
   }
 
@@ -865,13 +940,13 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
       return;
     }
 
-    const spec = CERTIFIED_TRANS_SPECS[next.transIn] ?? CERTIFIED_TRANS_SPECS.focusPullIn;
+    const spec = CERTIFIED_TRANS_SPECS[next.transIn] ?? CERTIFIED_TRANS_SPECS.beamSweepIn;
     const minExit = Math.max(shot.show + 0.9, shot.sungEnd - 0.04);
     const vocalGap = next.start - shot.sungEnd;
 
-    // Physical full-screen inkFlood curtain: both old & new stand dead-still beneath the wave swap at `at`.
+    // Physical full-screen inkFlood curtain: accelerated 0.34s rush-in / 0.44s retreat (0.78s total).
     if (next.transIn === 'floodIn') {
-      const at = clamp(shot.sungEnd + vocalGap * 0.42, shot.sungEnd + 0.08, Math.max(shot.sungEnd + 0.08, next.start - 0.34));
+      const at = clamp(shot.sungEnd + vocalGap * 0.38, shot.sungEnd + 0.04, Math.max(shot.sungEnd + 0.04, next.start - 0.24));
       const meta = next._floodMeta ?? { angle: 0, tone: i % 4, paragraph: next.paragraph };
       floods.push({ t: at, angle: meta.angle, tone: meta.tone, paragraph: meta.paragraph });
       delete next._floodMeta;
@@ -879,7 +954,7 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
       shot.outAt = shot.exitStart;
       shot.transOut = 'floodOut';
       shot.floodOutAt = at;
-      next.show = Math.max(shot.show + 0.25, Math.min(at, next.start - 0.34));
+      next.show = Math.max(shot.show + 0.25, Math.min(at, next.start - 0.24));
       next.floodInAt = at;
       next.floodAt = at;
       shot.nextShow = next.show;
@@ -888,43 +963,86 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
 
     // Long instrumental break (> 1.35s gap): old shot exits gracefully after its phrase; next shot enters cleanly ahead of its vocal.
     if (vocalGap > 1.35) {
+      if (next.transIn === 'lightsOutIn' || next.transIn === 'shutterBlackoutIn') {
+        // Keep dark-valley transitions tightly coupled around a true pre-entry blackout origin `t0`!
+        const leadIn = next.transIn === 'shutterBlackoutIn' ? 0.34 : 0.56;
+        const nextShow = Math.max(minExit + spec.stagger + 0.08, next.start - leadIn);
+        const t0 = Math.max(minExit, nextShow - spec.stagger);
+        shot.exitStart = t0;
+        shot.outAt = t0;
+        shot.transOut = spec.pairOut;
+        next.show = t0 + spec.stagger;
+        shot.nextShow = next.show;
+        if (next.transIn === 'lightsOutIn') {
+          next.lightsOutAt = t0;
+          lightsOuts.push({ t0, reigniteAt: t0 + 0.36, dur: 0.94 });
+        } else {
+          next.blackoutAt = t0;
+          blackouts.push({ t0, dur: 0.46 });
+        }
+        return;
+      }
       const soloExit = Math.max(minExit, Math.min(shot.renderEnd + 0.12, next.start - spec.inDur - 0.35));
-      shot.exitStart = soloExit;
+        shot.exitStart = soloExit;
       shot.outAt = soloExit;
       shot.transOut = spec.pairOut;
-      next.show = Math.max(soloExit + 0.28, next.start - Math.max(spec.inDur, 0.56));
+      next.show = Math.max(soloExit + Math.max(0.28, spec.stagger), next.start - Math.max(spec.inDur, 0.56));
+      next.handoffOriginAt = soloExit;
       shot.nextShow = next.show;
-      if (next.transIn === 'lightsOutIn') {
-        next.lightsOutAt = next.show - 0.22;
-        lightsOuts.push({ t: next.show - 0.04, dur: 0.78 });
-      }
       return;
     }
 
-    // Connected lyric handoff: unify onto Single-Origin `t0`!
-    const minPreLead = clamp(vocalGap + 0.135, 0.338, 0.44);
-    const latestNextShow = Math.max(shot.show + 0.25, next.start - minPreLead);
+    // Connected lyric handoff: unify onto Single-Origin `t0` while strictly protecting minimum stagger phase
+    // (`next.show >= t0 + spec.stagger * 0.85`, with explicit floors 0.12/0.10/0.08s so new shots never jump ahead of t0!).
+    const minStaggerFor = (trIn, trSpec) => {
+      const base = (trSpec?.stagger ?? 0.12) * 0.85;
+      if (trIn === 'bloomBurstIn' || trIn === 'corridorCraneIn') return Math.max(base, 0.12);
+      if (trIn === 'corridorPushIn') return Math.max(base, 0.1);
+      if (trIn === 'razorSnapIn' || trIn === 'opticalSnapIn') return Math.max(base, 0.08);
+      return base;
+    };
+    const isShutterValley = next.transIn === 'shutterBlackoutIn';
+    const minStagger = minStaggerFor(next.transIn, spec);
+    const earliestT0 = Math.max(shot.show + 0.9, shot.sungEnd - 0.049);
+    const minPreLead = clamp(vocalGap * 0.45 + 0.115, 0.12, 0.36);
+    const desiredLatestShow = Math.max(shot.show + 0.25, next.start - minPreLead);
     let t0 = minExit;
     let nextShow = t0 + spec.stagger;
-    if (nextShow > latestNextShow) {
-      nextShow = latestNextShow;
-      // Nudge outAt smoothly by <= 0.045s on tight zero-gap lines while keeping shot.exitStart === shot.outAt === t0
-      // (preserving >= end - 0.05 on-screen rule and 0.000000px SING dwell up to exitStart - 0.01).
-      t0 = Math.max(shot.show + 0.9, shot.sungEnd - 0.045, Math.min(minExit, nextShow));
+    if (nextShow > desiredLatestShow) {
+      t0 = clamp(desiredLatestShow - spec.stagger, earliestT0, minExit);
+      nextShow = Math.max(t0 + minStagger, Math.min(t0 + spec.stagger, desiredLatestShow));
+      if (isShutterValley && nextShow > next.start - 0.26) {
+        const fbSpec = CERTIFIED_TRANS_SPECS.razorSnapIn;
+        const fbMin = minStaggerFor('razorSnapIn', fbSpec);
+        next.transIn = 'razorSnapIn';
+        t0 = clamp(desiredLatestShow - fbSpec.stagger, earliestT0, minExit);
+        nextShow = Math.max(t0 + fbMin, Math.min(t0 + fbSpec.stagger, desiredLatestShow));
+        shot.outAt = t0;
+        shot.exitStart = t0;
+        shot.transOut = fbSpec.pairOut;
+        next.show = nextShow;
+        next.handoffOriginAt = t0;
+        shot.nextShow = nextShow;
+        return;
+      }
     }
-    shot.exitStart = t0;
     shot.outAt = t0;
+    shot.exitStart = t0;
     shot.transOut = spec.pairOut;
     next.show = nextShow;
+    next.handoffOriginAt = t0;
     shot.nextShow = nextShow;
 
     if (next.transIn === 'lightsOutIn') {
       next.lightsOutAt = t0;
-      lightsOuts.push({ t: t0 + 0.22, dur: 0.78 });
+      lightsOuts.push({ t0, reigniteAt: t0 + 0.36, dur: 0.94 });
+    } else if (next.transIn === 'shutterBlackoutIn') {
+      next.blackoutAt = t0;
+      blackouts.push({ t0, dur: 0.46 });
     }
   });
 
-  return { wipes, floods, lightsOuts };
+  return { wipes, floods, lightsOuts, blackouts };
 };
 
 /** The paragraph on screen (or coming up within `ahead` seconds) at time `t`, or null. */

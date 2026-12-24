@@ -10,12 +10,12 @@
 
 import * as PIXI from './vendor/pixi.min.mjs';
 import { charTimings, wideShare } from './lyrics.mjs';
-import { GLOW_RES, createGlyphAtlas, createLabelTexture } from './textures.mjs';
+import { GLOW_RES, createGlyphAtlas, createLabelTexture, createRainWashTexture, createRazorBladeTexture } from './textures.mjs';
 import { drawEmblem } from './emblems.mjs';
 import { MOVING_KINDS, PAGES, layoutShot } from './layouts.mjs';
-import { ENTER, EXIT, SING, blank, computeGlyphOpticalState, computePieceMotion, computeShotCameraPose, fitStagger, glowDensityScaleFor, isShutterShot, isSilkShot, poolsFor, ranks, resetTransform, revealDurationFor, worldEdgeMask } from './kinetic.mjs';
+import { ENTER, EXIT, SING, blank, computeGlyphOpticalState, computePieceMotion, computeShotCameraPose, fitStagger, glowDensityScaleFor, isShutterShot, isSilkShot, isSnapLockIn, poolsFor, ranks, resetTransform, revealDurationFor, worldEdgeMask } from './kinetic.mjs';
 import { hash01, hashString } from './random.mjs';
-import { bump, clamp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeSeptic, easeShutter, easeSwing, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } from './motion.mjs';
+import { bump, clamp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeOutQuart, easeSeptic, easeShutter, easeSwing, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } from './motion.mjs';
 import { CONTAINER_OWNED_OUTS, DIORAMA_FOCAL, OUT_DURATION_BY_KIND, projectDiorama25D, resolveMetaphorFigureAnchor, sampleFloodCrestAlpha, sampleFloodWaveAlpha } from './fusion.mjs';
 import { SCENE_PROFILES } from './curator.mjs';
 
@@ -844,10 +844,10 @@ export const createShots = (env) => {
       };
     },
 
-    /* Gene 4 (Diorama 2.5D v3): Villeneuve monumental dark-stone architectural colonnade slabs (near z=-120, mid z=+160, far z=+420)
-     * with single-side cold skylight grazing rims, Z-axis atmospheric fog attenuation, zero CAD wireframes/T-feet,
-     * and a strict screen-projected `text bbox + 132px` hard exclusion zone so ZERO pixels ever touch or cross glyphs! */
-    dioramaPortal(s, { colors, H }) {
+    /* Gene 4 (Diorama 2.5D v3.5): Villeneuve monumental dark-stone architectural colonnade slabs (near z=-120, mid z=+160, far z=+420)
+     * mounted on dedicated UNFILTERED mirror container `s.portalRoot` (below `s.filterWrap`, never smeared by BlurFilter!),
+     * syncing live `s.root` Z-scale & crane Y-parallax so all 3 piers + cold skylight grazing rims roar outward across F2–F4! */
+    dioramaPortal(s, { colors }) {
       const safe = safeOf();
       const b = s.bounds ?? { left: -140, right: 140, top: -60, bottom: 60, w: 280, h: 120 };
       const isChorus = Boolean(s.shot.climax || s.shot.energy >= 0.6 || s.shot.transIn === 'corridorCraneIn');
@@ -855,8 +855,12 @@ export const createShots = (env) => {
       // Hard safety exclusion zone around text bounding box (>= 132px horizontal, >= 118px vertical).
       const exclHalfW = Math.max(Math.abs(b.left ?? -150), Math.abs(b.right ?? 150), (b.w ?? 300) * 0.5) + 132;
       const exclHalfH = Math.max(Math.abs(b.top ?? -70), Math.abs(b.bottom ?? 70), (b.h ?? 140) * 0.5) + 118;
-      const safeHalfW = Math.max(260, safe.w * 0.5 - 6);
       const safeHalfH = Math.max(170, safe.h * 0.5 - 8);
+
+      const portalRoot = new PIXI.Container();
+      portalRoot.visible = false;
+      s.portalRoot = portalRoot;
+      s.disposables.push({ destroy: () => portalRoot.destroy({ children: true }) });
 
       const stoneDarkTint = colors.daylight
         ? mixNumber(0xc9c0b2, colors.accentNumber, 0.14)
@@ -871,10 +875,10 @@ export const createShots = (env) => {
         ? mixNumber(colors.accentNumber, colors.ink, 0.25)
         : mixNumber(0xdbeaff, colors.accentNumber, 0.38);
 
-      // Builds one symmetric Left/Right pair of Villeneuve monumental stone piers at target inner screen half-width.
+      // Builds one symmetric Left/Right pair of Villeneuve monumental stone piers on unfiltered `portalRoot`.
       const makeMonolithTier = ({ zLayer, slabW, slabH, stoneTint, massAlpha, rimAlpha, hasEntablature, yParallax }) => {
         const tierRoot = new PIXI.Container();
-        s.back.addChild(tierRoot);
+        portalRoot.addChild(tierRoot);
         const leftPier = new PIXI.Graphics();
         const rightPier = new PIXI.Graphics();
         const drawPier = (g, dir) => {
@@ -946,123 +950,168 @@ export const createShots = (env) => {
 
       // Base reference inner half-widths in corridor space (guaranteed >= exclHalfW after projection!)
       const refFractions = [0.69, 0.81, 0.93];
+      const wingParallax = [0.38, 0.78, 1.38];
+      const inWingParallax = [0.36, 0.5, 0.66];
+      const craneYParallax = [0.72, 0.44, 0.16];
+      const shotT0 = s.shot.outAt ?? s.shot.exitStart;
 
       return (t) => {
-        const pres = s.presence(t);
-        const grow = smootherstep(progress(t, s.shot.show, 0.78));
-        if (pres * grow <= 0.004) {
-          for (const tr of tiers) tr.tierRoot.visible = false;
+        const { W: curW, H: curH } = env.metrics();
+        const curSafe = safeOf();
+        const curSafeHalfW = Math.max(260, curSafe.w * 0.5 - 6);
+        const grow = smootherstep(progress(t, s.shot.show, 0.32));
+        const outFade = s.shot.transOut === 'floodOut'
+          ? (t >= (s.shot.floodOutAt ?? shotT0) ? 0 : 1)
+          : (1 - smootherstep(progress(t, shotT0 + 0.36, 0.2)));
+        const pose = s.lastPose;
+        const rawRootScale = Math.max(0.28, pose ? pose.scale : s.root.scale.x);
+        const camY = pose ? pose.y : s.root.position.y;
+        const farFogFade = rawRootScale < 0.6 ? smoothstep(0.28, 0.58, rawRootScale) : 1;
+        const masterVis = grow * outFade * farFogFade;
+        if (masterVis <= 0.004) {
+          portalRoot.visible = false;
           return;
         }
-        const rootScale = Math.max(0.45, s.root.scale.x);
-        const camDy = s.root.position.y - H / 2;
-        const zCam = DIORAMA_FOCAL * (1 / rootScale - 1);
+        portalRoot.visible = true;
+        portalRoot.position.set(curW * 0.5, curH * 0.5);
+
+        const zDrive = Math.log(rawRootScale);
+        const camDy = camY - curH * 0.5;
+        const rimBoost = 1 + 0.72 * clamp(Math.abs(zDrive), 0, 1.1);
 
         tiers.forEach((tr, idx) => {
-          const proj = projectDiorama25D({ y3: 0, z3: zCam + tr.zLayer });
-          const depthScale = clamp((proj.scale / rootScale) * (0.95 + 0.05 * grow), 0.45, 1.85);
-          // Desired inner face X in root coordinates: strictly outside `exclHalfW` (+ staggered colonnade step per tier)!
+          // Steady-state (`zDrive === 0`) locks strictly outside `exclHalfW` (+132px text safety exclusion);
+          // during 0.34x..3.00x hyperspace & crane transitions, 3 crisp unfiltered tiers roar across the wings & glide in Y!
           const minSafeInner = exclHalfW + idx * 46;
-          const nominalInner = Math.max(minSafeInner, safeHalfW * refFractions[idx]);
-          // Smoothly attenuate if a wide line pushes this tier beyond the outer viewport edge.
-          const edgeFade = 1 - smoothstep(safeHalfW - 26, safeHalfW + 8, nominalInner);
-          const visA = pres * grow * edgeFade;
+          const baseInner = Math.max(minSafeInner, curSafeHalfW * refFractions[idx]);
+          const baseEdgeOk = 1 - smoothstep(curSafeHalfW - 18, curSafeHalfW + 14, baseInner);
+          const rawInner = zDrive >= 0
+            ? baseInner * Math.exp(zDrive * wingParallax[idx] * 0.68)
+            : Math.max(exclHalfW * rawRootScale + 88 + idx * 36, baseInner * Math.exp(zDrive * inWingParallax[idx] * 0.58));
+          // Fade out smoothly ONLY after a rushing pier sweeps beyond `W * 0.56` toward the outer screen bezel!
+          const flyOutFade = 1 - smoothstep(curW * 0.5, curW * 0.59, rawInner);
+          const visA = masterVis * baseEdgeOk * flyOutFade;
           tr.tierRoot.visible = visA > 0.004;
           if (!tr.tierRoot.visible) return;
 
-          const yOff = (-camDy * tr.yParallax) / rootScale;
+          const pFactor = zDrive >= 0 ? wingParallax[idx] : inWingParallax[idx];
+          const scaleW = clamp(Math.exp(zDrive * pFactor * 0.32), 0.58, 2.25);
+          const scaleH = clamp(Math.exp(zDrive * pFactor * 0.24), 0.64, 1.95);
+          const yOff = -camDy * craneYParallax[idx];
           tr.tierRoot.position.set(0, yOff);
           tr.tierRoot.alpha = Math.min(1, visA);
 
-          const scaleW = clamp(0.85 + 0.15 * depthScale, 0.75, 1.35);
-          const scaleH = clamp(0.88 + 0.12 * depthScale, 0.78, 1.28);
-          tr.leftPier.position.set(-nominalInner, 0);
+          tr.leftPier.position.set(-rawInner, 0);
           tr.leftPier.scale.set(scaleW, scaleH);
-          tr.rightPier.position.set(nominalInner, 0);
+          tr.rightPier.position.set(rawInner, 0);
           tr.rightPier.scale.set(scaleW, scaleH);
 
           const rimH = tr.slabH * scaleH;
-          poseBar(tr.leftRimSoft, -nominalInner - 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
-          poseBar(tr.leftRimCore, -nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
-          poseBar(tr.rightRimSoft, nominalInner + 1.2, 0, 4.2, rimH * 0.88, tr.rimAlpha * 0.26, rimTint, 0.5, 0.5);
-          poseBar(tr.rightRimCore, nominalInner, 0, 1.45, rimH * 0.68, tr.rimAlpha, rimTint, 0.5, 0.5);
+          const liveRimA = Math.min(0.95, tr.rimAlpha * rimBoost);
+          poseBar(tr.leftRimSoft, -rawInner - 1.2, 0, 4.4, rimH * 0.88, liveRimA * 0.28, rimTint, 0.5, 0.5);
+          poseBar(tr.leftRimCore, -rawInner, 0, 1.6, rimH * 0.7, liveRimA, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimSoft, rawInner + 1.2, 0, 4.4, rimH * 0.88, liveRimA * 0.28, rimTint, 0.5, 0.5);
+          poseBar(tr.rightRimCore, rawInner, 0, 1.6, rimH * 0.7, liveRimA, rimTint, 0.5, 0.5);
         });
       };
     },
 
-    /* Gene 5 (Nebbia v2): in-place physical rain-window warm breath condensation cloud (full 1.0x on paragraph handoff + 0.55x light breath on intra-paragraph >=0.85s vocal pause). */
+    /* Gene 5 (Nebbia v3): dual-ring 9-puff window breath condensation system (inner 3 core puffs + outer 6 wide puffs;
+     * outer clears first from 0.56s inward, inner lingers 0.22s longer to 1.46s while streetlamp bokeh swells 1.38x behind glass!). */
     nebbiaBreath(s, { colors, W, H }) {
-      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.5, holdDur: 0.18, clearDur: 0.78, breathScale: 1 };
+      const nb = s.shot.nebbia ?? { leadSec: 0.08, spreadDur: 0.48, holdDur: 0.08, clearDur: 0.9, breathScale: 1 };
       if (s.shot.transOut !== 'warmBreathOut' && !nb.lightBreath) return null;
       const b = s.bounds ?? { left: -140, right: 140, top: -48, bottom: 48, w: 280, h: 96 };
       const cx = ((b.left ?? -120) + (b.right ?? 120)) * 0.5;
       const cy = ((b.top ?? -45) + (b.bottom ?? 45)) * 0.5;
-      // Mounted on env.layers.text immediately above s.root (and below later incoming shots) so the warm breath cloud
-      // envelops the stationary outgoing line and lingers softly as the new paragraph emerges crystal-clear above it.
       const breathRoot = new PIXI.Container();
       breathRoot.visible = false;
       s.breathRoot = breathRoot;
       s.disposables.push({ destroy: () => breathRoot.destroy({ children: true }) });
 
-      const veilTint = colors.daylight
-        ? mixNumber(0xffffff, colors.ink, 0.04)
-        : mixNumber(0xdce8fb, colors.glow ?? 0xffffff, 0.36);
-      const coreTint = colors.daylight ? 0xffffff : 0xf3f8ff;
-      const veil = centered(breathRoot, env.radial);
-      veil.blendMode = 'normal';
-      veil.tint = veilTint;
+      const coreTint = colors.daylight ? 0xf7f2e8 : 0xf4f8ff;
+      const dayCoolMistTint = 0xdbe6f2;
+      const outerTint = colors.daylight
+        ? 0xe8eef5
+        : mixNumber(0xe2eefc, colors.glow ?? 0xffffff, 0.28);
       const puffs = [
-        { ox: -0.34, oy: -0.09, sx: 0.7, sy: 0.74, delay: 0.04, core: false },
-        { ox: -0.14, oy: 0.08, sx: 0.78, sy: 0.84, delay: 0.01, core: true },
-        { ox: 0.03, oy: -0.04, sx: 0.88, sy: 0.92, delay: 0, core: true },
-        { ox: 0.21, oy: 0.06, sx: 0.76, sy: 0.8, delay: 0.03, core: false },
-        { ox: 0.35, oy: -0.07, sx: 0.64, sy: 0.7, delay: 0.06, core: false },
-      ].map((cfg) => {
+        // Inner ring: 3 dense center mist nuclei (0.78W x 0.72H, lingers 0.22s longer)
+        { ox: -0.13, oy: 0.04, sx: 0.74, sy: 0.7, delay: 0.015, core: true },
+        { ox: 0.01, oy: -0.02, sx: 0.84, sy: 0.76, delay: 0, core: true },
+        { ox: 0.14, oy: 0.03, sx: 0.74, sy: 0.68, delay: 0.025, core: true },
+        // Outer ring: 6 wide window mist puffs (1.18W x 1.08H, clears first from periphery inward; disabled in OBS transparent mode)
+        { ox: -0.33, oy: -0.19, sx: 0.68, sy: 0.62, delay: 0.06, core: false },
+        { ox: 0.33, oy: -0.18, sx: 0.68, sy: 0.62, delay: 0.075, core: false },
+        { ox: -0.37, oy: 0.04, sx: 0.72, sy: 0.66, delay: 0.09, core: false },
+        { ox: 0.37, oy: 0.05, sx: 0.72, sy: 0.66, delay: 0.105, core: false },
+        { ox: -0.27, oy: 0.22, sx: 0.66, sy: 0.6, delay: 0.125, core: false },
+        { ox: 0.28, oy: 0.21, sx: 0.66, sy: 0.6, delay: 0.145, core: false },
+      ].map((cfg, idx) => {
         const sp = centered(breathRoot, env.radial);
         sp.blendMode = 'normal';
-        sp.tint = cfg.core ? coreTint : veilTint;
+        sp.tint = colors.daylight
+          ? (idx % 2 === 0 ? dayCoolMistTint : (cfg.core ? coreTint : outerTint))
+          : (cfg.core ? coreTint : outerTint);
         return { ...cfg, sp };
       });
       const t0 = s.shot.outAt ?? s.shot.exitStart;
       const leadSec = nb.leadSec ?? 0.08;
-      const spreadDur = nb.spreadDur ?? 0.5;
-      const holdDur = nb.holdDur ?? 0.18;
-      const clearDur = nb.clearDur ?? 0.78;
+      const spreadDur = nb.spreadDur ?? 0.48;
       const breathScale = nb.breathScale ?? 1;
-      const totalSpan = spreadDur + holdDur + clearDur;
+      const outerClearAt = nb.lightBreath ? 0.48 : 0.56;
+      const outerClearSpan = nb.lightBreath ? 0.46 : 0.54;
+      const innerClearAt = nb.lightBreath ? 0.62 : 0.78;
+      const innerClearSpan = nb.lightBreath ? 0.56 : 0.68;
+      const totalSpan = innerClearAt + innerClearSpan + 0.04;
+
       return (t) => {
         const since = t - (t0 - leadSec);
+        s.warmBreathEnv = 0;
         if (since <= 0 || since >= totalSpan) {
           breathRoot.visible = false;
           return;
         }
         const spread = smootherstep(clamp(since / spreadDur));
-        const fade = 1 - smootherstep(clamp((since - spreadDur - holdDur) / clearDur));
-        const peak = (colors.daylight ? 0.42 : 0.36) * breathScale * spread * fade;
-        if (peak <= 0.004) {
+        const outerClear = 1 - smootherstep(clamp((since - outerClearAt) / outerClearSpan));
+        const innerClear = 1 - smootherstep(clamp((since - innerClearAt) / innerClearSpan));
+        const bokehEnv = breathScale * spread * innerClear;
+        s.warmBreathEnv = bokehEnv;
+        const isTransparent = Boolean(colors.transparent);
+        const coreBaseA = isTransparent ? 0.17 : (colors.daylight ? 0.38 : 0.27);
+        const outerBaseA = isTransparent ? 0 : (colors.daylight ? 0.29 : 0.2);
+        if (bokehEnv * coreBaseA <= 0.003) {
           breathRoot.visible = false;
           return;
         }
         breathRoot.visible = true;
-        const screenCx = W / 2 + cx;
-        const screenCy = H / 2 + cy;
-        const cloudW = Math.max(320, (b.w ?? 280) * 1.56);
-        const cloudH = Math.max(176, (b.h ?? 96) * 2.18);
-        veil.position.set(screenCx, screenCy - 4 * spread);
-        veil.width = cloudW * (0.94 + 0.36 * spread);
-        veil.height = cloudH * (0.94 + 0.36 * spread);
-        veil.alpha = peak * 0.72;
+        const screenCx = isTransparent ? (W / 2 + cx) : (W * 0.5 + cx * 0.35);
+        const screenCy = isTransparent ? (H / 2 + cy) : (H * 0.48 + cy * 0.35);
+        const spanW = isTransparent
+          ? Math.min(W * 0.64, Math.max(320, (b.w ?? 280) * 1.65))
+          : W * (nb.lightBreath ? 0.78 : 1.02);
+        const spanH = isTransparent
+          ? Math.min(H * 0.58, Math.max(190, (b.h ?? 96) * 2.15))
+          : H * (nb.lightBreath ? 0.72 : 0.96);
+
         for (const p of puffs) {
-          const local = smootherstep(clamp((since - p.delay) / Math.max(0.24, spreadDur * 0.88)));
-          p.sp.visible = peak * local > 0.004;
+          if (!p.core && isTransparent) {
+            p.sp.visible = false;
+            continue;
+          }
+          const localIn = smootherstep(clamp((since - p.delay) / Math.max(0.22, spreadDur * 0.86)));
+          const localClear = p.core ? innerClear : outerClear;
+          const shrink = p.core ? (0.86 + 0.14 * localClear) : (0.76 + 0.24 * localClear);
+          const alpha = (p.core ? coreBaseA : outerBaseA) * breathScale * localIn * localClear;
+          p.sp.visible = alpha > 0.003;
           if (!p.sp.visible) continue;
+          const floatUp = (p.core ? 8 : 14) * localIn;
           p.sp.position.set(
-            screenCx + p.ox * cloudW * (0.62 + 0.38 * local),
-            screenCy + p.oy * cloudH * (0.6 + 0.4 * local) - 6 * local,
+            screenCx + p.ox * spanW * (0.54 + 0.46 * localIn) * (p.core ? 1 : shrink),
+            screenCy + p.oy * spanH * (0.54 + 0.46 * localIn) - floatUp,
           );
-          p.sp.width = cloudW * p.sx * (0.68 + 0.44 * local);
-          p.sp.height = cloudH * p.sy * (0.72 + 0.44 * local);
-          p.sp.alpha = peak * local * (p.core ? 0.76 : 0.58);
+          p.sp.width = spanW * p.sx * (0.64 + 0.38 * localIn) * shrink;
+          p.sp.height = spanH * p.sy * (0.66 + 0.38 * localIn) * shrink;
+          p.sp.alpha = Math.min(isTransparent ? 0.36 : 0.64, alpha);
         }
       };
     },
@@ -1186,7 +1235,13 @@ export const createShots = (env) => {
 
     lap('layout');
     yield;
+    // Static identity-matrix filter wrapper (`filterWrap`) locks BlurFilter FBO to fixed screen `screenFilterArea` (0.5W x 0.5H),
+    // eliminating 3800x1600 FBO explosions and per-frame reallocs when `root` scales to 2.5x–3.0x during `bloomBurst`/`corridorPush`!
+    const filterWrap = new PIXI.Container();
+    filterWrap.filterArea = screenFilterArea;
     const root = new PIXI.Container();
+    filterWrap.addChild(root);
+    job.filterWrap = filterWrap;
     job.root = root;
     // Strict layer hierarchy: backlightLayer sits strictly below back, shadowLayer, glowLayer, rgbLayer,
     // sharpLayer and front so Engine A's anamorphicSweep never washes over sharp glyph counters.
@@ -1267,11 +1322,15 @@ export const createShots = (env) => {
         ? Math.max(0.05, line.item.start - lineShow[li] - 0.02)
         : Math.max(enterDuration + 0.14, line.item.start - lineShow[li] + 0.32);
       const fitted = fitStagger(shot.enter, maxRank, pools.stagger * staggerScale, windowSec).stagger;
-      // Tight reading-order mist wave: on high-speed axial `opticalSnapIn`, hold near-simultaneous 16ms
+      // Tight reading-order mist wave: on high-speed axial `razorSnapIn` / `shutterBlackoutIn`, hold near-simultaneous 16ms
       // line cohesion so left/right sub-phrases never tear in brightness or kerning mid-snap.
-      const maxSpread = shot.transIn === 'opticalSnapIn'
+      const baseSpread = isSnapLockIn(shot.transIn)
         ? 0.016
         : (isShutter ? 0.065 : (shot.calm || shot.temperament === 'gentle') ? 0.13 : 0.09);
+      const vocalHeadroom = line.item.start > lineShow[li] + 0.255
+        ? (line.item.start - lineShow[li] - 0.253)
+        : baseSpread;
+      const maxSpread = Math.min(baseSpread, Math.max(0.012, vocalHeadroom));
       return maxRank > 0 ? Math.min(fitted, maxSpread / maxRank) : 0;
     });
 
@@ -1335,6 +1394,13 @@ export const createShots = (env) => {
     const exitStagger = containerOwnedExit ? 0 : Math.min(0.008, 0.12 / Math.max(1, maxExitRank)) * staggerScale;
     const useRgb = false;
     const useGhost = false;
+    let bloomLocalHalo = null;
+    if (shot.fusionScene === 'hanabi' && shot.transIn === 'bloomBurstIn') {
+      bloomLocalHalo = centered(backlightLayer, env.radial);
+      bloomLocalHalo.blendMode = 'normal';
+      bloomLocalHalo.tint = 0xffc870;
+      bloomLocalHalo.visible = false;
+    }
     let anamorphicSweep = null;
     if (isSilk) {
       const halo = centered(backlightLayer, env.radial);
@@ -1533,6 +1599,7 @@ export const createShots = (env) => {
       wordInfo,
       bounds,
       hasDuetLines: lines.some((l) => (l.item?.singer ?? 0) > 0),
+      filterWrap,
       root,
       backlightLayer,
       back,
@@ -1553,6 +1620,8 @@ export const createShots = (env) => {
       isShutter,
       isSilk,
       anamorphicSweep,
+      bloomLocalHalo,
+      warmBreathEnv: 0,
       containerOwnedExit,
       presence: (t) => softReveal(progress(t, shot.show, 0.58))
         * (shot.transOut === 'floodOut'
@@ -1592,7 +1661,8 @@ export const createShots = (env) => {
       if (update) s.decor.push(update);
     }
     lap('decor');
-    env.layers.text.addChild(root);
+    if (s.portalRoot) env.layers.text.addChild(s.portalRoot);
+    env.layers.text.addChild(filterWrap);
     if (s.breathRoot) env.layers.text.addChild(s.breathRoot);
     registerBursts(s);
     if (mark) (globalThis.__huajianLaps ??= []).push([shot.id, shot.layout, ...mark.slice(1).map(([n, at], i) => `${n} ${(at - mark[i][1]).toFixed(1)}`)]);
@@ -1641,19 +1711,29 @@ export const createShots = (env) => {
     band.stripe.tint = colors.particle(wipe.tone + 1);
   };
 
-  /* Resident 2-slot pre-warmed low-cost BlurFilter pool (quality: 2, resolution: 0.5):
-   * 13.5x lower fill/convolution cost than DPR quality:3, zero tap-grid banding, detached (`filters = null`) on settled frames. */
+  /* Resident 2-slot pre-warmed low-cost BlurFilter pool (quality: 2, resolution: 0.5) bound to fixed screen `screenFilterArea`:
+   * 13.5x lower fill/convolution cost than DPR quality:3, zero FBO growth on 2.5x–3.0x zoom, detached (`filters = null`) on settled frames. */
+  const screenFilterArea = new PIXI.Rectangle(0, 0, 1280, 720);
+  const syncScreenFilterArea = () => {
+    const { W, H } = env.metrics();
+    screenFilterArea.x = 0;
+    screenFilterArea.y = 0;
+    screenFilterArea.width = Math.max(1, W);
+    screenFilterArea.height = Math.max(1, H);
+  };
   const blurPool = [
     new PIXI.BlurFilter({ strength: 0, quality: 2, resolution: 0.5 }),
     new PIXI.BlurFilter({ strength: 0, quality: 2, resolution: 0.5 }),
   ];
   const blurOwners = [null, null];
+  const filterTargetOf = (owner) => owner?.filterWrap ?? owner?.root ?? null;
   const acquireBlurSlot = (owner, strength) => {
     let idx = blurOwners.indexOf(owner);
     if (idx < 0) idx = blurOwners.indexOf(null);
     if (idx < 0) {
       const weakerIdx = (blurOwners[0]?.blurPx ?? Infinity) <= (blurOwners[1]?.blurPx ?? Infinity) ? 0 : 1;
-      if (blurOwners[weakerIdx]?.root) blurOwners[weakerIdx].root.filters = null;
+      const prevTarget = filterTargetOf(blurOwners[weakerIdx]);
+      if (prevTarget) prevTarget.filters = null;
       idx = weakerIdx;
     }
     blurOwners[idx] = owner;
@@ -1667,27 +1747,36 @@ export const createShots = (env) => {
       blurOwners[idx] = null;
       blurPool[idx].strength = 0;
     }
+    const target = filterTargetOf(owner);
+    if (target?.filters) target.filters = null;
     if (owner?.root?.filters) owner.root.filters = null;
   };
   const resetBlurPool = () => {
     for (let i = 0; i < blurPool.length; i += 1) {
-      if (blurOwners[i]?.root) blurOwners[i].root.filters = null;
+      const target = filterTargetOf(blurOwners[i]);
+      if (target) target.filters = null;
       blurOwners[i] = null;
       blurPool[i].strength = 0;
     }
   };
 
-  /* Gene 3 (Metaphor) `inkFlood` transition: pre-baked borderless organic sumi-ink wave (or luminous Xuan-paper
-   * rice-mist in daylight mode) sweeps across the stage with 0.44s rush-in and 0.56s cubic recession.
-   * All 4 outer borders of the wave texture feather smoothly across >= 20.5% margins to exact alpha === 0,
-   * and 4 interleaved overscanned wave layers render deep obsidian midnight sumi-ink (0x060b16 / 0x0a1324)
-   * without any 90° rectangular cut edge or bright center radial blob! */
+  /* Bold Cinema Pre-baked Transition Textures & Resident Overlay Rigs (0 runtime allocation):
+   * - `floodTexture` / `floodCrestTexture`: accelerated 0.34s / 0.44s sumi-ink wave with high-contrast silver-indigo wave ridges
+   * - `razorTexture`: 256x32 cold-silver / steel-blue razor blade (`metaphor` `razorSnap` & transparent `inkFlood` fallback)
+   * - `rainWashTexture`: 256x256 4-border C2 zero-alpha wet rivulet curtain (`nebbia` `rainWash`)
+   * - `lumiereSweepRig` (reuses `env.lightBlade`) & `shutterBlackoutRig` (2 WHITE + razor slit) */
   let floodTexture = null;
   let floodCrestTexture = null;
+  let razorTexture = null;
+  let rainWashTexture = null;
   let floodWave = null;
+  let razorRig = null;
+  let blackoutRig = null;
+  let lumiereSweepRig = null;
+  let rainWashRig = null;
   let warmDummies = null;
-  const FLOOD_IN_SEC = 0.44;
-  const FLOOD_OUT_SEC = 0.56;
+  const FLOOD_IN_SEC = 0.34;
+  const FLOOD_OUT_SEC = 0.44;
   const createOrganicMaskTexture = (samplerFn) => {
     const cw = 384;
     const ch = 320;
@@ -1712,7 +1801,7 @@ export const createShots = (env) => {
     g.putImageData(img, 0, 0);
     return PIXI.Texture.from(canvas);
   };
-  const ensureFloodTexture = () => {
+  const ensureTransitionTextures = () => {
     if (!floodTexture) {
       floodTexture = createOrganicMaskTexture(sampleFloodWaveAlpha);
       env.upload(floodTexture.source);
@@ -1721,23 +1810,32 @@ export const createShots = (env) => {
       floodCrestTexture = createOrganicMaskTexture(sampleFloodCrestAlpha);
       env.upload(floodCrestTexture.source);
     }
+    if (!razorTexture) {
+      razorTexture = createRazorBladeTexture();
+      env.upload(razorTexture.source);
+    }
+    if (!rainWashTexture) {
+      rainWashTexture = createRainWashTexture();
+      env.upload(rainWashTexture.source);
+    }
+    if (env.lightBlade?.source) env.upload(env.lightBlade.source);
+    if (env.bokehOrb?.source) env.upload(env.bokehOrb.source);
     return floodTexture;
   };
+
   const poseFlood = (t) => {
-    const flood = plan.floods?.find((f) => t > f.t - FLOOD_IN_SEC && t < f.t + FLOOD_OUT_SEC);
+    const colors = env.colors();
+    // In OBS transparent mode, full-screen opaque ink walls would block the broadcast underneath: degrade safely to crossed razor blades!
+    const flood = colors.transparent ? null : plan.floods?.find((f) => t > f.t - FLOOD_IN_SEC && t < f.t + FLOOD_OUT_SEC);
     if (!flood) {
       if (floodWave) floodWave.root.visible = false;
       return;
     }
     const { W, H } = env.metrics();
-    const colors = env.colors();
     const diag = Math.hypot(W, H);
     if (!floodWave) {
-      const tex = ensureFloodTexture();
+      const tex = ensureTransitionTextures();
       const root = new PIXI.Container();
-      // Child order places leading/trailing mist washes under the dense obsidian ink core (`body`),
-      // topped by undulating silver-indigo wave-ridge contour ribbons (`crestLead` / `crestTrail`) so the sumi tide
-      // has organic luminous wave crests instead of a flat dead-black curtain!
       const fringeLead = centered(root, tex);
       const fringeTrail = centered(root, tex);
       const undertow = centered(root, tex);
@@ -1750,29 +1848,29 @@ export const createShots = (env) => {
     const { root, fringeLead, fringeTrail, undertow, body, crestLead, crestTrail } = floodWave;
     const isIn = t <= flood.t;
     const u = isIn
-      ? ((t - (flood.t - FLOOD_IN_SEC)) / FLOOD_IN_SEC) ** 2
-      : 1 + easeOutCubic((t - flood.t) / FLOOD_OUT_SEC);
+      ? (clamp((t - (flood.t - FLOOD_IN_SEC)) / FLOOD_IN_SEC) ** 1.85)
+      : 1 + easeOutQuart(clamp((t - flood.t) / FLOOD_OUT_SEC));
     const travel = (u - 1) * diag * 1.54;
     const [dx, dy] = along(flood.angle);
     const coreTint = colors.daylight
-      ? mixNumber(0xf2e9d8, colors.particle(flood.tone), 0.2)
+      ? mixNumber(0xf0e6d2, colors.particle(flood.tone), 0.18)
       : 0x060b16;
     const undertowTint = colors.daylight
-      ? mixNumber(0xe7dac3, colors.particle(flood.tone), 0.26)
+      ? mixNumber(0xe3d4ba, colors.particle(flood.tone), 0.24)
       : 0x0a1324;
     const leadEdgeTint = colors.daylight
-      ? mixNumber(0xd8c3a2, colors.accentNumber, 0.34)
-      : 0x355f99;
+      ? mixNumber(0xd6be99, colors.accentNumber, 0.34)
+      : 0x3b6db0;
     const trailEdgeTint = colors.daylight
       ? mixNumber(0xdfd0b6, colors.accentNumber, 0.24)
-      : 0x284978;
+      : 0x2c538a;
     const crestTint = colors.daylight
-      ? mixNumber(0xc99c62, colors.accentNumber, 0.34)
-      : mixNumber(0x5a84ba, colors.accentNumber, 0.2);
+      ? mixNumber(0xb88446, colors.accentNumber, 0.28)
+      : mixNumber(0x88beff, colors.accentNumber, 0.16);
 
     const spanW = diag * 2.38;
     const spanH = diag * 2.48;
-    const drift = Math.sin(t * 2.1) * diag * 0.04;
+    const drift = Math.sin(t * 2.3) * diag * 0.044;
     root.visible = true;
     root.position.set(W / 2 + dx * travel, H / 2 + dy * travel);
     root.rotation = flood.angle;
@@ -1781,19 +1879,19 @@ export const createShots = (env) => {
     fringeLead.width = spanW;
     fringeLead.height = spanH;
     fringeLead.tint = leadEdgeTint;
-    fringeLead.alpha = colors.daylight ? 0.56 : 0.58;
+    fringeLead.alpha = colors.daylight ? 0.58 : 0.62;
 
     fringeTrail.position.set(-diag * 0.12, -drift * 0.85);
     fringeTrail.width = spanW;
     fringeTrail.height = spanH;
     fringeTrail.tint = trailEdgeTint;
-    fringeTrail.alpha = colors.daylight ? 0.48 : 0.48;
+    fringeTrail.alpha = colors.daylight ? 0.5 : 0.52;
 
     undertow.position.set(diag * 0.055, diag * 0.085 - drift * 0.5);
     undertow.width = spanW * 1.03;
     undertow.height = spanH;
     undertow.tint = undertowTint;
-    undertow.alpha = colors.daylight ? 0.88 : 0.96;
+    undertow.alpha = colors.daylight ? 0.9 : 0.97;
 
     body.position.set(-diag * 0.02, -diag * 0.035);
     body.width = spanW;
@@ -1803,35 +1901,327 @@ export const createShots = (env) => {
 
     const crestBlend = colors.daylight || colors.transparent ? 'normal' : 'add';
     crestLead.blendMode = crestBlend;
-    crestLead.position.set(diag * 0.05, drift * 0.6);
+    crestLead.position.set(diag * 0.055, drift * 0.62);
     crestLead.width = spanW;
     crestLead.height = spanH;
     crestLead.tint = crestTint;
-    crestLead.alpha = colors.daylight ? 0.22 : 0.24;
+    crestLead.alpha = colors.daylight ? 0.4 : 0.46;
 
     crestTrail.blendMode = crestBlend;
-    crestTrail.position.set(-diag * 0.05, -drift * 0.6);
+    crestTrail.position.set(-diag * 0.055, -drift * 0.62);
     crestTrail.width = spanW;
     crestTrail.height = spanH;
     crestTrail.tint = crestTint;
-    crestTrail.alpha = colors.daylight ? 0.18 : 0.2;
+    crestTrail.alpha = colors.daylight ? 0.32 : 0.36;
+  };
+
+  /* Metaphor 3A (`razorSnap`) cold-silver / steel-blue razor blade slash (+ OBS transparent `inkFlood` crossed-blade fallback). */
+  const poseRazorBlade = (t) => {
+    const colors = env.colors();
+    let activeWin = null;
+    for (const s of live.values()) {
+      const sh = s.shot;
+      if (!sh || sh.calm) continue;
+      if (sh.transOut === 'razorSnapOut' || sh.transOut === 'opticalSnapOut') {
+        const t0 = sh.outAt ?? sh.exitStart;
+        if (t > t0 + 0.02 && t < t0 + 0.3) {
+          activeWin = { u: progress(t, t0 + 0.02, 0.28), dir: sh.mirror ? -1 : 1, crossed: false };
+          break;
+        }
+      }
+    }
+    if (!activeWin && colors.transparent && plan.floods?.length) {
+      const fl = plan.floods.find((f) => t > f.t - 0.14 && t < f.t + 0.16);
+      if (fl) activeWin = { u: progress(t, fl.t - 0.14, 0.3), dir: fl.tone % 2 === 0 ? 1 : -1, crossed: true };
+    }
+    if (!activeWin) {
+      if (razorRig) razorRig.root.visible = false;
+      return;
+    }
+    ensureTransitionTextures();
+    if (!razorRig) {
+      const root = new PIXI.Container();
+      const wake = centered(root, razorTexture);
+      const core = centered(root, razorTexture);
+      const crossCore = centered(root, razorTexture);
+      env.layers.overlay.addChild(root);
+      razorRig = { root, wake, core, crossCore };
+    }
+    const { W } = env.metrics();
+    const safe = safeOf();
+    const { u, dir, crossed } = activeWin;
+    const blend = colors.daylight || colors.transparent ? 'normal' : 'add';
+    const maxW = colors.transparent ? safe.w * 0.82 : W * 0.86;
+    const wakeW = colors.transparent ? safe.w * 0.88 : W * 0.95;
+    const travelSpan = colors.transparent ? safe.w * 0.65 : W * 0.95;
+    const cx = W * 0.5 + lerp(-travelSpan * dir, travelSpan * dir, easeInOutCubic(u));
+    const rot = dir * -0.045;
+    const coreEnv = Math.sin(Math.PI * u) ** 0.85;
+    const wakeEnv = Math.sin(Math.PI * u) ** 1.1;
+
+    razorRig.root.visible = true;
+    razorRig.core.blendMode = blend;
+    razorRig.core.position.set(cx, safe.cy);
+    razorRig.core.rotation = rot;
+    razorRig.core.width = maxW;
+    razorRig.core.height = 4.5;
+    razorRig.core.tint = colors.daylight ? 0x1b2a40 : 0xedf6ff;
+    razorRig.core.alpha = (colors.daylight ? 0.62 : (colors.transparent ? 0.72 : 0.92)) * coreEnv;
+
+    razorRig.wake.blendMode = blend;
+    razorRig.wake.position.set(cx - dir * W * 0.06, safe.cy);
+    razorRig.wake.rotation = rot;
+    razorRig.wake.width = wakeW;
+    razorRig.wake.height = 26;
+    razorRig.wake.tint = colors.daylight ? 0x4a6f9c : 0x5fa2ff;
+    razorRig.wake.alpha = (colors.daylight ? 0.18 : (colors.transparent ? 0.2 : 0.24)) * wakeEnv;
+
+    razorRig.crossCore.visible = crossed;
+    if (crossed) {
+      razorRig.crossCore.blendMode = blend;
+      razorRig.crossCore.position.set(W - cx, safe.cy + 8);
+      razorRig.crossCore.rotation = -rot * 1.3;
+      razorRig.crossCore.width = maxW * 0.92;
+      razorRig.crossCore.height = 3.8;
+      razorRig.crossCore.tint = colors.daylight ? 0x1b2a40 : 0xdceeff;
+      razorRig.crossCore.alpha = 0.64 * coreEnv;
+    }
+  };
+
+  /* Metaphor 3B-II (`shutterBlackout`) 100ms dark shutter breath hold + 1.5px cold-silver horizon mirror slit + 0.09s rapid curtain snap-open! */
+  const poseShutterBlackout = (t) => {
+    let activeT0 = null;
+    for (const bo of plan.blackouts ?? []) {
+      if (t > bo.t0 && t < bo.t0 + 0.37) {
+        activeT0 = bo.t0;
+        break;
+      }
+    }
+    if (activeT0 === null) {
+      for (const s of live.values()) {
+        const sh = s.shot;
+        if (sh?.transOut === 'shutterBlackoutOut') {
+          const t0 = sh.outAt ?? sh.exitStart;
+          if (t > t0 && t < t0 + 0.37) {
+            activeT0 = t0;
+            break;
+          }
+        } else if (sh?.transIn === 'shutterBlackoutIn') {
+          const t0 = sh.blackoutAt ?? sh.handoffOriginAt ?? (sh.show - 0.28);
+          if (t > t0 && t < t0 + 0.37) {
+            activeT0 = t0;
+            break;
+          }
+        }
+      }
+    }
+    if (activeT0 === null) {
+      if (blackoutRig) blackoutRig.root.visible = false;
+      return;
+    }
+    ensureTransitionTextures();
+    if (!blackoutRig) {
+      const root = new PIXI.Container();
+      const curtain = whiteSprite(root);
+      const slit = centered(root, razorTexture);
+      env.layers.overlay.addChild(root);
+      blackoutRig = { root, curtain, slit };
+    }
+    const { W, H } = env.metrics();
+    const safe = safeOf();
+    const colors = env.colors();
+    const dt0 = t - activeT0;
+    blackoutRig.root.visible = true;
+
+    // OBS transparent mode strictly forbids full-screen black rectangles (`curtain.alpha = 0`)!
+    // In normal/daylight mode, holds full black across `[0.16s, 0.26s]` then snaps open to 0 in just `0.09s` (`to 0.35s`)!
+    if (colors.transparent) {
+      blackoutRig.curtain.visible = false;
+    } else {
+      const envA = dt0 <= 0.16
+        ? smootherstep(clamp(dt0 / 0.16))
+        : dt0 <= 0.26
+          ? 1
+          : 1 - easeOutQuart(clamp((dt0 - 0.26) / 0.09));
+      const peakA = colors.daylight ? 0.72 : 0.94;
+      const curtainTint = colors.daylight ? 0x1d2028 : 0x05070c;
+      poseBar(blackoutRig.curtain, W * 0.5, H * 0.5, W + 4, H + 4, peakA * envA, curtainTint);
+    }
+
+    if (dt0 > 0.155 && dt0 < 0.285) {
+      const su = (dt0 - 0.155) / 0.13;
+      blackoutRig.slit.visible = true;
+      blackoutRig.slit.blendMode = colors.daylight || colors.transparent ? 'normal' : 'add';
+      blackoutRig.slit.position.set(W * 0.5, safe.cy);
+      blackoutRig.slit.rotation = 0;
+      blackoutRig.slit.width = W * 0.74;
+      blackoutRig.slit.height = 14;
+      blackoutRig.slit.tint = colors.daylight ? 0xe8effa : 0xf0f7ff;
+      blackoutRig.slit.alpha = (colors.daylight ? 0.62 : 0.84) * Math.sin(Math.PI * su);
+    } else {
+      blackoutRig.slit.visible = false;
+    }
+  };
+
+  /* Lumiere 4A (`beamSweep`) wide 0.58W outer halo + 0.26W bright core volumetric Tyndall light blade aligned across `[t0 - 0.04s, t0 + 0.62s]`. */
+  const poseLumiereSweep = (t) => {
+    let sweepState = null;
+    for (const s of live.values()) {
+      const sh = s.shot;
+      if (!sh || sh.fusionScene !== 'lumiere') continue;
+      if (sh.transOut === 'beamSweepOut' || sh.transOut === 'focusPullOut') {
+        const t0 = sh.outAt ?? sh.exitStart;
+        if (t > t0 - 0.04 && t < t0 + 0.62) {
+          const rawU = progress(t, t0 - 0.04, 0.66);
+          sweepState = {
+            u: smootherstep(rawU),
+            rawU,
+            dir: sh.lumiere?.sweepDir ?? (sh.indexInParagraph % 2 === 0 ? 1 : -1),
+            chorus: Boolean(sh.climax || (sh.energy ?? 0.5) >= 0.56),
+          };
+          break;
+        }
+      }
+    }
+    if (!sweepState || !env.lightBlade) {
+      if (lumiereSweepRig) lumiereSweepRig.root.visible = false;
+      return 0;
+    }
+    if (!lumiereSweepRig) {
+      const root = new PIXI.Container();
+      const halo = new PIXI.Sprite(env.lightBlade);
+      halo.anchor.set(0.5, 0);
+      const main = new PIXI.Sprite(env.lightBlade);
+      main.anchor.set(0.5, 0);
+      const rib = new PIXI.Sprite(env.lightBlade);
+      rib.anchor.set(0.5, 0);
+      root.addChild(halo, main, rib);
+      env.layers.overlay.addChild(root);
+      lumiereSweepRig = { root, halo, main, rib };
+    }
+    const { W, H } = env.metrics();
+    const colors = env.colors();
+    const diag = Math.hypot(W, H);
+    const { u, rawU, dir, chorus } = sweepState;
+    const envBell = Math.sin(Math.PI * rawU) ** 0.86;
+    const px = W * lerp(0.5 - 0.48 * dir, 0.5 + 0.48 * dir, u);
+    const py = -H * 0.08;
+    const rot = dir * -0.25;
+    const blend = colors.daylight || colors.transparent ? 'normal' : 'add';
+
+    lumiereSweepRig.root.visible = true;
+    lumiereSweepRig.halo.blendMode = blend;
+    lumiereSweepRig.halo.position.set(px, py);
+    lumiereSweepRig.halo.rotation = rot;
+    lumiereSweepRig.halo.width = W * 0.58;
+    lumiereSweepRig.halo.height = diag * 1.48;
+    lumiereSweepRig.halo.tint = colors.daylight
+      ? 0xe8c782
+      : (chorus ? 0xffdfb0 : 0xcce6ff);
+    lumiereSweepRig.halo.alpha = (colors.transparent ? 0.18 : 0.34) * envBell;
+
+    lumiereSweepRig.main.blendMode = blend;
+    lumiereSweepRig.main.position.set(px, py);
+    lumiereSweepRig.main.rotation = rot;
+    lumiereSweepRig.main.width = W * 0.26;
+    lumiereSweepRig.main.height = diag * 1.45;
+    lumiereSweepRig.main.tint = colors.daylight
+      ? 0xfff4d4
+      : (chorus ? 0xffecbf : 0xe4f3ff);
+    lumiereSweepRig.main.alpha = (colors.transparent ? 0.22 : colors.daylight ? 0.3 : 0.48) * envBell;
+
+    lumiereSweepRig.rib.visible = Boolean(colors.daylight && !colors.transparent);
+    if (lumiereSweepRig.rib.visible) {
+      lumiereSweepRig.rib.blendMode = 'normal';
+      lumiereSweepRig.rib.position.set(px + dir * W * 0.018, py);
+      lumiereSweepRig.rib.rotation = rot;
+      lumiereSweepRig.rib.width = W * 0.22;
+      lumiereSweepRig.rib.height = diag * 1.42;
+      lumiereSweepRig.rib.tint = 0xd8a956;
+      lumiereSweepRig.rib.alpha = 0.24 * envBell;
+    }
+    return dir * 0.15 * Math.sin(Math.PI * rawU);
+  };
+
+  /* Nebbia 5A (`rainWash`) dual-layer 512x256 crystalline wet rain-streaked glass curtain sliding down at -8° + ambient rain breath. */
+  const poseRainWash = (t) => {
+    let activeWash = null;
+    for (const s of live.values()) {
+      const sh = s.shot;
+      if (!sh || sh.fusionScene !== 'nebbia') continue;
+      if (sh.transOut === 'rainWashOut' || sh.transOut === 'mistDissolveOut') {
+        const t0 = sh.outAt ?? sh.exitStart;
+        if (t > t0 - 0.04 && t < t0 + 0.66) {
+          activeWash = { t0, bounds: s.bounds };
+          break;
+        }
+      }
+    }
+    if (!activeWash) {
+      if (rainWashRig) rainWashRig.root.visible = false;
+      env.particles?.setRainWashBoost?.(0);
+      return;
+    }
+    ensureTransitionTextures();
+    if (!rainWashRig) {
+      const root = new PIXI.Container();
+      const primary = centered(root, rainWashTexture);
+      const trail = centered(root, rainWashTexture);
+      env.layers.overlay.addChild(root);
+      rainWashRig = { root, primary, trail };
+    }
+    const { W, H } = env.metrics();
+    const colors = env.colors();
+    const { t0, bounds: b } = activeWash;
+    const u1 = progress(t, t0 - 0.04, 0.7);
+    const u2 = clamp((t - (t0 + 0.04)) / (0.7 / 1.18));
+    env.particles?.setRainWashBoost?.(Math.sin(Math.PI * u1));
+
+    const blend = colors.daylight || colors.transparent ? 'normal' : 'add';
+    const tint = colors.daylight ? 0x6c8ead : mixNumber(0x90c6fa, 0xf6d8b4, 0.28);
+    const w1 = colors.transparent ? Math.min(W * 0.85, Math.max(360, (b?.w ?? 340) * 1.45)) : W * 0.92;
+    const h1 = colors.transparent ? Math.min(H * 0.75, Math.max(220, (b?.h ?? 130) * 2.4)) : H * 0.78;
+
+    rainWashRig.root.visible = true;
+    rainWashRig.primary.blendMode = blend;
+    rainWashRig.primary.position.set(W * 0.49, H * lerp(0.14, 0.88, smootherstep(u1)));
+    rainWashRig.primary.rotation = -0.14;
+    rainWashRig.primary.width = w1;
+    rainWashRig.primary.height = h1;
+    rainWashRig.primary.tint = tint;
+    rainWashRig.primary.alpha = (colors.transparent ? 0.15 : colors.daylight ? 0.19 : 0.24) * (Math.sin(Math.PI * u1) ** 0.85);
+
+    rainWashRig.trail.visible = u2 > 0.005 && u2 < 0.995;
+    if (rainWashRig.trail.visible) {
+      rainWashRig.trail.blendMode = blend;
+      rainWashRig.trail.position.set(W * 0.54, H * lerp(0.1, 0.9, smootherstep(u2)));
+      rainWashRig.trail.rotation = -0.14;
+      rainWashRig.trail.width = w1 * 0.93;
+      rainWashRig.trail.height = h1 * 0.87;
+      rainWashRig.trail.tint = tint;
+      rainWashRig.trail.alpha = (colors.transparent ? 0.1 : colors.daylight ? 0.13 : 0.16) * Math.sin(Math.PI * u2);
+    }
   };
 
   /* The light leaving a line's characters, registered with its exact time and places. */
   const registerBursts = (s) => {
-    const style = (s.shot.accentWeather === 'fireworks' && s.shot.fusionScene === 'hanabi') ? 'sparks'
-      : s.shot.accentWeather === 'sparkler' || s.shot.weather === 'embers' ? 'embers'
-        : s.shot.weather === 'none' ? null : 'motes';
+    const isHanabiAscend = s.shot.fusionScene === 'hanabi' && s.shot.transOut === 'ascendFlowOut' && !s.shot.calm;
+    const style = isHanabiAscend ? 'hanabiTail'
+      : (s.shot.accentWeather === 'fireworks' && s.shot.fusionScene === 'hanabi') ? 'sparks'
+        : s.shot.accentWeather === 'sparkler' || s.shot.weather === 'embers' ? 'embers'
+          : s.shot.weather === 'none' ? null : 'motes';
     if (!style || s.shot.transOut === 'cutOut') return;
     const { W, H } = env.metrics();
     const colors = env.colors();
     const main = s.glyphs;
-    const step = Math.max(1, Math.ceil(main.length / 20));
+    const targetPoints = isHanabiAscend ? 16 : 20;
+    const step = Math.max(1, Math.ceil(main.length / targetPoints));
     env.particles.addGlyphBurst(`shot:${s.key}`, {
-      t0: s.exitStart + 0.08,
+      t0: isHanabiAscend ? (s.shot.outAt ?? s.exitStart) : (s.exitStart + 0.08),
       points: main.filter((_, i) => i % step === 0).map((glyph) => ({ x: W / 2 + glyph.g.x, y: H / 2 + glyph.g.y })),
       style,
-      tint: style === 'sparks' ? colors.particle(s.shot.paragraph) : colors.accentNumber,
+      spinDir: s.shot.handoffSpinDir ?? s.shot.hanabi?.spinDir ?? 1,
+      tint: (style === 'sparks' || style === 'hanabiTail') ? colors.particle(s.shot.paragraph) : colors.accentNumber,
       seed: hashString(s.key),
     });
   };
@@ -1876,6 +2266,7 @@ export const createShots = (env) => {
     s.root.rotation = pose.rotation;
     s.root.alpha = pose.alpha;
     s.root.visible = pose.alpha > 0.003;
+    if (s.filterWrap) s.filterWrap.visible = s.root.visible;
   };
 
   const poseShot = (s, t, frame) => {
@@ -1883,7 +2274,10 @@ export const createShots = (env) => {
     if (t < s.shot.show - 0.05) {
       releaseBlurSlot(s);
       s.root.visible = false;
+      if (s.filterWrap) s.filterWrap.visible = false;
+      if (s.portalRoot) s.portalRoot.visible = false;
       if (s.breathRoot) s.breathRoot.visible = false;
+      s.warmBreathEnv = 0;
       return;
     }
     poseCamera(s, t, W, H);
@@ -1892,13 +2286,18 @@ export const createShots = (env) => {
       for (const update of s.decor) update(t, s, frame);
       return;
     }
-    // Resident 2-slot low-cost optical Gaussian bokeh (`quality: 1, resolution: 0.5`),
-    // smoothly gated at `blurAmt > 0.08` and completely detached (`filters = null`, 0.00ms cost) during singing dwell!
+    // Resident 2-slot optical Gaussian bokeh (`quality: 2, resolution: 0.5`) mounted on static `s.filterWrap`
+    // with fixed `screenFilterArea`, smoothly gated at `blurAmt > 0.08` and detached (`filters = null`) during singing dwell!
     const blurAmt = s.blurPx ?? 0;
-    if (blurAmt > 0.08) {
-      const filter = acquireBlurSlot(s, blurAmt);
-      if (filter && (!s.root.filters || s.root.filters[0] !== filter)) {
-        s.root.filters = [filter];
+    const isDayBeamSweep = env.colors().daylight
+      && (s.shot.transOut === 'beamSweepOut' || s.shot.transIn === 'beamSweepIn' || s.shot.transOut === 'focusPullOut' || s.shot.transIn === 'focusPullIn');
+    const appliedBlur = isDayBeamSweep ? Math.min(11.8, blurAmt) : blurAmt;
+    const filterTarget = s.filterWrap ?? s.root;
+    filterTarget.filterArea = screenFilterArea;
+    if (appliedBlur > 0.08) {
+      const filter = acquireBlurSlot(s, appliedBlur);
+      if (filter && (!filterTarget.filters || filterTarget.filters[0] !== filter)) {
+        filterTarget.filters = [filter];
       }
     } else {
       releaseBlurSlot(s);
@@ -1917,11 +2316,15 @@ export const createShots = (env) => {
     const safe = isWorld ? safeOf() : null;
     const cosRoot = Math.cos(s.root.rotation);
     const sinRoot = Math.sin(s.root.rotation);
-    // Universal top-viewport soft-fade safety mask across ALL scenes (preventing top-edge glyph head guillotine) + world sheet edge mask.
+    // Universal top-viewport soft-fade safety mask: widens during high-velocity crane/pinwheel flights (`blurPx > 2.5`),
+    // while restoring strict `0.035H..0.115H` head-guillotine protection on steady singing frames (`blurPx === 0`).
+    const inFastVertTrans = blurAmt > 2.5;
     const viewportEdgeFade = (localX, localY, glyphSize = 0) => {
       const screenY = s.root.position.y + (localX * sinRoot + localY * cosRoot) * s.root.scale.y;
       const topEdge = screenY - glyphSize * 0.55 * s.root.scale.y;
-      const topGuard = smoothstep(H * 0.035, H * 0.115, topEdge);
+      const topGuard = inFastVertTrans
+        ? smoothstep(0, H * 0.06, topEdge)
+        : smoothstep(H * 0.035, H * 0.115, topEdge);
       if (!isWorld) return topGuard;
       return topGuard * worldEdgeMask({ localY, glyphSize, rootY: s.root.position.y, rootScaleY: s.root.scale.y, H, safeTop: safe.top, safeBottom: safe.bottom });
     };
@@ -1952,7 +2355,7 @@ export const createShots = (env) => {
         hideGlyph(glyph);
         continue;
       }
-      const lockSnapKerning = shot.transIn === 'opticalSnapIn';
+      const lockSnapKerning = isSnapLockIn(shot.transIn);
       if (enterP < 1) {
         enterSpec.fn(clamp(enterP), g, o);
         if (lockSnapKerning) {
@@ -2155,13 +2558,31 @@ export const createShots = (env) => {
         const cap = shot.calm ? 0.42 : 0.5;
         glowAlpha = Math.min(cap, mistVeil + preGlow + liveGlow + afterGlow + o.alpha * blur * 0.22 * activeFocus);
       }
-      glowAlpha = Math.min(0.68, glowAlpha + visibility * lensBokeh * (daylight ? 0.22 : 0.38)) * edgeFade;
+      const shotT0 = shot.outAt ?? shot.exitStart;
+      const isHanabiPinwheel = shot.fusionScene === 'hanabi'
+        && ((shot.transIn === 'ascendFlowIn' && t < shot.show + 0.54) || (shot.transOut === 'ascendFlowOut' && t > shotT0));
+      const isLumiereBleach = (shot.transOut === 'beamSweepOut' || shot.transOut === 'focusPullOut') && t > shotT0;
+      const bleachEnv = isLumiereBleach ? Math.sin(Math.PI * progress(t, shotT0, 0.5)) : 0;
+      const pinwheelStreak = isHanabiPinwheel && lensBokeh > 0.05 ? lensBokeh : 0;
+      glowAlpha = Math.min(
+        0.72,
+        glowAlpha
+          + visibility * lensBokeh * (daylight ? 0.06 : 0.1)
+          + visibility * pinwheelStreak * (daylight ? 0.12 : 0.2)
+          + visibility * bleachEnv * (daylight ? 0.16 : 0.26),
+      ) * edgeFade;
       const focalBreath = !isShutter && !isSilk ? 0.05 * charFocus : 0.02 * charFocus;
-      const glowScaleUp = (1 + (isSilk ? 0.06 : 0.08) * blur + 0.34 * lensBokeh + focalBreath) / GLOW_RES;
+      const glowScaleUp = (1 + (isSilk ? 0.06 : 0.08) * blur + 0.14 * lensBokeh + focalBreath) / GLOW_RES;
       const glideWake = isSilk && revealP < 1 ? 0.16 * (1 - softReveal(revealP)) * Math.abs(shot.dir.x || 1) : 0;
       const anamorphicX = isSilk ? (1 + (0.15 * shimmer + 0.06 * frame.pulse * activeFocus + glideWake) * densityDamp) : 1;
-      const anamorphicY = isSilk ? (1 + 0.02 * shimmer * densityDamp) : 1;
-      glyph.glow.tint = mixNumber(glyph.mistGlowTint, glyph.glowTint, clamp(Math.max(activeFocus, sungDone * 0.65)));
+      const anamorphicY = (isSilk ? (1 + 0.02 * shimmer * densityDamp) : 1) * (1 + 0.44 * pinwheelStreak);
+      let finalGlowTint = mixNumber(glyph.mistGlowTint, glyph.glowTint, clamp(Math.max(activeFocus, sungDone * 0.65)));
+      if (pinwheelStreak > 0) {
+        finalGlowTint = mixNumber(finalGlowTint, daylight ? 0xdf7b4a : (colors.warm ?? 0xffb86b), 0.48 * pinwheelStreak);
+      } else if (bleachEnv > 0) {
+        finalGlowTint = mixNumber(finalGlowTint, daylight ? 0xffe6a8 : 0xf4f9ff, 0.55 * bleachEnv);
+      }
+      glyph.glow.tint = finalGlowTint;
       placeSprite(glyph.glow, glowAlpha, x, y, sx * glowScaleUp * anamorphicX, sy * glowScaleUp * anamorphicY, rotation, o.skew);
 
       const restTint = mixNumber(glyph.unsungTint, glyph.afterTint, sungDone);
@@ -2215,7 +2636,7 @@ export const createShots = (env) => {
         const alpha = enterFade * exitFade * lerp(baseA, isWorld && isShutter ? 0.198 : (isShutter ? 0.24 : 0.28), rPast * (1 - rFocus));
 
         const piece = s.pieces[r.piece];
-        const travel = !s.shot || s.shot.transIn === 'opticalSnapIn' ? 0 : (enterP < 1 ? (1 - travelEase) * motion : 0);
+        const travel = !s.shot || isSnapLockIn(s.shot.transIn) ? 0 : (enterP < 1 ? (1 - travelEase) * motion : 0);
         let rx = r.x + (piece?.enterX ?? 0) * (isShutter ? 0.5 : 0.68) * travel;
         let ry = r.y + (piece?.enterY ?? 0) * (isShutter ? 0.5 : 0.68) * travel + (1 - enterFade) * r.size * 0.28 * motion;
         let rRot = r.rotation;
@@ -2284,28 +2705,141 @@ export const createShots = (env) => {
       }
     }
 
+    if (s.bloomLocalHalo) {
+      const originT0 = shot.handoffOriginAt ?? (shot.show - 0.12);
+      if (transparent && t >= originT0 + 0.02 && t < originT0 + 0.54) {
+        const u = progress(t, originT0 + 0.02, 0.52);
+        const envB = Math.sin(Math.PI * u) ** 1.55;
+        const b = s.bounds ?? { w: 320, h: 140, left: -160, right: 160, top: -70, bottom: 70 };
+        s.bloomLocalHalo.visible = envB > 0.01;
+        s.bloomLocalHalo.position.set(((b.left ?? -160) + (b.right ?? 160)) * 0.5, ((b.top ?? -70) + (b.bottom ?? 70)) * 0.5);
+        s.bloomLocalHalo.width = Math.max(340, (b.w ?? 320) * 1.35) * (0.9 + 0.25 * envB);
+        s.bloomLocalHalo.height = Math.max(200, (b.h ?? 140) * 1.65) * (0.9 + 0.25 * envB);
+        s.bloomLocalHalo.alpha = 0.22 * envB;
+      } else {
+        s.bloomLocalHalo.visible = false;
+      }
+    }
+
     for (const update of s.decor) update(t, s, frame);
   };
 
-  /* Cinematic optical post-FX: smooth zero-edge sine envelope (`sin(PI * p)`, 0 at frame 0 & frame end)
-   * with restrained radial lens zoom distortion (<= 0.09) and warm bloom flash (<= 0.13) — zero frame-0 FBO spike! */
-  const effectsAt = (t) => {
+  /* Bold Cinema optical post-FX & cross-layer stage lighting envelopes:
+   * - Hard-locks `flash = 0` when `colors.transparent === true` (zero full-screen flash box on OBS!)
+   * - Warm apricot-gold sunset exposure wave on `bloomBurst`, 0.15 zoom barrel impact on `razorSnap`/`shutterBlackout`,
+   *   0.10 wide-angle warp + skylight pulse on `corridorPush`, and `warmBreathEnv` streetlamp bokeh swell on `nebbia`. */
+  const effectsAt = (t, lumiereSweepOffset = 0) => {
+    const colors = env.colors();
+    const daylight = Boolean(colors.daylight);
+    const transparent = Boolean(colors.transparent);
     let flash = 0;
+    let flashColor = null;
     const rgb = 0;
     let distort = 0;
+    let hanabiBloomEnv = 0;
+    let dioramaPushEnv = 0;
+    let dioramaCraneEnv = 0;
+    let dioramaCraneDir = 1;
+    let warmBreathEnv = 0;
+
     for (const s of live.values()) {
       const { shot } = s;
-      if (!shot || shot.calm) continue;
-      if (shot.transIn === 'bloomBurstIn' && t > shot.show && t < shot.show + 0.5) {
-        flash = Math.max(flash, 0.13 * Math.sin(Math.PI * progress(t, shot.show, 0.5)));
-      } else if (shot.transIn === 'ascendFlowIn' && shot.climax && t > shot.show && t < shot.show + 0.46) {
-        flash = Math.max(flash, 0.095 * Math.sin(Math.PI * progress(t, shot.show, 0.46)));
+      if (!shot) continue;
+      if (s.warmBreathEnv > warmBreathEnv) warmBreathEnv = s.warmBreathEnv;
+      if (shot.calm && shot.fusionScene !== 'lumiere') continue;
+
+      const t0Out = shot.outAt ?? shot.exitStart;
+
+      // 1B. Hanabi `bloomBurst`: calibrated translucent sunset coral-amber exposure wave [1.0, 0.70, 0.36] (`flash <= 0.16`, strict `t >= originT0 + 0.02` zero pre-flash!)
+      if (shot.transOut === 'bloomBurstOut' && t >= t0Out + 0.02 && t < t0Out + 0.54) {
+        const envB = Math.sin(Math.PI * progress(t, t0Out + 0.02, 0.52)) ** 1.55;
+        hanabiBloomEnv = Math.max(hanabiBloomEnv, envB);
+        distort = Math.abs(-0.07 * envB) > Math.abs(distort) ? -0.07 * envB : distort;
+        const f = (daylight ? 0.095 : 0.16) * envB;
+        if (f > flash) {
+          flash = f;
+          flashColor = daylight ? [0.98, 0.84, 0.62] : [1.0, 0.7, 0.36];
+        }
+      } else if (shot.transIn === 'bloomBurstIn') {
+        const originT0 = shot.handoffOriginAt ?? (shot.show - 0.12);
+        if (t >= originT0 + 0.02 && t < originT0 + 0.54) {
+          const envB = Math.sin(Math.PI * progress(t, originT0 + 0.02, 0.52)) ** 1.55;
+          hanabiBloomEnv = Math.max(hanabiBloomEnv, envB);
+          if (Math.abs(distort) < 0.07 * envB) distort = -0.07 * envB;
+          const f = (daylight ? 0.095 : 0.16) * envB;
+          if (f > flash) {
+            flash = f;
+            flashColor = daylight ? [0.98, 0.84, 0.62] : [1.0, 0.7, 0.36];
+          }
+        }
       }
-      if (shot.transIn === 'opticalSnapIn' && t > shot.show && t < shot.show + 0.34) {
-        distort = Math.max(distort, 0.09 * Math.sin(Math.PI * progress(t, shot.show, 0.34)));
+
+      // 2A & 2B. Diorama `corridorPush` & `corridorCrane`: horizon skylight pulse + 0.10 wide-angle lens warp
+      if (shot.transOut === 'corridorPushOut' && t > t0Out && t < t0Out + 0.58) {
+        const envD = Math.sin(Math.PI * progress(t, t0Out, 0.58)) ** 1.25;
+        dioramaPushEnv = Math.max(dioramaPushEnv, envD);
+        const d = 0.1 * Math.sin(Math.PI * progress(t, t0Out, 0.54));
+        if (d > distort) distort = d;
+      } else if (shot.transOut === 'corridorCraneOut' && t > t0Out && t < t0Out + 0.58) {
+        const envC = Math.sin(Math.PI * progress(t, t0Out, 0.58)) ** 1.25;
+        if (envC > dioramaCraneEnv) {
+          dioramaCraneEnv = envC;
+          dioramaCraneDir = shot.handoffCraneDir ?? shot.diorama?.craneDir ?? 1;
+        }
+        const d = 0.08 * Math.sin(Math.PI * progress(t, t0Out, 0.56));
+        if (d > distort) distort = d;
+      }
+
+      // 3A & 3B-II. Metaphor `razorSnap` & `shutterBlackout`: 0.15 radial optical zoom compression impact
+      if ((shot.transIn === 'razorSnapIn' || shot.transIn === 'opticalSnapIn') && t > shot.show && t < shot.show + 0.36) {
+        const dur = s.isShutter ? Math.min(0.36, Math.max(0.09, shot.start - shot.show - 0.005)) : 0.36;
+        if (t < shot.show + dur) {
+          const d = (daylight ? 0.14 : 0.15) * Math.sin(Math.PI * progress(t, shot.show, dur));
+          if (d > distort) distort = d;
+        }
+      } else if (shot.transIn === 'shutterBlackoutIn' && t > shot.show && t < shot.show + 0.34) {
+        const dur = s.isShutter ? Math.min(0.34, Math.max(0.09, shot.start - shot.show - 0.005)) : 0.34;
+        if (t < shot.show + dur) {
+          const d = 0.15 * Math.sin(Math.PI * progress(t, shot.show, dur));
+          if (d > distort) distort = d;
+        }
+      }
+
+      // 4A & 4B. Lumiere `beamSweep` gentle bleach glow & `lightsOut` stage lamp re-ignition glow
+      if ((shot.transOut === 'beamSweepOut' || shot.transOut === 'focusPullOut') && t > t0Out && t < t0Out + 0.58) {
+        const envL = Math.sin(Math.PI * progress(t, t0Out, 0.58)) ** 1.6;
+        const f = (daylight ? 0.055 : 0.14) * envL;
+        if (f > flash) {
+          flash = f;
+          const isChorus = Boolean(shot.climax || (shot.energy ?? 0.5) >= 0.56);
+          flashColor = isChorus ? [1.0, 0.92, 0.78] : [0.92, 0.96, 1.0];
+        }
+      } else if (shot.transIn === 'lightsOutIn') {
+        const loT0 = shot.lightsOutAt ?? (shot.show - 0.36);
+        if (t > loT0 + 0.34 && t < loT0 + 0.86) {
+          const envRe = Math.sin(Math.PI * progress(t, loT0 + 0.34, 0.52)) ** 1.8;
+          const f = (daylight ? 0.06 : 0.16) * envRe;
+          if (f > flash) {
+            flash = f;
+            flashColor = [1.0, 0.91, 0.74];
+          }
+        }
       }
     }
-    return { flash, rgb, distort };
+
+    if (transparent) flash = 0;
+    return {
+      flash,
+      flashColor,
+      rgb,
+      distort,
+      hanabiBloomEnv,
+      dioramaPushEnv,
+      dioramaCraneEnv,
+      dioramaCraneDir,
+      lumiereSweepOffset,
+      warmBreathEnv,
+    };
   };
 
   // ---------------------------------------------------------------- title card
@@ -2432,14 +2966,14 @@ export const createShots = (env) => {
   /* Drops a half-built shot (a seek, a resize): whatever it already made is released. */
   const abandon = (key, job) => {
     job.steps.return?.();
-    job.root?.destroy({ children: true });
+    (job.filterWrap ?? job.root)?.destroy({ children: true });
     for (const item of job.disposables) item.destroy?.(true);
     jobs.delete(key);
   };
 
   const destroy = (s) => {
     releaseBlurSlot(s);
-    s.root.destroy({ children: true });
+    (s.filterWrap ?? s.root).destroy({ children: true });
     for (const item of s.disposables) item.destroy?.(true);
   };
 
@@ -2463,6 +2997,7 @@ export const createShots = (env) => {
     },
 
     rebuild() {
+      syncScreenFilterArea();
       for (const s of live.values()) destroy(s);
       live.clear();
       resetBlurPool();
@@ -2470,32 +3005,47 @@ export const createShots = (env) => {
       clearAtlases();
       band?.root.destroy({ children: true });
       band = null;
-      // Keep resident floodTexture cached in GPU VRAM across resizes & look rebuilds (zero regeneration spike!).
+      // Keep resident pre-baked transition textures cached in GPU VRAM across resizes & look rebuilds (zero regeneration spike!).
       floodWave?.root.destroy({ children: true });
       floodWave = null;
+      razorRig?.root.destroy({ children: true });
+      razorRig = null;
+      blackoutRig?.root.destroy({ children: true });
+      blackoutRig = null;
+      lumiereSweepRig?.root.destroy({ children: true });
+      lumiereSweepRig = null;
+      rainWashRig?.root.destroy({ children: true });
+      rainWashRig = null;
+      env.particles?.setRainWashBoost?.(0);
     },
 
     beginWarmUp() {
-      ensureFloodTexture();
+      syncScreenFilterArea();
+      ensureTransitionTextures();
       const { W, H } = env.metrics();
+      // Pre-warm both BlurFilter slots against exact `screenFilterArea` (0, 0, W, H) so PixiJS RenderTexturePool
+      // allocates & caches the exact 0.5W x 0.5H FBO bucket once at startup (0.00ms realloc during 3.0x transitions!).
       warmDummies = blurPool.map((filter, idx) => {
+        const wrap = new PIXI.Container();
+        wrap.filterArea = screenFilterArea;
         const sp = new PIXI.Sprite(PIXI.Texture.WHITE);
-        sp.width = Math.max(64, Math.round(W * (idx === 0 ? 0.74 : 0.48)));
-        sp.height = Math.max(64, Math.round(H * (idx === 0 ? 0.56 : 0.36)));
+        sp.width = Math.max(64, Math.round(W * 0.5));
+        sp.height = Math.max(64, Math.round(H * 0.4));
         sp.position.set(idx * 8, 0);
         sp.alpha = 0.004;
-        filter.strength = 2;
-        sp.filters = [filter];
-        env.layers.overlay.addChild(sp);
-        return sp;
+        wrap.addChild(sp);
+        filter.strength = 4;
+        wrap.filters = [filter];
+        env.layers.overlay.addChild(wrap);
+        return wrap;
       });
     },
 
     endWarmUp() {
       if (warmDummies) {
-        for (const sp of warmDummies) {
-          sp.filters = null;
-          sp.destroy();
+        for (const wrap of warmDummies) {
+          wrap.filters = null;
+          wrap.destroy({ children: true });
         }
         warmDummies = null;
       }
@@ -2509,6 +3059,7 @@ export const createShots = (env) => {
     /** Poses every shot on stage at time t; returns the screen effects they ask for. */
     update(t, frame) {
       if (!plan) return { flash: 0, rgb: 0, distort: 0 };
+      syncScreenFilterArea();
       wanted.clear();
       if (plan.title && t >= plan.title.show - BUILD_AHEAD && t <= plan.title.end + 0.2) wanted.set('title', null);
       for (const shot of plan.shots) {
@@ -2570,7 +3121,11 @@ export const createShots = (env) => {
       }
       poseBand(t);
       poseFlood(t);
-      return effectsAt(t);
+      poseRazorBlade(t);
+      poseShutterBlackout(t);
+      const lumiereSweepOffset = poseLumiereSweep(t);
+      poseRainWash(t);
+      return effectsAt(t, lumiereSweepOffset);
     },
 
     /** What is built and being built, for the diagnostic record. */
@@ -2667,7 +3222,13 @@ export const createShots = (env) => {
           blurPx: +(s.blurPx ?? 0).toFixed(2),
           rootAlpha: +s.root.alpha.toFixed(3),
           alpha: visAlpha,
-          hasFilter: Boolean(s.root.filters && s.root.filters.length > 0),
+          hasFilter: Boolean((s.filterWrap ?? s.root).filters && (s.filterWrap ?? s.root).filters.length > 0),
+          rootFilterNull: !s.root.filters || s.root.filters.length === 0,
+          filterAreaMatch: Boolean(s.filterWrap?.filterArea && s.filterWrap.filterArea.width === W && s.filterWrap.filterArea.height === H),
+          portalUnfiltered: s.shot.fusionScene === 'diorama'
+            ? Boolean(s.portalRoot && s.portalRoot.parent === env.layers.text && (!s.portalRoot.filters || s.portalRoot.filters.length === 0))
+            : null,
+          portalVisible: s.portalRoot ? Boolean(s.portalRoot.visible) : null,
         });
       }
       return out;
@@ -2679,6 +3240,12 @@ export const createShots = (env) => {
       for (const f of blurPool) f.destroy();
       floodTexture?.destroy(true);
       floodTexture = null;
+      floodCrestTexture?.destroy(true);
+      floodCrestTexture = null;
+      razorTexture?.destroy(true);
+      razorTexture = null;
+      rainWashTexture?.destroy(true);
+      rainWashTexture = null;
     },
   };
 };

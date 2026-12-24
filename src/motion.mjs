@@ -21,14 +21,14 @@ export const easeOutQuint = (t) => 1 - (1 - t) ** 5;
 export const easeOutQuart = (t) => 1 - (1 - clamp(t)) ** 4;
 export const smootherstep = (t) => {
   const c = clamp(t);
-  return c * c * c * (c * (c * 6 - 15) + 10);
+  return clamp(c * c * c * (c * (c * 6 - 15) + 10));
 };
 /** Official Hanabi septic S-curve: zero velocity, acceleration & jerk at both 0 and 1. */
 export const easeSeptic = (t) => {
   const p = clamp(t);
   if (p <= 0) return 0;
   if (p >= 1) return 1;
-  return (p ** 4) * (35 + p * (-84 + p * (70 - 20 * p)));
+  return clamp((p ** 4) * (35 + p * (-84 + p * (70 - 20 * p))));
 };
 /** Integral of easeSeptic over [0, t] (0 -> 0.5 across 0..1), used for smooth world spin cruise. */
 export const easeSepticIntegral = (t) => {
@@ -51,13 +51,26 @@ export const easeSwing = (t) => {
   const p = clamp(t);
   if (p <= 0) return 0;
   if (p >= 1) return 1;
-  return 0.5 + swingPrimitive(2 * p - 1) / (2 * SWING_NORM);
+  return clamp(0.5 + swingPrimitive(2 * p - 1) / (2 * SWING_NORM));
 };
 /** Official Hanabi inertia-carry launch curve: accelerates smoothly to constant velocity 2 past p = 1 without braking. */
 export const launchCurve = (p) => {
   if (p <= 0) return 0;
   if (p >= 1) return 1 + 2 * (p - 1);
   return (p ** 3) * (2 - p);
+};
+/** High-visibility unbraked cinema inertia launch curve (C1 zero initial velocity, p=0.5 reaches 0.375, constant slope 1.5 past p=1). */
+export const boldLaunch = (p) => {
+  if (p <= 0) return 0;
+  if (p >= 1) return 1 + 1.5 * (p - 1);
+  return p * p * (1.5 - 0.5 * p);
+};
+/** C2 zero-initial-acceleration thunderous focal slam curve (0% overshoot, p=0.25 -> 0.453, p=0.50 -> 0.869, p=1 -> 1.000). */
+export const silkSlam = (t) => {
+  const p = clamp(t);
+  if (p <= 0) return 0;
+  if (p >= 1) return 1;
+  return smootherstep(1 - (1 - p) ** 1.85);
 };
 /** Official Diorama Unity-style critically-damped 1D SmoothDamp with continuous velocity inheritance. */
 export const smoothDamp = (current, target, velocity, smoothTime, dt) => {

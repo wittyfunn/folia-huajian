@@ -75,16 +75,20 @@ export const createPost = () => {
   const values = uniforms.uniforms;
   return {
     filter,
-    /** `rgb` is a fraction of the screen, `flash` 0..1, `distort` about 0..0.4. */
-    set({ rgb = 0, flash = 0, distort = 0, flashColor }) {
+    uniforms: values,
+    /** `rgb` is a fraction of the screen, `flash` 0..1, `distort` about -0.15..0.4; `transparent` hard-locks `uFlash = 0`. */
+    set({ rgb = 0, flash = 0, distort = 0, flashColor, transparent = false }) {
+      const safeFlash = transparent ? 0 : clampFlash(flash);
       values.uRgb = rgb;
-      values.uFlash = Math.min(1, flash);
+      values.uFlash = safeFlash;
       values.uDistort = distort;
       if (flashColor) values.uFlashColor.set(flashColor);
-      filter.enabled = rgb > 0.0004 || flash > 0.004 || Math.abs(distort) > 0.004;
+      filter.enabled = rgb > 0.0004 || safeFlash > 0.004 || Math.abs(distort) > 0.004;
     },
     destroy() {
       filter.destroy();
     },
   };
 };
+
+const clampFlash = (v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0);

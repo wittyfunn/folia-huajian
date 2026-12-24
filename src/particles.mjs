@@ -96,6 +96,7 @@ export const createParticles = (atlas) => {
   // ---------------------------------------------------------------- ambient elements
 
   let bokehRingsAllowed = true;
+  let rainWashBoost = 0;
   const countFor = (name, level) => Math.ceil(COUNTS[name] * budget * Math.min(1, level * 1.4));
 
   const drawDust = (t, level) => {
@@ -121,14 +122,16 @@ export const createParticles = (atlas) => {
     const slope = Math.tan(angle);
     const travel = H * 1.3;
     const dayScale = isDaylight ? 0.62 : 1;
+    const washMul = 1 + 0.28 * rainWashBoost;
+    const washSlide = rainWashBoost * H * 0.042;
     for (let i = 0; i < n; i += 1) {
       const depth = 0.3 + 0.7 * hash01(i, 11);
       const speed = H * (1.05 + 0.9 * depth);
-      const y = wrap(hash01(i, 12) + (t * speed) / travel, 1) * travel - H * 0.15;
+      const y = wrap(hash01(i, 12) + (t * speed + washSlide * (0.6 + 0.6 * depth)) / travel, 1) * travel - H * 0.15;
       const x = hash01(i, 13) * (W + H * 0.5) - H * 0.3 + (y + H * 0.15) * slope;
-      const length = (34 + 74 * depth) * k;
+      const length = (34 + 74 * depth) * k * washMul;
       const width = (3 + 2.5 * depth) * k;
-      put(back, atlas.streak, x, y, width, length, level * dayScale * (0.07 + 0.22 * depth), rainTint, -angle);
+      put(back, atlas.streak, x, y, width, length, level * dayScale * washMul * (0.07 + 0.22 * depth), rainTint, -angle);
     }
   };
 
@@ -373,13 +376,39 @@ export const createParticles = (atlas) => {
     if (tau < 0 || tau > 3.2) return;
     for (let j = 0; j < burst.points.length; j += 1) {
       const point = burst.points[j];
-      const per = burst.style === 'sparks' ? 3 : burst.style === 'embers' ? 2 : hash01(burst.seed, j, 9) < 0.5 ? 2 : 1;
+      const per = burst.style === 'hanabiTail' ? 2 : burst.style === 'sparks' ? 3 : burst.style === 'embers' ? 2 : hash01(burst.seed, j, 9) < 0.5 ? 2 : 1;
       const key = burst.seed + j * 31;
       for (let m = 0; m < per; m += 1) {
         const h = hashSlot;
         hashKey = key;
         hashM = m;
-        if (burst.style === 'sparks') {
+        if (burst.style === 'hanabiTail') {
+          const life = 0.46 + 0.22 * h(1);
+          const f = tau / life;
+          if (f >= 1) continue;
+          const spinDir = burst.spinDir ?? 1;
+          const vx0 = spinDir * (70 + 130 * h(2)) * k;
+          const vy0 = -(180 + 190 * h(3)) * k;
+          const drag = 2.6;
+          const reach = (1 - Math.exp(-drag * tau)) / drag;
+          const x = point.x + vx0 * reach;
+          const y = point.y + vy0 * reach + 52 * k * tau * tau;
+          const alpha = ((1 - f) ** 1.15) * (isDaylight ? 0.88 : 0.94);
+          const emberTint = isDaylight
+            ? (f < 0.4 ? 0xe05d2a : 0xd9822b)
+            : (f < 0.34 ? hot : (h(4) < 0.55 ? warm : burst.tint));
+          const size = (2.6 + 1.4 * (1 - f)) * k;
+          put(front, atlas.dot, x, y, size * 4.2, size * 4.2, alpha * (isDaylight ? 0.24 : 0.34), warm);
+          put(front, atlas.core, x, y, size, size, alpha, emberTint);
+          for (let gIdx = 1; gIdx <= 2; gIdx += 1) {
+            const gTau = tau - gIdx * 0.032;
+            if (gTau <= 0) break;
+            const gReach = (1 - Math.exp(-drag * gTau)) / drag;
+            const gx = point.x + vx0 * gReach;
+            const gy = point.y + vy0 * gReach + 52 * k * gTau * gTau;
+            put(front, atlas.core, gx, gy, size * (1 - gIdx * 0.22), size * (1 - gIdx * 0.22), alpha * (0.52 - gIdx * 0.16), emberTint);
+          }
+        } else if (burst.style === 'sparks') {
           const life = 0.55 + 0.45 * h(1);
           const f = tau / life;
           if (f >= 1) continue;
@@ -466,6 +495,10 @@ export const createParticles = (atlas) => {
 
     setBokehRings(allowed) {
       bokehRingsAllowed = Boolean(allowed);
+    },
+
+    setRainWashBoost(value) {
+      rainWashBoost = clamp(value, 0, 1);
     },
 
     /**

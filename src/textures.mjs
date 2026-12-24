@@ -216,6 +216,151 @@ export const createBokehOrbTexture = () => {
   return new PIXI.Texture({ source: sourceOf(canvas) });
 };
 
+/**
+ * Pre-baked 256x32 cold-silver / steel-blue cinema optical razor-blade texture (`metaphor` `razorSnap`):
+ * C2 needle-tapered horizontal tips (`sin(PI*u)^1.6`, exact 0 at u=0 and u=1) + 2px incandescent core + steel aura.
+ */
+export const createRazorBladeTexture = () => {
+  const w = 256;
+  const h = 32;
+  const canvas = makeCanvas(w, h);
+  const c = canvas.getContext('2d');
+  const image = c.createImageData(w, h);
+  const data = image.data;
+  let seed = 314159265;
+  for (let py = 0; py < h; py += 1) {
+    const v = (py / (h - 1)) * 2 - 1;
+    const core = Math.exp(-((v / 0.14) ** 2));
+    const aura = 0.34 * Math.exp(-((v / 0.68) ** 2)) * (1 - v * v) * (1 - v * v);
+    const vert = Math.min(1, core + aura);
+    for (let px = 0; px < w; px += 1) {
+      const u = px / (w - 1);
+      const horiz = px === 0 || px === w - 1 ? 0 : (Math.sin(Math.PI * u) ** 1.6);
+      const raw = vert * horiz;
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const dither = raw > 0.01 ? (((seed >>> 24) % 3) - 1) : 0;
+      const a = raw <= 0.001 ? 0 : Math.max(0, Math.min(255, Math.round(raw * 255) + dither));
+      const idx = (py * w + px) * 4;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = a;
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+
+/**
+ * Pre-baked 512x256 rain-streaked glass wash curtain texture (`nebbia` `rainWash` v1.5):
+ * ultra-low-contrast translucent water film (`alpha 0.08`) + 44 fine 1.0–2.4px meandering crystalline glass rivulet filaments
+ * + 20 elongated elliptical droplet bead highlights, wide-feathered across all 4 borders to exact `alpha === 0` (zero barcode stripes!).
+ */
+export const createRainWashTexture = () => {
+  const w = 512;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const c = canvas.getContext('2d');
+  c.clearRect(0, 0, w, h);
+  let seed = 271828183;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // 1. Ultra-low-contrast wide translucent wet water film (`alpha 0.08`)
+  const baseGrad = c.createLinearGradient(0, 0, 0, h);
+  baseGrad.addColorStop(0, 'rgba(255,255,255,0)');
+  baseGrad.addColorStop(0.32, 'rgba(255,255,255,0.065)');
+  baseGrad.addColorStop(0.68, 'rgba(255,255,255,0.082)');
+  baseGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  c.fillStyle = baseGrad;
+  c.fillRect(0, 0, w, h);
+
+  // 2. 44 fine randomly-spaced 1.0–2.4px crystalline glass water-rivulet filaments with gentle natural trickle meander
+  c.lineCap = 'round';
+  const filamentCount = 44;
+  for (let i = 0; i < filamentCount; i += 1) {
+    const jitter = (nextRand() - 0.5) * 1.35;
+    const x0 = w * clamp01(0.05 + 0.9 * ((i + 0.5 + jitter) / filamentCount));
+    const y0 = h * (0.03 + 0.34 * nextRand());
+    const len = h * (0.34 + 0.54 * nextRand());
+    const y1 = Math.min(h * 0.96, y0 + len);
+    const bend1 = (nextRand() - 0.5) * 4.2;
+    const bend2 = bend1 * 0.6 + (nextRand() - 0.5) * 3.4;
+    const lw = 0.95 + 1.45 * (nextRand() ** 1.35);
+    const peakA = 0.22 + 0.42 * nextRand();
+
+    const g = c.createLinearGradient(x0, y0, x0 + bend2, y1);
+    g.addColorStop(0, 'rgba(255,255,255,0)');
+    g.addColorStop(0.24, `rgba(255,255,255,${(peakA * 0.48).toFixed(3)})`);
+    g.addColorStop(0.76, `rgba(255,255,255,${peakA.toFixed(3)})`);
+    g.addColorStop(0.92, `rgba(255,255,255,${(peakA * 0.72).toFixed(3)})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+
+    // Delicate wet refraction sheen around filament
+    c.strokeStyle = g;
+    c.globalAlpha = 0.26;
+    c.lineWidth = lw * 2.35;
+    c.beginPath();
+    c.moveTo(x0, y0);
+    c.bezierCurveTo(x0 + bend1, y0 + (y1 - y0) * 0.36, x0 + bend2, y0 + (y1 - y0) * 0.72, x0 + bend2 * 0.85, y1);
+    c.stroke();
+
+    // Crisp crystalline 1–2.4px water thread core
+    c.globalAlpha = 1;
+    c.lineWidth = lw;
+    c.beginPath();
+    c.moveTo(x0, y0);
+    c.bezierCurveTo(x0 + bend1, y0 + (y1 - y0) * 0.36, x0 + bend2, y0 + (y1 - y0) * 0.72, x0 + bend2 * 0.85, y1);
+    c.stroke();
+
+    // Occasional terminal water-bead highlight at the lower meniscus of a rivulet
+    if (i % 2 === 0 && y1 < h * 0.91) {
+      const bx = x0 + bend2 * 0.85;
+      const by = y1 - 3.5;
+      const rx = 1.2 + 1.05 * nextRand();
+      const ry = 3.8 + 4.8 * nextRand();
+      const bg = c.createRadialGradient(bx, by, 0, bx, by, ry);
+      bg.addColorStop(0, `rgba(255,255,255,${Math.min(0.82, peakA * 1.18).toFixed(3)})`);
+      bg.addColorStop(0.55, `rgba(255,255,255,${(peakA * 0.42).toFixed(3)})`);
+      bg.addColorStop(1, 'rgba(255,255,255,0)');
+      c.save();
+      c.translate(bx, by);
+      c.scale(rx / ry, 1);
+      c.fillStyle = bg;
+      c.beginPath();
+      c.arc(0, 0, ry, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+  }
+  c.globalAlpha = 1;
+
+  // 3. Wide smooth 4-border C2 feathering to exact `alpha === 0` on all 4 outer edges
+  const image = c.getImageData(0, 0, w, h);
+  const data = image.data;
+  for (let py = 0; py < h; py += 1) {
+    const v = py / (h - 1);
+    const fv = py === 0 || py === h - 1 ? 0 : (Math.sin(Math.PI * v) ** 1.45);
+    for (let px = 0; px < w; px += 1) {
+      const u = px / (w - 1);
+      const fu = px === 0 || px === w - 1 ? 0 : (Math.sin(Math.PI * u) ** 1.45);
+      const idx = (py * w + px) * 4;
+      const masked = data[idx + 3] * fu * fv;
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const dither = masked > 3 ? (((seed >>> 24) % 3) - 1) : 0;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = masked <= 0.4 ? 0 : Math.max(0, Math.min(255, Math.round(masked) + dither));
+    }
+  }
+  c.putImageData(image, 0, 0);
+  return new PIXI.Texture({ source: sourceOf(canvas) });
+};
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+
 /* Packs cells of the given widths into rows no wider than maxRow; returns positions and the sheet size. */
 const pack = (widths, cellH, maxRow) => {
   const spots = [];
@@ -283,7 +428,7 @@ export const createGlyphAtlas = (chars, { font, size, dpr, glow = 0.22 }) => {
   const gr = Math.min(1.5, dpr);
   const small = size * GLOW_RES;
   const blur = Math.max(1.5, Math.min(22, small * glow));
-  const gPad = Math.ceil(blur * 1.65 + 3);
+  const gPad = Math.ceil(blur * 2.45 + 6);
   const gCellH = Math.ceil(small * 1.32 + gPad * 2);
   const glowW = advances.map((a) => Math.ceil(Math.max(a, size * 0.3) * GLOW_RES + gPad * 2));
   const glowSheet = pack(glowW, gCellH, 1400);

@@ -30,75 +30,88 @@ export const FUSION_POOLS = {
     openers: ['ascendFlowIn', 'bloomBurstIn'],
     cuts: ['ascendFlowIn'],
     climaxOpener: 'bloomBurstIn',
-    transitions: [['ascendFlow', 1.8], ['bloomBurst', 1.2]],
+    transitions: [['bloomBurst', 2.0], ['ascendFlow', 1.4]],
   },
   lumiere: {
-    openers: ['lightsOutIn', 'focusPullIn'],
-    cuts: ['focusPullIn'],
+    openers: ['lightsOutIn', 'beamSweepIn'],
+    cuts: ['beamSweepIn'],
     climaxOpener: 'lightsOutIn',
-    transitions: [['lightsOut', 2.0], ['focusPull', 1.0]],
+    transitions: [['lightsOut', 2.2], ['beamSweep', 1.0]],
   },
   metaphor: {
-    openers: ['opticalSnapIn', 'floodIn'],
-    cuts: ['opticalSnapIn'],
-    climaxOpener: 'opticalSnapIn',
-    transitions: [['inkFlood', 3.2], ['opticalSnap', 1.0]],
+    openers: ['razorSnapIn', 'floodIn', 'shutterBlackoutIn'],
+    cuts: ['razorSnapIn'],
+    climaxOpener: 'shutterBlackoutIn',
+    transitions: [['inkFlood', 4.2], ['shutterBlackout', 1.8], ['razorSnap', 1.0]],
   },
   diorama: {
     openers: ['corridorCraneIn', 'corridorPushIn'],
     cuts: ['corridorPushIn'],
     climaxOpener: 'corridorCraneIn',
-    transitions: [['corridorCrane', 2.2], ['corridorPush', 1.0]],
+    transitions: [['corridorCrane', 2.4], ['corridorPush', 1.0]],
   },
   nebbia: {
-    openers: ['warmBreathIn', 'mistDissolveIn'],
-    cuts: ['mistDissolveIn'],
+    openers: ['warmBreathIn', 'rainWashIn'],
+    cuts: ['rainWashIn'],
     climaxOpener: 'warmBreathIn',
-    transitions: [['warmBreath', 2.4], ['mistDissolve', 0.9]],
+    transitions: [['warmBreath', 2.6], ['rainWash', 1.0]],
   },
 };
 
 /**
- * Canonical Single-Origin Continuous Handoff (`t0`) timing specifications for all certified transitions.
+ * Canonical Single-Origin Continuous Handoff (`t0`) timing specifications for all 10 (+1) Bold Cinema Transitions
+ * plus legacy v1.4 aliases (`mistDissolveIn`, `focusPullIn`, `opticalSnapIn`) for 100% cache/test compatibility.
  */
 export const CERTIFIED_TRANS_SPECS = {
-  mistDissolveIn: { pairOut: 'mistDissolveOut', stagger: 0.24, inDur: 0.64, outDur: 0.56 },
-  warmBreathIn: { pairOut: 'warmBreathOut', stagger: 0.34, inDur: 0.68, outDur: 0.52 },
-  focusPullIn: { pairOut: 'focusPullOut', stagger: 0.14, inDur: 0.5, outDur: 0.46 },
-  lightsOutIn: { pairOut: 'lightsOutOut', stagger: 0.28, inDur: 0.56, outDur: 0.26 },
-  ascendFlowIn: { pairOut: 'ascendFlowOut', stagger: 0.08, inDur: 0.52, outDur: 0.48 },
-  bloomBurstIn: { pairOut: 'bloomBurstOut', stagger: 0.1, inDur: 0.52, outDur: 0.46 },
-  corridorPushIn: { pairOut: 'corridorPushOut', stagger: 0.1, inDur: 0.52, outDur: 0.48 },
-  corridorCraneIn: { pairOut: 'corridorCraneOut', stagger: 0.12, inDur: 0.56, outDur: 0.48 },
-  opticalSnapIn: { pairOut: 'opticalSnapOut', stagger: 0.08, inDur: 0.34, outDur: 0.28 },
-  floodIn: { pairOut: 'floodOut', stagger: 0, inDur: 0.44, outDur: 0.44 },
+  rainWashIn: { pairOut: 'rainWashOut', stagger: 0.18, inDur: 0.68, outDur: 0.62, revealDur: 0.56 },
+  mistDissolveIn: { pairOut: 'mistDissolveOut', stagger: 0.18, inDur: 0.68, outDur: 0.62, revealDur: 0.56 },
+  warmBreathIn: { pairOut: 'warmBreathOut', stagger: 0.36, inDur: 0.74, outDur: 0.56, revealDur: 0.68 },
+  beamSweepIn: { pairOut: 'beamSweepOut', stagger: 0.12, inDur: 0.54, outDur: 0.5, revealDur: 0.38 },
+  focusPullIn: { pairOut: 'focusPullOut', stagger: 0.12, inDur: 0.54, outDur: 0.5, revealDur: 0.38 },
+  lightsOutIn: { pairOut: 'lightsOutOut', stagger: 0.16, inDur: 0.56, outDur: 0.24, revealDur: 0.44 },
+  ascendFlowIn: { pairOut: 'ascendFlowOut', stagger: 0.1, inDur: 0.54, outDur: 0.52, revealDur: 0.32 },
+  bloomBurstIn: { pairOut: 'bloomBurstOut', stagger: 0.14, inDur: 0.56, outDur: 0.5, revealDur: 0.38 },
+  corridorPushIn: { pairOut: 'corridorPushOut', stagger: 0.12, inDur: 0.56, outDur: 0.52, revealDur: 0.4 },
+  corridorCraneIn: { pairOut: 'corridorCraneOut', stagger: 0.14, inDur: 0.58, outDur: 0.52, revealDur: 0.42 },
+  razorSnapIn: { pairOut: 'razorSnapOut', stagger: 0.1, inDur: 0.36, outDur: 0.28, revealDur: 0.32 },
+  opticalSnapIn: { pairOut: 'opticalSnapOut', stagger: 0.1, inDur: 0.36, outDur: 0.28, revealDur: 0.32 },
+  shutterBlackoutIn: { pairOut: 'shutterBlackoutOut', stagger: 0.28, inDur: 0.36, outDur: 0.2, revealDur: 0.24 },
+  floodIn: { pairOut: 'floodOut', stagger: 0, inDur: 0.34, outDur: 0.34, revealDur: 0.34 },
 };
 
 export const CONTAINER_OWNED_OUTS = new Set([
+  'rainWashOut',
   'mistDissolveOut',
   'warmBreathOut',
+  'beamSweepOut',
   'focusPullOut',
   'lightsOutOut',
   'ascendFlowOut',
   'bloomBurstOut',
   'corridorPushOut',
   'corridorCraneOut',
+  'razorSnapOut',
   'opticalSnapOut',
+  'shutterBlackoutOut',
   'floodOut',
   'depthOut',
 ]);
 
 export const OUT_DURATION_BY_KIND = {
-  mistDissolveOut: 0.56,
-  warmBreathOut: 0.52,
-  focusPullOut: 0.46,
-  lightsOutOut: 0.26,
-  ascendFlowOut: 0.48,
-  bloomBurstOut: 0.46,
-  corridorPushOut: 0.48,
-  corridorCraneOut: 0.48,
+  rainWashOut: 0.62,
+  mistDissolveOut: 0.62,
+  warmBreathOut: 0.56,
+  beamSweepOut: 0.5,
+  focusPullOut: 0.5,
+  lightsOutOut: 0.24,
+  ascendFlowOut: 0.52,
+  bloomBurstOut: 0.5,
+  corridorPushOut: 0.52,
+  corridorCraneOut: 0.52,
+  razorSnapOut: 0.28,
   opticalSnapOut: 0.28,
-  floodOut: 0.44,
+  shutterBlackoutOut: 0.2,
+  floodOut: 0.34,
   depthOut: 0.36,
 };
 
@@ -160,6 +173,9 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
   let beamSide = random() < 0.5 ? -1 : 1;
   let hanabiSpinDir = random() < 0.5 ? -1 : 1;
   let lastHanabiPara = -1;
+  let dioramaParaCount = 0;
+  let lastDioramaPara = -1;
+  let currentCraneDir = 1;
 
   shots.forEach((shot, i) => {
     const para = paraMap.get(shot.paragraph);
@@ -167,15 +183,15 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
     shot.fusionScene = scene;
     const prev = i > 0 ? shots[i - 1] : null;
 
-    // 1. Hanabi: same-handedness relay spin (0.35–0.52 rad = 20°–30°) within a paragraph (flipping only at paragraph boundary or <=12% chance).
+    // 1. Hanabi: bold same-handedness pinwheel relay spin (0.76–1.12 rad = 43.5°–64.2°, <=12% intra-paragraph flip, 68% inter-paragraph flip).
     if (scene === 'hanabi') {
       if (shot.paragraph !== lastHanabiPara) {
-        if (lastHanabiPara >= 0 && random() < 0.65) hanabiSpinDir = -hanabiSpinDir;
+        if (lastHanabiPara >= 0 && random() < 0.68) hanabiSpinDir = -hanabiSpinDir;
         lastHanabiPara = shot.paragraph;
       } else if (random() < 0.12) {
         hanabiSpinDir = -hanabiSpinDir;
       }
-      const spinAmp = clamp(0.35 + 0.13 * random() + (shot.climax ? 0.04 : 0), 0.35, 0.52);
+      const spinAmp = clamp(0.76 + 0.26 * random() + (shot.climax ? 0.1 : 0), 0.76, 1.12);
       shot.hanabi = {
         spinDir: hanabiSpinDir,
         spinAmp,
@@ -184,7 +200,7 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
       };
     }
 
-    // 2. Lumiere: volumetric stage beam sweep angle & even-push / odd-pull cosine breathing index.
+    // 2. Lumiere: volumetric stage beam sweep direction & even-push / odd-pull cosine breathing index.
     if (scene === 'lumiere') {
       beamSide = -beamSide;
       const targetAngle = beamSide * (0.18 + 0.2 * random());
@@ -194,6 +210,7 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
         beamAngle: targetAngle,
         beamPivotX: 0.5 - beamSide * (0.14 + 0.08 * random()),
         evenPush: shot.indexInParagraph % 2 === 0,
+        sweepDir: shot.indexInParagraph % 2 === 0 ? 1 : -1,
       };
     }
 
@@ -204,40 +221,47 @@ export const planFusionTimeline = ({ paragraphs, shots, seed = 1, calm = false }
       };
     }
 
-    // 4. Diorama: pure-center Z-corridor (`corridorPush` / `corridorCrane`) with subtle 1.8° breathing roll dir.
+    // 4. Diorama: pure-center Z-corridor (`corridorPush` / `corridorCrane`) with subtle roll & crane polarity (+1 first/climax, alternating inter-paragraph).
     if (scene === 'diorama') {
+      if (shot.paragraph !== lastDioramaPara) {
+        currentCraneDir = (dioramaParaCount === 0 || shot.climax) ? 1 : (dioramaParaCount % 2 === 1 ? -1 : 1);
+        dioramaParaCount += 1;
+        lastDioramaPara = shot.paragraph;
+      }
       const move = shot.transIn === 'corridorCraneIn' ? 'corridorCrane' : 'corridorPush';
       const rollDir = ((shot.paragraph + i + (shot.mirror ? 1 : 0)) % 2 === 0 ? 1 : -1);
       shot.diorama = {
         move,
         rollDir,
+        craneDir: currentCraneDir,
       };
     }
 
-    // 5. Nebbia: in-place poetic mist dissolve & warm breath window cloud (zero corner drift!),
-    // plus subtle 0.55x light breath condensation on long intra-paragraph pauses (`vocalGap >= 0.85s`).
+    // 5. Nebbia: in-place poetic rainWash & dual-ring 9-puff warmBreath window cloud (zero corner drift!),
+    // plus subtle 0.48x light breath condensation on long intra-paragraph pauses (`vocalGap >= 0.85s`).
     if (scene === 'nebbia') {
       const next = i + 1 < shots.length ? shots[i + 1] : null;
       const intraGap = next && next.paragraph === shot.paragraph ? (next.start - shot.sungEnd) : 0;
       const lightIntraBreath = shot.transOut !== 'warmBreathOut' && intraGap >= 0.85;
       shot.nebbia = {
         leadSec: 0.08,
-        spreadDur: lightIntraBreath ? 0.44 : 0.5,
-        holdDur: lightIntraBreath ? 0.14 : 0.18,
-        clearDur: lightIntraBreath ? 0.66 : 0.78,
+        spreadDur: lightIntraBreath ? 0.44 : 0.48,
+        holdDur: lightIntraBreath ? 0.1 : 0.08,
+        clearDur: lightIntraBreath ? 0.66 : 0.9,
         lightBreath: lightIntraBreath,
-        breathScale: lightIntraBreath ? 0.55 : 1,
+        breathScale: lightIntraBreath ? 0.48 : 1,
       };
     }
   });
 
-  // Synchronize relay handedness onto the outgoing shot so old & new share the exact same angular direction across t0.
+  // Synchronize relay handedness onto the outgoing shot so old & new share the exact same angular/crane direction across t0.
   for (let i = 0; i < shots.length - 1; i += 1) {
     const cur = shots[i];
     const next = shots[i + 1];
     cur.handoffSpinDir = next.hanabi?.spinDir ?? cur.hanabi?.spinDir ?? 1;
-    cur.handoffSpinAmp = next.hanabi?.spinAmp ?? cur.hanabi?.spinAmp ?? 0.42;
+    cur.handoffSpinAmp = next.hanabi?.spinAmp ?? cur.hanabi?.spinAmp ?? 0.88;
     cur.handoffRollDir = next.diorama?.rollDir ?? cur.diorama?.rollDir ?? 1;
+    cur.handoffCraneDir = next.diorama?.craneDir ?? cur.diorama?.craneDir ?? 1;
   }
 };
 
@@ -322,7 +346,7 @@ export const sampleOverviewFlight = ({ fromX, fromY, fromScale = 1.02, targetX, 
  * Positive `z` recedes into far corridor haze; negative `z` glides past the lens (`scale > 1`).
  */
 export const projectDiorama25D = ({ y3 = 0, z3 = 0, focal = DIORAMA_FOCAL }) => {
-  const safeDenom = Math.max(focal * 0.24, focal + z3);
+  const safeDenom = Math.max(focal * 0.2, focal + z3);
   const scale = focal / safeDenom;
   return {
     dx: 0,
@@ -467,33 +491,38 @@ export const resolveMetaphorFigureAnchor = ({
  * Guarantees exact `alpha === 0` on all 4 outer borders (`u<=0.035`, `u>=0.965`, `v<=0.03`, `v>=0.97`)
  * with >= 20.5% wide C2 multi-harmonic billowy wave feathering on all four sides (zero 90° hard rectangle edges!).
  */
-export const sampleFloodWaveAlpha = (u, v) => {
-  if (u <= 0.035 || u >= 0.965 || v <= 0.03 || v >= 0.97) return 0;
-  const leadWave = 0.082 * Math.sin(v * Math.PI * 7 + 0.55)
-    + 0.042 * Math.sin(v * Math.PI * 15 + 1.85)
-    + 0.018 * Math.cos(v * Math.PI * 25 + 0.7);
-  const trailWave = 0.082 * Math.sin(v * Math.PI * 7 + 2.35)
-    + 0.042 * Math.cos(v * Math.PI * 13 + 1.05)
-    + 0.018 * Math.sin(v * Math.PI * 23 + 2.6);
-  const trailStart = 0.04 + (trailWave + 0.142) * 0.42;
-  const trailEnd = trailStart + 0.21;
-  const leadEnd = 0.96 - (0.142 - leadWave) * 0.42;
-  const leadStart = leadEnd - 0.21;
+const computeFloodEnvelopeUV = (u, v) => {
+  if (u <= 0.035 || u >= 0.965 || v <= 0.03 || v >= 0.97) return { inU: 0, inV: 0 };
+  const leadWave = 0.096 * Math.sin(v * Math.PI * 13 + 0.55)
+    + 0.062 * Math.sin(v * Math.PI * 25 + 1.85)
+    + 0.028 * Math.cos(v * Math.PI * 41 + 0.7);
+  const trailWave = 0.096 * Math.sin(v * Math.PI * 13 + 2.35)
+    + 0.062 * Math.cos(v * Math.PI * 23 + 1.05)
+    + 0.028 * Math.sin(v * Math.PI * 39 + 2.6);
+  const trailStart = 0.04 + (trailWave + 0.186) * 0.36;
+  const trailEnd = trailStart + 0.205;
+  const leadEnd = 0.96 - (0.186 - leadWave) * 0.36;
+  const leadStart = leadEnd - 0.205;
   const inU = smootherstep(clamp((u - trailStart) / (trailEnd - trailStart)))
     * (1 - smootherstep(clamp((u - leadStart) / (leadEnd - leadStart))));
   const inV = smootherstep(clamp((v - 0.03) / 0.21))
     * (1 - smootherstep(clamp((v - 0.76) / 0.21)));
+  return { inU, inV };
+};
+
+export const sampleFloodWaveAlpha = (u, v) => {
+  const { inU, inV } = computeFloodEnvelopeUV(u, v);
   return clamp(inU * inV);
 };
 
 /**
- * Band-pass wave-ridge shimmer mask peaking strictly along the undulating contour (`alpha ~ 0.5`)
- * of `sampleFloodWaveAlpha`, with exact `0` on all 4 outer borders and `0` inside the `1.0` core.
+ * Band-pass wave-ridge shimmer mask peaking strictly along the advancing & receding wave fronts (`inU ~ 0.5`)
+ * with zero lateral `inV` side-rim glow, exact `0` on all 4 outer borders, and `0` inside the `1.0` core.
  */
 export const sampleFloodCrestAlpha = (u, v) => {
-  const a = sampleFloodWaveAlpha(u, v);
-  if (a <= 0.015 || a >= 0.975) return 0;
-  return clamp(Math.pow(4 * a * (1 - a), 1.85));
+  const { inU, inV } = computeFloodEnvelopeUV(u, v);
+  if (inU <= 0.015 || inU >= 0.975 || inV <= 0.01) return 0;
+  return clamp(Math.pow(4 * inU * (1 - inU), 1.75) * inV * inV);
 };
 
 /**

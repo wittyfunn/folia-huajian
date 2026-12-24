@@ -15,7 +15,7 @@ import { createEar } from './audio.mjs';
 import { createRhythm, keyName } from './rhythm.mjs';
 import { createBokehOrbTexture, createGrainTexture, createLightBladeTexture, createParticleAtlas, createRadialTexture } from './textures.mjs';
 import { WHITE, desaturate, mix, parseColor, toNumber } from './color.mjs';
-import { clamp, damp, smoothDamp, smootherstep, smoothstep } from './motion.mjs';
+import { clamp, damp, easeOutQuart, easeSeptic, lerp, progress, smoothDamp, smootherstep, smoothstep } from './motion.mjs';
 import { hash01, hashString } from './random.mjs';
 import { STATUS_TEXT } from './director.mjs';
 import { computeStageCamera, normalizeFastStyle, resolveFastEngine, shotEngineOf, stepDollyBreath } from './kinetic.mjs';
@@ -306,18 +306,19 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         sp.blendMode = softLightBlend;
         sp.tint = colors.lumiereVerseTint;
       });
-      // Nebbia v3 Wong Kar-wai wet rain-window optical bokeh: pure wet rain-cyan (#6eb8ff) x warm tungsten-amber (#ffb86b).
+      // Nebbia v3 Wong Kar-wai wet rain-window optical bokeh: pure wet rain-cyan (#6eb8ff) x warm tungsten-amber (#ffb86b),
+      // with deeper daylight contrast so streetlamp orbs remain distinctly visible on warm rice paper (`DAY-4`).
       const wetCyanTint = daylight
-        ? toNumber(parseColor('#8bbbe8'))
+        ? toNumber(parseColor('#5695d8'))
         : toNumber(parseColor('#6eb8ff'));
       const wetCyanBright = daylight
-        ? toNumber(parseColor('#a6cff4'))
+        ? toNumber(parseColor('#6daee8'))
         : toNumber(parseColor('#96d1ff'));
       const tungstenAmberTint = daylight
-        ? toNumber(parseColor('#e5a35c'))
+        ? toNumber(parseColor('#d4822e'))
         : toNumber(parseColor('#ffb86b'));
       const tungstenGoldBright = daylight
-        ? toNumber(parseColor('#efc07d'))
+        ? toNumber(parseColor('#e29944'))
         : toNumber(parseColor('#ffd28e'));
       nebbiaBokehs.forEach((sp, idx) => {
         sp.blendMode = softLightBlend;
@@ -383,6 +384,8 @@ export const mountStage = ({ folium, container, ctx, director }) => {
     const scenes = createShots({
       layers: { text: textLayer, overlay: overlayLayer },
       radial: washTexture,
+      lightBlade: lightBladeTexture,
+      bokehOrb: bokehOrbTexture,
       // Upload a texture now (in the frame that built it) rather than in the frame that first draws it.
       upload: (source) => {
         try {
@@ -750,12 +753,24 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       camera.position.set(baseCam.x, baseCam.y);
       camera.scale.set(baseCam.scale * rigScale);
 
-      // ---- Five-Scene Fusion Stage Lighting Update (Lumiere beam, Nebbia dual spots, Hanabi chorus bloom) ----
-      const wantLumiere = !colors.transparent && activeFusion === 'lumiere' ? 1 : 0;
+      // ---- Five-Scene Fusion Stage Lighting Update (Lumiere beam & ±54° lightsOut reignite, Nebbia foggy bokeh, Hanabi sunset bloom, Diorama skylight) ----
+      let activeLightsOut = null;
+      if (activeFusion === 'lumiere') {
+        for (const lo of plan.lightsOuts ?? []) {
+          const t0 = lo.t0 ?? (lo.t - 0.22);
+          if (t >= t0 - 0.02 && t <= t0 + 0.96) {
+            activeLightsOut = t0;
+            break;
+          }
+        }
+      }
+      const transparentReignite = colors.transparent && activeLightsOut !== null && t >= activeLightsOut + 0.34 && t <= activeLightsOut + 0.94;
+      const wantLumiere = (!colors.transparent || transparentReignite) && activeFusion === 'lumiere' ? 1 : 0;
       const wantNebbia = !colors.transparent && activeFusion === 'nebbia' ? 1 : 0;
-      lumiereLevel = snapFrame ? wantLumiere : damp(lumiereLevel, wantLumiere, 0.36, dt);
+      lumiereLevel = snapFrame || transparentReignite ? wantLumiere : damp(lumiereLevel, wantLumiere, 0.36, dt);
       nebbiaLevel = snapFrame ? wantNebbia : damp(nebbiaLevel, wantNebbia, 0.42, dt);
 
+      let lightsOutVigBoost = 0;
       if (lumiereLevel > 0.004) {
         const spec = currentShot?.lumiere;
         let goalAngle = -0.31 + 0.035 * Math.sin(t * 0.28);
@@ -766,20 +781,38 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         }
         lumiereAngle = snapFrame ? goalAngle : damp(lumiereAngle, goalAngle, 0.28, dt);
         lumierePivotX = 0.22;
-        // Lights-out transition dimming: smoothly dims volumetric blades & canopy glow.
+        const sweepEcho = effects.lumiereSweepOffset ?? 0;
+
+        // Lumiere 4B `lightsOut`: 0.24s pull-switch extinguish to 2% dark-theater hush -> ±54° -> ±14° dual spot grand sweep to 1.48x champagne gold!
         let lightsOutFactor = 1;
-        for (const lo of plan.lightsOuts ?? []) {
-          const u = (t - lo.t) / Math.max(0.2, lo.dur);
-          if (u > -0.45 && u < 0.85) {
-            const dip = Math.sin(Math.PI * clamp((u + 0.45) / 1.3));
-            lightsOutFactor = Math.min(lightsOutFactor, 1 - 0.94 * dip);
+        let reigniteActive = false;
+        let reigniteSweep = 1;
+        let reigniteBoost = 1;
+        if (activeLightsOut !== null) {
+          const dt0 = t - activeLightsOut;
+          if (dt0 >= 0 && dt0 < 0.24) {
+            const down = smootherstep(dt0 / 0.24);
+            lightsOutFactor = 1 - 0.98 * down;
+            lightsOutVigBoost = (colors.daylight ? 0.16 : 0.26) * down;
+          } else if (dt0 >= 0.24 && dt0 < 0.34) {
+            lightsOutFactor = 0.02;
+            lightsOutVigBoost = colors.daylight ? 0.16 : 0.26;
+          } else if (dt0 >= 0.34 && dt0 <= 0.94) {
+            reigniteActive = true;
+            const uRe = progress(t, activeLightsOut + 0.34, 0.6);
+            reigniteSweep = easeSeptic(uRe);
+            const up = easeOutQuart(progress(t, activeLightsOut + 0.34, 0.18));
+            const settle = smootherstep(progress(t, activeLightsOut + 0.52, 0.42));
+            lightsOutFactor = 0.02 + 0.98 * up;
+            reigniteBoost = lerp(1.48 * up, 1.0, settle);
+            lightsOutVigBoost = (colors.daylight ? 0.16 : 0.26) * (1 - up);
           }
         }
+
         const lumiereVis = lumiereLevel * lightsOutFactor;
-        const isLumiereChorus = Boolean(paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.54);
+        const isLumiereChorus = Boolean(paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.54 || reigniteActive);
         const diag = Math.hypot(W, H);
-        // Upper theatre dawn canopy glow: cool morning-mist azure in verse -> warm golden dawn bloom in chorus!
-        lumiereCanopyGlow.visible = lumiereVis > 0.004;
+        lumiereCanopyGlow.visible = !colors.transparent && lumiereVis > 0.004;
         if (lumiereCanopyGlow.visible) {
           lumiereCanopyGlow.position.set(W * 0.46, H * 0.12);
           lumiereCanopyGlow.width = W * (isLumiereChorus ? 1.35 : 1.08);
@@ -787,10 +820,9 @@ export const mountStage = ({ folium, container, ctx, director }) => {
           lumiereCanopyGlow.tint = colors.daylight
             ? colors.lumiereChorusGold
             : (isLumiereChorus ? colors.lumiereChorusGold : toNumber(parseColor('#7db4ff')));
-          lumiereCanopyGlow.alpha = (colors.daylight ? (isLumiereChorus ? 0.22 : 0.14) : (isLumiereChorus ? 0.21 : 0.095)) * lumiereVis;
+          lumiereCanopyGlow.alpha = Math.min(0.46, (colors.daylight ? (isLumiereChorus ? 0.22 : 0.14) : (isLumiereChorus ? 0.21 : 0.095)) * lumiereVis * (reigniteActive ? reigniteBoost : 1));
         }
-        // 5 slanted parallel morning Tyndall light blades placed strictly in left & right golden negative-space wings
-        // so the central lyric zone [0.36W..0.68W] remains 100% crisp and unsmudged!
+
         const BLADES = [
           { x0: -0.02, w: 0.195, len: 1.1, ang: -0.02, vAlpha: 0.22, cAlpha: 0.34, dayA: 0.34, chorusOnly: false, gold: true },
           { x0: 0.085, w: 0.112, len: 1.04, ang: 0.0, vAlpha: 0.25, cAlpha: 0.38, dayA: 0.38, chorusOnly: false, gold: false },
@@ -800,20 +832,43 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         ];
         lumiereCones.forEach((cone, idx) => {
           const b = BLADES[idx];
-          const baseA = colors.daylight
-            ? (isLumiereChorus ? b.dayA * 1.15 : (b.chorusOnly ? b.dayA * 0.28 : b.dayA * 0.78))
-            : (isLumiereChorus ? b.cAlpha : b.vAlpha);
+          const isMainSpot = idx === 0 || idx === 3;
+          if (colors.transparent && (!reigniteActive || !isMainSpot)) {
+            cone.visible = false;
+            return;
+          }
+          const baseA = colors.transparent
+            ? 0.22 * Math.sin(Math.PI * clamp((t - (activeLightsOut + 0.34)) / 0.6))
+            : colors.daylight
+              ? (isLumiereChorus ? b.dayA * 1.15 : (b.chorusOnly ? b.dayA * 0.28 : b.dayA * 0.78))
+              : (isLumiereChorus ? b.cAlpha : b.vAlpha);
           const shimmer = 0.92 + 0.08 * Math.sin(t * 0.85 + idx * 1.4);
-          const a = baseA * shimmer * lumiereVis;
+          const spotGain = reigniteActive ? (isMainSpot ? reigniteBoost : reigniteSweep * 0.92) : 1;
+          const a = Math.min(colors.transparent ? 0.26 : 0.72, baseA * shimmer * (colors.transparent ? 1 : lumiereVis) * spotGain);
           cone.visible = a > 0.003;
           if (!cone.visible) return;
-          cone.position.set(W * b.x0, -H * 0.07);
-          cone.rotation = lumiereAngle + b.ang;
-          cone.width = W * b.w;
-          cone.height = diag * b.len;
-          cone.tint = colors.daylight
-            ? (b.gold ? colors.lumiereChorusGold : colors.lumiereVerseTint)
-            : (isLumiereChorus ? (b.gold ? colors.lumiereChorusGold : colors.lumiereChorusIvory) : colors.lumiereVerseTint);
+          if (reigniteActive && isMainSpot) {
+            const isLeft = idx === 0;
+            const rotStart = isLeft ? -0.95 : 0.95;
+            const rotEnd = isLeft ? -0.24 : 0.24;
+            const xStart = isLeft ? 0.14 : 0.86;
+            const xEnd = b.x0;
+            const blendBack = smootherstep(clamp((t - (activeLightsOut + 0.68)) / 0.26));
+            const spotRot = lerp(rotStart, rotEnd, reigniteSweep);
+            cone.position.set(W * lerp(xStart, xEnd, blendBack), -H * 0.07);
+            cone.rotation = lerp(spotRot, lumiereAngle + b.ang + sweepEcho, blendBack);
+            cone.width = W * lerp(0.26, b.w, blendBack);
+            cone.height = diag * 1.28;
+            cone.tint = colors.lumiereChorusGold;
+          } else {
+            cone.position.set(W * b.x0, -H * 0.07);
+            cone.rotation = lumiereAngle + b.ang + sweepEcho;
+            cone.width = W * b.w;
+            cone.height = diag * b.len;
+            cone.tint = colors.daylight
+              ? (b.gold ? colors.lumiereChorusGold : colors.lumiereVerseTint)
+              : (isLumiereChorus ? (b.gold ? colors.lumiereChorusGold : colors.lumiereChorusIvory) : colors.lumiereVerseTint);
+          }
           cone.alpha = a;
         });
       } else {
@@ -829,39 +884,42 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         dt,
         snap: snapFrame,
       });
-      // Nebbia v3: Wong Kar-wai wet rain-glass streetlamp bokeh orbs linger softly even across breath pauses (P2-1)!
+      // Nebbia v3: Wong Kar-wai wet rain-glass streetlamp bokeh orbs swell 1.38x & brighten +55% through `warmBreath` mist!
       const glassVis = nebbiaLevel * (0.66 + 0.34 * nebbiaSpot.intensity);
+      const breathEnv = effects.warmBreathEnv ?? 0;
       if (glassVis > 0.004) {
         const leanX = ((nebbiaSpot.x || W * 0.5) - W * 0.5) * 0.14;
         const leanY = ((nebbiaSpot.y || H * 0.46) - H * 0.46) * 0.12;
         const u = Math.min(W, H);
+        const bokehSwell = colors.daylight ? (1 + 0.45 * breathEnv) : (1 + 0.38 * breathEnv);
+        const bokehGlowMul = colors.daylight ? (1 + 1.8 * breathEnv) : (1 + 0.55 * breathEnv);
         const BOKEH_LAYOUT = [
           // Left wet rain-cyan refraction wash + 2 overlapping out-of-focus streetlamp bokeh discs
-          { bx: 0.17, by: 0.35, rw: 0.44, rh: 0.4, aDark: 0.15, aDay: 0.09, spd: 0.31, ph: 0.4 },
-          { bx: 0.135, by: 0.31, rw: 0.21, rh: 0.21, aDark: 0.22, aDay: 0.13, spd: 0.42, ph: 1.7 },
-          { bx: 0.225, by: 0.44, rw: 0.13, rh: 0.13, aDark: 0.17, aDay: 0.11, spd: 0.53, ph: 3.1 },
+          { bx: 0.17, by: 0.35, rw: 0.44, rh: 0.4, aDark: 0.15, aDay: 0.14, spd: 0.31, ph: 0.4 },
+          { bx: 0.135, by: 0.31, rw: 0.21, rh: 0.21, aDark: 0.22, aDay: 0.19, spd: 0.42, ph: 1.7 },
+          { bx: 0.225, by: 0.44, rw: 0.13, rh: 0.13, aDark: 0.17, aDay: 0.15, spd: 0.53, ph: 3.1 },
           // Right warm tungsten-amber streetlamp refraction halo + 2 soft-focus golden bokeh discs
-          { bx: 0.83, by: 0.61, rw: 0.48, rh: 0.42, aDark: 0.17, aDay: 0.1, spd: 0.28, ph: 2.2 },
-          { bx: 0.845, by: 0.57, rw: 0.23, rh: 0.23, aDark: 0.25, aDay: 0.14, spd: 0.39, ph: 4.3 },
-          { bx: 0.755, by: 0.67, rw: 0.145, rh: 0.145, aDark: 0.18, aDay: 0.11, spd: 0.48, ph: 5.4 },
+          { bx: 0.83, by: 0.61, rw: 0.48, rh: 0.42, aDark: 0.17, aDay: 0.15, spd: 0.28, ph: 2.2 },
+          { bx: 0.845, by: 0.57, rw: 0.23, rh: 0.23, aDark: 0.25, aDay: 0.21, spd: 0.39, ph: 4.3 },
+          { bx: 0.755, by: 0.67, rw: 0.145, rh: 0.145, aDark: 0.18, aDay: 0.16, spd: 0.48, ph: 5.4 },
         ];
         nebbiaBokehs.forEach((orb, idx) => {
           const cfg = BOKEH_LAYOUT[idx];
           const wx = Math.sin(t * cfg.spd + cfg.ph) * 14;
           const wy = Math.cos(t * (cfg.spd * 0.85) + cfg.ph) * 11;
-          const swell = 0.94 + 0.06 * Math.sin(t * 0.7 + cfg.ph);
+          const swell = (0.94 + 0.06 * Math.sin(t * 0.7 + cfg.ph)) * bokehSwell;
           orb.visible = true;
           orb.position.set(W * cfg.bx + leanX + wx, H * cfg.by + leanY + wy);
           orb.width = u * cfg.rw * swell;
           orb.height = u * cfg.rh * swell;
-          orb.alpha = (colors.daylight ? cfg.aDay : cfg.aDark) * glassVis;
+          orb.alpha = Math.min(0.82, (colors.daylight ? cfg.aDay : cfg.aDark) * bokehGlowMul * glassVis);
         });
         const focalVis = nebbiaLevel * nebbiaSpot.intensity;
         nebbiaHalo.visible = focalVis > 0.006;
         if (nebbiaHalo.visible) {
           nebbiaHalo.position.set(nebbiaSpot.x, nebbiaSpot.y);
-          nebbiaHalo.width = Math.max(190, nebbiaSpot.r * 5.0);
-          nebbiaHalo.height = Math.max(138, nebbiaSpot.r * 3.4);
+          nebbiaHalo.width = Math.max(190, nebbiaSpot.r * 5.0) * (1 + 0.24 * breathEnv);
+          nebbiaHalo.height = Math.max(138, nebbiaSpot.r * 3.4) * (1 + 0.24 * breathEnv);
           nebbiaHalo.alpha = (colors.daylight ? 0.07 : 0.135) * focalVis;
         }
       } else {
@@ -870,36 +928,43 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       }
 
       const hanabiBloom = !colors.transparent ? resolveHanabiBloom({ paragraph, plan, pulse: framePulse }) : 0;
-      const showHanabiBloom = hanabiBloom > 0.006;
+      const bloomBurstWave = !colors.transparent ? (effects.hanabiBloomEnv ?? 0) : 0;
+      const showHanabiBloom = hanabiBloom > 0.006 || bloomBurstWave > 0.004;
       hanabiBloomOuter.visible = showHanabiBloom;
       hanabiBloomSprite.visible = showHanabiBloom;
       if (showHanabiBloom) {
         const swell = 1 + 0.045 * framePulse;
         hanabiBloomOuter.position.set(W * 0.5, H * 0.42);
-        hanabiBloomOuter.width = W * 1.36 * swell;
-        hanabiBloomOuter.height = H * 1.3 * swell;
-        hanabiBloomOuter.alpha = (colors.daylight ? 0.095 : 0.22) * hanabiBloom;
+        hanabiBloomOuter.width = W * (1.36 + 0.46 * bloomBurstWave) * swell;
+        hanabiBloomOuter.height = H * (1.3 + 0.36 * bloomBurstWave) * swell;
+        hanabiBloomOuter.alpha = Math.min(0.66, (colors.daylight ? 0.095 * hanabiBloom + 0.14 * bloomBurstWave : 0.22 * hanabiBloom + 0.24 * bloomBurstWave));
         hanabiBloomSprite.position.set(W * 0.5, H * 0.4);
-        hanabiBloomSprite.width = W * 0.86 * swell;
-        hanabiBloomSprite.height = H * 0.82 * swell;
-        hanabiBloomSprite.alpha = (colors.daylight ? 0.068 : 0.16) * hanabiBloom;
+        hanabiBloomSprite.width = W * (0.86 + 0.62 * bloomBurstWave) * swell;
+        hanabiBloomSprite.height = H * (0.82 + 0.48 * bloomBurstWave) * swell;
+        hanabiBloomSprite.alpha = Math.min(0.6, (colors.daylight ? 0.068 * hanabiBloom + 0.12 * bloomBurstWave : 0.16 * hanabiBloom + 0.2 * bloomBurstWave));
       }
       const showDioramaSky = !colors.transparent && activeFusion === 'diorama';
       dioramaSkylight.visible = showDioramaSky;
       if (showDioramaSky) {
         const isChorus = paragraph?.kind === 'chorus' || paragraph?.climax || energy >= 0.72;
         const skyMul = isChorus ? 1.48 : 0.82;
-        dioramaSkylight.position.set(W * 0.5, H * 0.46);
-        dioramaSkylight.width = W * (isChorus ? 0.56 : 0.44);
-        dioramaSkylight.height = H * (isChorus ? 0.6 : 0.48);
-        dioramaSkylight.alpha = (colors.daylight ? 0.085 : 0.175) * skyMul;
+        const pushEnv = effects.dioramaPushEnv ?? 0;
+        const craneEnv = effects.dioramaCraneEnv ?? 0;
+        const skyPulse = Math.max(pushEnv, craneEnv * 1.12);
+        const craneShiftY = craneEnv * (effects.dioramaCraneDir ?? 1) * H * 0.14;
+        dioramaSkylight.position.set(W * 0.5, H * 0.46 - craneShiftY);
+        dioramaSkylight.width = W * (isChorus ? 0.56 : 0.44) * (1 + 0.48 * skyPulse);
+        dioramaSkylight.height = H * (isChorus ? 0.6 : 0.48) * (1 + 0.42 * skyPulse);
+        dioramaSkylight.alpha = Math.min(0.72, (colors.daylight ? 0.085 * skyMul + 0.15 * skyPulse : 0.175 * skyMul + 0.3 * skyPulse));
       }
 
+      const safeFlash = colors.transparent ? 0 : effects.flash;
       post.set({
         rgb: 0,
-        flash: effects.flash,
+        flash: safeFlash,
         distort: effects.distort * motion,
-        flashColor: colors.daylight ? [colors.accent.r, colors.accent.g, colors.accent.b] : [1, 0.97, 0.92],
+        flashColor: effects.flashColor ?? (colors.daylight ? [colors.accent.r, colors.accent.g, colors.accent.b] : [1, 0.94, 0.84]),
+        transparent: colors.transparent,
       });
       // Scene-differentiated colour field, Diorama vanishing-point corridor skylight, vignette & film grain.
       const sceneTone = SCENE_PROFILES[activeFusion]?.stageTone ?? SCENE_PROFILES.lumiere.stageTone;
@@ -923,7 +988,7 @@ export const mountStage = ({ folium, container, ctx, director }) => {
         light.alpha = fieldAlpha * (i === 0 ? 1 : 0.75);
       });
       const darkVigBase = sceneTone.vignetteDark ?? (resolvedEngine === 'silk' ? 0.48 : 0.5);
-      vignette.alpha = (colors.daylight ? 0.095 : darkVigBase) + (colors.daylight ? 0.012 : 0.042) * bloom;
+      vignette.alpha = Math.min(0.88, (colors.daylight ? 0.095 : darkVigBase) + (colors.daylight ? 0.012 : 0.042) * bloom + lightsOutVigBoost);
       const grainOn = settings().grain !== false && autoBudget > 0.45 && !colors.transparent;
       grain.visible = grainOn;
       if (grainOn) {

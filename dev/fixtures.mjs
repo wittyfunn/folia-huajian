@@ -503,7 +503,7 @@ export const EXTRA_SONGS = {
       byKind: {
         intro: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.52, burst: 0 },
         verse: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.54, burst: 0 },
-        chorus: { scene: 'hero', motion: 'dramatic', weather: 'stars', energy: 0.84, burst: 0, keyword: '苍穹' },
+        chorus: { scene: 'hero', motion: 'punchy', weather: 'stars', energy: 0.84, burst: 0, keyword: '苍穹' },
         outro: { scene: 'center', motion: 'lyrical', weather: 'stars', energy: 0.5, burst: 0 },
       },
     },

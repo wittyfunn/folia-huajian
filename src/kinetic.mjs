@@ -15,9 +15,11 @@
 // - Slow / Calm (`gentle`, `lyrical`, `plan.calm`): serene poetic fades, ink,
 //   and gentle drifts, completely isolated from fast-song rails, sweeps or dolly.
 
-import { bump, clamp, cosineBell, damp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeOutQuart, easeSeptic, easeShutter, easeSwing, launchCurve, lerp, progress, shimmerWave, silkOut, smootherstep, smoothstep, softReveal } from './motion.mjs';
+import { boldLaunch, bump, clamp, cosineBell, damp, easeInCubic, easeInOutCubic, easeOutCubic, easeOutExpo, easeOutQuart, easeSeptic, easeShutter, easeSwing, launchCurve, lerp, progress, shimmerWave, silkOut, silkSlam, smootherstep, smoothstep, softReveal } from './motion.mjs';
 import { hash01 } from './random.mjs';
-import { CERTIFIED_TRANS_SPECS, CONTAINER_OWNED_OUTS, projectDiorama25D, resolveOverviewFlightBridge, sampleOverviewFlight } from './fusion.mjs';
+import { CERTIFIED_TRANS_SPECS, CONTAINER_OWNED_OUTS, DIORAMA_FOCAL, projectDiorama25D, resolveOverviewFlightBridge, sampleOverviewFlight } from './fusion.mjs';
+
+export const isSnapLockIn = (transIn) => transIn === 'razorSnapIn' || transIn === 'opticalSnapIn' || transIn === 'shutterBlackoutIn';
 
 const sat = (x) => clamp(x);
 const easeInQuad = (t) => t * t;
@@ -846,9 +848,14 @@ export const computeShotCameraPose = ({ shot, exitEnd, lineInfo, safe, t, W, H }
   let alpha = 1;
 
   // Maximum incoming transition window: on Engine B (`shutter`), strictly lands before `shot.start` so SING dwell is 0.000000px.
+  // Preserves >= 0.58 thunderous slam amplitude down to 0.22s dense rap while smoothly quadratic-damping sub-0.22s micro-windows.
   const shutterWindow = Math.max(0.09, shot.start - shot.show - 0.005);
   const fitInDur = (preferred) => (shutter ? Math.min(preferred, shutterWindow) : preferred);
-  const fitAmp = (actual, preferred) => (shutter ? clamp(actual / Math.max(1e-6, preferred), 0.22, 1) * 0.84 : 1);
+  const fitAmp = (actual, preferred) => {
+    if (!shutter) return 1;
+    const fullAt = Math.max(0.24, preferred * 0.815);
+    return clamp((actual / fullAt) ** 2, 0.04, 1);
+  };
 
   if (shot.camera === 'fly' && lineInfo?.length) {
     const fly = evaluateWorldFlyCamera({
@@ -880,13 +887,19 @@ export const computeShotCameraPose = ({ shot, exitEnd, lineInfo, safe, t, W, H }
         } else if (fusionScene !== 'diorama') {
           sc *= (shot.zoom ?? 1.03) + 0.024 * easeInOutCubic(life);
         }
-        // Pure axial optical transitions (focusPull, lightsOut, opticalSnap) lock strictly to 0.000 rad across their entire lifecycle.
+        // Pure axial scenes & transitions lock strictly to 0.000 rad across their entire lifecycle.
         const pureAxial = fusionScene === 'lumiere'
+          || fusionScene === 'nebbia'
+          || fusionScene === 'metaphor'
+          || shot.transIn === 'beamSweepIn'
           || shot.transIn === 'focusPullIn'
           || shot.transIn === 'lightsOutIn'
-          || shot.transIn === 'opticalSnapIn';
+          || shot.transIn === 'rainWashIn'
+          || shot.transIn === 'mistDissolveIn'
+          || shot.transIn === 'warmBreathIn'
+          || isSnapLockIn(shot.transIn);
         if (!pureAxial && shot.tilt) {
-          const specIn = CERTIFIED_TRANS_SPECS[shot.transIn]?.inDur ?? 0.5;
+          const specIn = CERTIFIED_TRANS_SPECS[shot.transIn]?.inDur ?? 0.54;
           const tiltDur = Math.max(0.14, Math.min(fitInDur(specIn), Math.max(0.14, shot.start - shot.show)));
           rotation += shot.tilt * (1 - smootherstep(progress(t, shot.show, tiltDur)));
         }
@@ -908,118 +921,140 @@ export const computeShotCameraPose = ({ shot, exitEnd, lineInfo, safe, t, W, H }
     }
   }
 
-  // ---- Certified 5-Scene Incoming Transitions (`t_in0 = shot.show`, single monotonic C1/C2 curves, dx === 0) ----
+  // ---- Bold Cinema 5-Scene Incoming Transitions (`t_in0 = shot.show`, logarithmic scale, dx === 0, 5-tap sweet-spot blur 10.5–13.5px) ----
   switch (shot.transIn) {
+    case 'rainWashIn':
     case 'mistDissolveIn': {
-      // Nebbia intra-paragraph: in-place gossamer condensation (dx=0, dy=0).
-      const dur = fitInDur(0.64);
-      const k = fitAmp(dur, 0.64);
-      const e = smootherstep(progress(t, shot.show, dur));
-      const rem = 1 - e;
-      sc *= 1 - 0.016 * k * rem;
+      // Nebbia 5A: gentle wet-glass condensation settle after rain wash (-2.2%H -> 0, 0.972x -> 1.000x, rot === 0).
+      const dur = fitInDur(0.68);
+      const k = fitAmp(dur, 0.68);
+      const rem = 1 - smootherstep(progress(t, shot.show, dur));
+      y -= H * 0.022 * k * rem;
+      sc *= 1 - 0.028 * k * rem;
       blurPx = Math.max(blurPx, 10.5 * k * (rem ** 1.15));
       break;
     }
     case 'warmBreathIn': {
-      // Nebbia inter-paragraph: emerging calmly as warm rain-window breath mist clears in-place.
-      const dur = fitInDur(0.68);
-      const k = fitAmp(dur, 0.68);
-      const e = smootherstep(progress(t, shot.show, dur));
-      const rem = 1 - e;
-      sc *= 1 + 0.018 * k * rem;
-      blurPx = Math.max(blurPx, 11.5 * k * (rem ** 1.15));
+      // Nebbia 5B: dead-still in-place emergence from inner breath-mist core (dx=0, dy=0, rot=0, 1.028x -> 1.000x).
+      const dur = fitInDur(0.74);
+      const k = fitAmp(dur, 0.74);
+      const rem = 1 - smootherstep(progress(t, shot.show, dur));
+      sc *= 1 + 0.028 * k * rem;
+      blurPx = Math.max(blurPx, 12 * k * (rem ** 1.15));
       break;
     }
+    case 'beamSweepIn':
     case 'focusPullIn': {
-      // Lumiere intra-paragraph: pure center optical rack-focus pull (dx=0, dy=0, 0.96x -> 1.00x).
-      const dur = fitInDur(0.5);
-      const k = fitAmp(dur, 0.5);
-      const e = smootherstep(progress(t, shot.show, dur));
-      const rem = 1 - e;
-      sc *= 1 - 0.042 * k * rem;
-      blurPx = Math.max(blurPx, 13.5 * k * (rem ** 1.15));
+      // Lumiere 4A: pure axial rack-focus emergence behind sweeping volumetric light blade (0.82x -> 1.00x, 12.5px bokeh, rot=0).
+      const dur = fitInDur(0.54);
+      const k = fitAmp(dur, 0.54);
+      const rem = 1 - smootherstep(progress(t, shot.show, dur));
+      sc *= Math.exp(Math.log(0.82) * k * rem);
+      blurPx = Math.max(blurPx, 12.5 * k * (rem ** 1.15));
       break;
     }
     case 'lightsOutIn': {
-      // Lumiere inter-paragraph: stage beam extinguishes old phrase into a brief dark-stage hush, then re-ignites new phrase (dx=0, dy=0, rot=0),
-      // finishing cleanly within `[shot.show, shot.show + dur]` so settled singing frames have blurPx === 0.
-      const dur = fitInDur(0.56);
-      const k = fitAmp(dur, 0.56);
-      const endAt = shot.show + dur;
+      // Lumiere 4B: ritualistic 0.84x -> 1.00x re-ignition after 120–140ms dark-theater breath valley (`reigniteAt = t0 + 0.36s`).
       const reigniteAt = Number.isFinite(shot.lightsOutAt)
-        ? clamp(shot.lightsOutAt + 0.2, shot.show, Math.max(shot.show, endAt - 0.28))
+        ? Math.max(shot.show, shot.lightsOutAt + 0.36)
         : shot.show;
-      const activeSpan = Math.max(0.24, endAt - reigniteAt);
-      const e = smootherstep(progress(t, reigniteAt, activeSpan));
-      const rem = 1 - e;
-      sc *= 1 - 0.032 * k * rem;
-      blurPx = Math.max(blurPx, 7.5 * k * rem);
-      if (Number.isFinite(shot.lightsOutAt)) {
-        alpha *= 0.5 - 0.5 * Math.cos(Math.PI * progress(t, reigniteAt, activeSpan));
+      const dur = shutter ? clamp(shot.start - reigniteAt - 0.005, 0.14, 0.56) : 0.56;
+      const k = fitAmp(dur, 0.56);
+      if (t < reigniteAt) {
+        alpha = 0;
+        blurPx = Math.max(blurPx, 13.5 * k);
+        sc *= Math.exp(Math.log(0.84) * k);
+      } else {
+        const rem = Math.max(0, 1 - easeSeptic(progress(t, reigniteAt, dur)));
+        sc *= Math.exp(Math.log(0.84) * k * rem);
+        blurPx = Math.max(blurPx, 13.5 * k * (rem ** 1.15));
+        if (reigniteAt > shot.show + 1e-4) {
+          alpha *= softReveal(progress(t, reigniteAt, Math.min(0.52, dur)));
+        }
       }
       break;
     }
     case 'ascendFlowIn': {
-      // Hanabi signature: pure vertical upward rise (dx=0) + same-handedness 20°–30° easeSwing spin landing at 0.000 rad.
-      const dur = fitInDur(0.52);
-      const k = fitAmp(dur, 0.52);
+      // Hanabi 1A: bold pinwheel upward whip (+52%H -> 0, 43.5°–64.2° same-handedness easeSwing spin -> 0.000°, 0.80x -> 1.00x, 10.5px crisp bokeh).
+      const dur = fitInDur(0.54);
+      const k = fitAmp(dur, 0.54);
       const rem = 1 - easeSwing(progress(t, shot.show, dur));
       const spinDir = shot.hanabi?.spinDir ?? side;
-      const spinAmp = shot.hanabi?.spinAmp ?? 0.42;
-      y += H * 0.28 * k * rem;
-      sc *= 1 - 0.06 * k * rem;
-      rotation -= spinDir * spinAmp * 0.82 * k * rem;
-      blurPx = Math.max(blurPx, 9.5 * k * (rem ** 1.3));
+      const spinAmp = shot.hanabi?.spinAmp ?? 0.88;
+      y += H * 0.52 * k * rem;
+      sc *= Math.exp(-0.22 * k * rem);
+      rotation -= spinDir * spinAmp * 0.96 * k * rem;
+      blurPx = Math.max(blurPx, 10.5 * k * (rem ** 1.15));
       break;
     }
     case 'bloomBurstIn': {
-      // Hanabi climax opener: pure center septic radial bloom (dx=0, dy=0) + same-handedness spin settle.
-      const dur = fitInDur(0.52);
-      const k = fitAmp(dur, 0.52);
+      // Hanabi 1B: 0.44x -> 1.00x & -36.0° -> 0.0° septic radial bloom from golden sunset exposure wave (12.0px bokeh)!
+      const dur = fitInDur(0.56);
+      const k = fitAmp(dur, 0.56);
       const rem = 1 - easeSeptic(progress(t, shot.show, dur));
       const spinDir = shot.hanabi?.spinDir ?? side;
-      const spinAmp = shot.hanabi?.spinAmp ?? 0.42;
-      sc *= 1 - 0.14 * k * rem;
-      rotation -= spinDir * spinAmp * 0.45 * k * rem;
-      blurPx = Math.max(blurPx, 10.5 * k * (rem ** 1.2));
+      sc *= Math.exp(Math.log(0.44) * k * rem);
+      rotation -= spinDir * 0.6283 * k * rem;
+      blurPx = Math.max(blurPx, 12 * k * (rem ** 1.15));
       break;
     }
     case 'corridorPushIn': {
-      // Diorama 2.5D intra-paragraph: pure center Z-axis corridor approach (z: +340 -> 0, scale 0.646x -> 1.000x, dx=0).
+      // Diorama 2A: IMAX hyperspace emergence from deep horizon skylight (z: +1203 -> 0, scale 0.34x -> 1.00x, 12.0px bokeh, dx=0).
       if (shot.camera !== 'fly') {
-        const dur = fitInDur(0.52);
-        const k = fitAmp(dur, 0.52);
+        const dur = fitInDur(0.56);
+        const k = fitAmp(dur, 0.44);
         const rem = 1 - easeSeptic(progress(t, shot.show, dur));
         const rollDir = shot.diorama?.rollDir ?? side;
-        const proj = projectDiorama25D({ y3: 0, z3: 340 * k * rem });
+        const z3 = DIORAMA_FOCAL * (Math.exp(-Math.log(0.34) * k * rem) - 1);
+        const proj = projectDiorama25D({ y3: 0, z3 });
         sc *= proj.scale;
-        rotation -= rollDir * 0.028 * k * rem;
-        blurPx = Math.max(blurPx, 10.5 * k * (rem ** 1.2));
+        rotation -= rollDir * 0.048 * k * rem;
+        blurPx = Math.max(blurPx, 12 * k * (rem ** 1.15));
       }
       break;
     }
     case 'corridorCraneIn': {
-      // Diorama 2.5D inter-paragraph: pure Y+Z cinema crane rise (dx=0, z: +280 -> 0, y: +0.17H -> 0).
+      // Diorama 2B: monumental cliff crane ascent/descent (±0.55H -> 0, scale 0.45x -> 1.00x, 12.0px bokeh, dx=0).
       if (shot.camera !== 'fly') {
-        const dur = fitInDur(0.56);
-        const k = fitAmp(dur, 0.56);
+        const dur = fitInDur(0.58);
+        const k = fitAmp(dur, 0.58);
         const rem = 1 - easeSeptic(progress(t, shot.show, dur));
         const rollDir = shot.diorama?.rollDir ?? side;
-        const proj = projectDiorama25D({ y3: 0.17 * H * k * rem, z3: 280 * k * rem });
-        y += proj.dy;
-        sc *= proj.scale;
-        rotation -= rollDir * 0.024 * k * rem;
-        blurPx = Math.max(blurPx, 10 * k * (rem ** 1.2));
+        const craneDir = shot.diorama?.craneDir ?? 1;
+        y += craneDir * 0.55 * H * k * rem;
+        sc *= Math.exp(Math.log(0.45) * k * rem);
+        rotation -= rollDir * 0.042 * k * rem;
+        blurPx = Math.max(blurPx, 12 * k * (rem ** 1.15));
       }
       break;
     }
+    case 'razorSnapIn':
     case 'opticalSnapIn': {
-      // Metaphor intra-paragraph: single-curve zero-stutter axial optical snap (1.16x -> 1.00x via silkOut, dx=0, dy=0).
-      const dur = fitInDur(0.34);
+      // Metaphor 3A: thunderous 1.66x -> 1.00x C2 silkSlam behind cold-silver razor blade (constant-accel envelope gives full 1.66x for dur >= 0.282s).
+      const dur = fitInDur(0.36);
+      const k = fitAmp(dur, 0.36);
+      const rem = 1 - silkSlam(progress(t, shot.show, dur));
+      sc *= Math.exp(Math.log(1.66) * k * rem);
+      blurPx = Math.max(blurPx, 10.5 * k * (rem ** 1.1));
+      break;
+    }
+    case 'shutterBlackoutIn': {
+      // Metaphor 3B-II: 1.72x -> 1.00x explosive silkSlam emergence aligned to `t0 + 0.28s` right as black curtain snaps open!
+      const dur = fitInDur(0.36);
       const k = fitAmp(dur, 0.34);
-      const rem = 1 - silkOut(progress(t, shot.show, dur));
-      sc *= 1 + 0.16 * k * rem;
-      blurPx = Math.max(blurPx, 9.5 * k * rem);
+      const emergeAt = Number.isFinite(shot.blackoutAt)
+        ? Math.max(shot.show, Math.min(shot.blackoutAt + 0.28, shot.show + dur - 0.14))
+        : shot.show;
+      if (t < emergeAt) {
+        alpha = 0;
+        sc *= Math.exp(Math.log(1.72) * k);
+        blurPx = Math.max(blurPx, 12 * k);
+      } else {
+        const span = Math.max(0.14, (shot.show + dur) - emergeAt);
+        const rem = 1 - silkSlam(progress(t, emergeAt, span));
+        sc *= Math.exp(Math.log(1.72) * k * rem);
+        blurPx = Math.max(blurPx, 12 * k * (rem ** 1.1));
+      }
       break;
     }
     case 'shutterIn': {
@@ -1032,112 +1067,137 @@ export const computeShotCameraPose = ({ shot, exitEnd, lineInfo, safe, t, W, H }
       break;
     }
     case 'floodIn': {
-      // Metaphor inter-paragraph physical sumi-ink / Xuan-paper curtain: dead-still beneath wave swap at floodInAt.
-      if (t < (shot.floodInAt ?? shot.floodAt ?? shot.show)) alpha = 0;
+      // Metaphor 3B-I: emerges at `floodInAt` beneath receding sumi-ink wave with crisp 1.09x -> 1.00x silkSlam focal lock.
+      const swapAt = shot.floodInAt ?? shot.floodAt ?? shot.show;
+      if (t < swapAt) {
+        alpha = 0;
+      } else {
+        const settleDur = shutter ? clamp(shot.start - swapAt - 0.005, 0.12, 0.24) : 0.24;
+        if (t < swapAt + settleDur && (!shutter || shot.start > swapAt + 0.125)) {
+          const rem = 1 - silkSlam(progress(t, swapAt, settleDur));
+          sc *= Math.exp(Math.log(1.09) * fitAmp(settleDur, 0.24) * rem);
+        }
+      }
       break;
     }
     default: break;
   }
 
-  // ---- Certified 5-Scene Outgoing Transitions (Single-Origin `t0 = shot.outAt ?? shot.exitStart`, dx === 0) ----
+  // ---- Bold Cinema 5-Scene Outgoing Transitions (Single-Origin `t0 = shot.outAt ?? shot.exitStart`, dx === 0) ----
   if (shot.transOut === 'floodOut') {
     if (t >= (shot.floodOutAt ?? shot.floodAt ?? t0)) alpha = 0;
   } else if (t > t0) {
-    // C2 zero-curvature smootherstep defocus onset: gentle first 100ms slope (|ΔblurPx| <= 1.49px <= 1.60px).
-    const fastBokeh = 12.7 * smootherstep(progress(t, t0, 0.255));
     switch (shot.transOut) {
+      case 'rainWashOut':
       case 'mistDissolveOut': {
-        const p = progress(t, t0, 0.56);
-        sc *= 1 + 0.016 * smootherstep(p);
-        blurPx = Math.max(blurPx, fastBokeh);
-        alpha *= 1 - smootherstep(clamp(p / 0.88));
-        break;
-      }
-      case 'warmBreathOut': {
-        // Old line stays 100% in-place at center while warm rain-window breath mist blooms over it and absorbs it!
-        const p = progress(t, t0, 0.52);
-        sc *= 1 + 0.012 * smootherstep(p);
-        blurPx = Math.max(blurPx, fastBokeh);
+        // Nebbia 5A: gentle +0.082H wet downward wash along window glass + 12.5px sweet-spot bokeh (rot === 0).
+        const p = progress(t, t0, 0.62);
+        const e = smootherstep(p);
+        y += H * 0.082 * e;
+        sc *= 1 + 0.032 * e;
+        blurPx = Math.max(blurPx, 12.5 * smootherstep(progress(t, t0, 0.22)));
         alpha *= 1 - smootherstep(clamp(p / 0.86));
         break;
       }
+      case 'warmBreathOut': {
+        // Nebbia 5B: 100% stationary at center (dx=0, dy=0, rot=0) while 9-puff window breath mist engulfs it (14.0px bokeh)!
+        const p = progress(t, t0, 0.56);
+        const e = smootherstep(p);
+        sc *= 1 + 0.025 * e;
+        blurPx = Math.max(blurPx, 14 * smootherstep(progress(t, t0, 0.22)));
+        alpha *= 1 - smootherstep(clamp(p / 0.82));
+        break;
+      }
+      case 'beamSweepOut':
       case 'focusPullOut': {
-        const p = progress(t, t0, 0.46);
-        sc *= 1 + 0.048 * smootherstep(p);
-        blurPx = Math.max(blurPx, fastBokeh);
-        alpha *= 1 - smootherstep(clamp(p / 0.8));
+        // Lumiere 4A: 1.00x -> 1.22x luminous optical bleach expansion + 14.0px smooth bokeh (rot === 0).
+        const p = progress(t, t0, 0.5);
+        const e = smootherstep(p);
+        sc *= Math.exp(Math.log(1.22) * e);
+        blurPx = Math.max(blurPx, 14 * smootherstep(progress(t, t0, 0.2)));
+        alpha *= 1 - smootherstep(clamp((p - 0.05) / 0.78));
         break;
       }
       case 'lightsOutOut': {
-        // Rapid theater lamp extinguish into a clean dark-stage breath valley (old.alpha <= 0.07 by +0.21s, 0.00 by +0.26s).
-        const p = progress(t, t0, 0.26);
+        // Lumiere 4B: 0.24s theater lamp pull-switch extinguish into pure 140ms dark-stage hush (rot === 0).
+        const p = progress(t, t0, 0.24);
         const e = 0.5 - 0.5 * Math.cos(Math.PI * p);
-        sc *= 1 - 0.018 * e;
-        blurPx = Math.max(blurPx, 8.8 * e);
+        sc *= Math.exp(Math.log(0.9) * e);
+        blurPx = Math.max(blurPx, 12.5 * e);
         alpha *= 1 - e;
         break;
       }
       case 'ascendFlowOut': {
-        // Unclamped launchCurve inertia carry upward (dx=0) + same-handedness spin relay without braking!
-        const rawP = Math.max(0, Math.min(1.35, (t - t0) / 0.48));
+        // Hanabi 1A: bold unbraked -0.56H upward launch + 40°–59° same-handedness pinwheel spin + 13.0px crisp bokeh!
+        const rawP = clamp((t - t0) / 0.52, 0, 1.25);
         const p = clamp(rawP);
-        const e = launchCurve(rawP);
+        const e = boldLaunch(rawP);
         const spinDir = shot.handoffSpinDir ?? shot.hanabi?.spinDir ?? side;
-        const spinAmp = shot.handoffSpinAmp ?? shot.hanabi?.spinAmp ?? 0.42;
-        y -= H * 0.32 * e;
-        sc *= 1 - 0.04 * clamp(e);
-        rotation += spinDir * spinAmp * 0.76 * e;
-        blurPx = Math.max(blurPx, fastBokeh);
-        alpha *= 1 - easeSeptic(clamp(p / 0.82));
+        const spinAmp = shot.handoffSpinAmp ?? shot.hanabi?.spinAmp ?? 0.88;
+        y -= H * 0.56 * e;
+        sc *= Math.exp(-0.14 * clamp(e, 0, 1.1));
+        rotation += spinDir * spinAmp * 0.92 * e;
+        blurPx = Math.max(blurPx, 13 * smootherstep(progress(t, t0, 0.19)));
+        alpha *= 1 - smootherstep(clamp((p - 0.3) / 0.66));
         break;
       }
       case 'bloomBurstOut': {
-        const p = progress(t, t0, 0.46);
-        const e = easeSeptic(p);
+        // Hanabi 1B: 1.00x -> 2.50x nuclear screen-rush bloom + +27.5° spin + 14.0px bokeh into sunset exposure wave!
+        const p = progress(t, t0, 0.5);
+        const e = boldLaunch(p);
         const spinDir = shot.handoffSpinDir ?? shot.hanabi?.spinDir ?? side;
-        const spinAmp = shot.handoffSpinAmp ?? shot.hanabi?.spinAmp ?? 0.42;
-        sc *= 1 + 0.22 * e;
-        rotation += spinDir * spinAmp * 0.45 * e;
-        blurPx = Math.max(blurPx, fastBokeh);
-        alpha *= 1 - easeSeptic(clamp(p / 0.82));
+        sc *= Math.exp(Math.log(2.5) * e);
+        rotation += spinDir * 0.48 * e;
+        blurPx = Math.max(blurPx, 14 * smootherstep(progress(t, t0, 0.19)));
+        alpha *= 1 - smootherstep(clamp((p - 0.28) / 0.68));
         break;
       }
       case 'corridorPushOut': {
-        // Pure center Z-corridor glide past the camera lens (z: 0 -> -222, scale 1.000x -> 1.558x, dx=0).
+        // Diorama 2A: 1.00x -> 3.00x IMAX hyperspace lens-pass (z: 0 -> -413.3, dx === 0) + 13.5px artifact-free bokeh!
         if (shot.camera !== 'fly') {
-          const p = progress(t, t0, 0.48);
-          const e = smootherstep(p);
+          const p = progress(t, t0, 0.52);
+          const e = boldLaunch(p);
           const rollDir = shot.handoffRollDir ?? shot.diorama?.rollDir ?? side;
-          const proj = projectDiorama25D({ y3: 0, z3: -222 * e });
+          const z3 = DIORAMA_FOCAL * (Math.exp(-Math.log(3) * e) - 1);
+          const proj = projectDiorama25D({ y3: 0, z3 });
           sc *= proj.scale;
-          rotation += rollDir * 0.03 * Math.sin(Math.PI * p);
-          blurPx = Math.max(blurPx, fastBokeh);
-          alpha *= 1 - smootherstep(clamp(p / 0.78));
+          rotation += rollDir * 0.055 * Math.sin(Math.PI * p);
+          blurPx = Math.max(blurPx, 13.5 * smootherstep(progress(t, t0, 0.19)));
+          alpha *= 1 - smootherstep(clamp((p - 0.28) / 0.68));
         }
         break;
       }
       case 'corridorCraneOut': {
-        // Pure Y+Z cinema crane recession (dx=0, z: 0 -> +240, y: 0 -> -0.15H).
+        // Diorama 2B: ±0.56H cinema cliff crane sweep + 1.00x -> 2.28x expansive lens pass + 13.5px artifact-free bokeh!
         if (shot.camera !== 'fly') {
-          const p = progress(t, t0, 0.48);
-          const e = smootherstep(p);
+          const p = progress(t, t0, 0.52);
+          const e = boldLaunch(p);
           const rollDir = shot.handoffRollDir ?? shot.diorama?.rollDir ?? side;
-          const proj = projectDiorama25D({ y3: -0.15 * H * e, z3: 240 * e });
-          y += proj.dy;
-          sc *= proj.scale;
-          rotation += rollDir * 0.024 * Math.sin(Math.PI * p);
-          blurPx = Math.max(blurPx, fastBokeh);
-          alpha *= 1 - smootherstep(clamp(p / 0.8));
+          const craneDir = shot.handoffCraneDir ?? shot.diorama?.craneDir ?? 1;
+          y -= craneDir * 0.56 * H * e;
+          sc *= Math.exp(Math.log(2.28) * e);
+          rotation += rollDir * 0.045 * Math.sin(Math.PI * p);
+          blurPx = Math.max(blurPx, 13.5 * smootherstep(progress(t, t0, 0.19)));
+          alpha *= 1 - smootherstep(clamp((p - 0.3) / 0.66));
         }
         break;
       }
+      case 'razorSnapOut':
       case 'opticalSnapOut': {
-        // Single-curve C∞ zero-stutter high-speed axial retreat (1.00x -> 0.87x over 0.28s via cosine S-curve).
+        // Metaphor 3A: 1.00x -> 0.50x crisp abyss plunge into center (zero corner drift, rot === 0, 12.5px bokeh).
         const p = progress(t, t0, 0.28);
+        const e = boldLaunch(p);
+        sc *= Math.exp(Math.log(0.5) * e);
+        blurPx = Math.max(blurPx, 12.5 * smootherstep(progress(t, t0, 0.175)));
+        alpha *= 1 - smootherstep(clamp((p - 0.2) / 0.76));
+        break;
+      }
+      case 'shutterBlackoutOut': {
+        // Metaphor 3B-II: 0.20s rapid shutter implosion (1.00x -> 0.62x) into 100ms pitch-dark breath hold.
+        const p = progress(t, t0, 0.2);
         const e = 0.5 - 0.5 * Math.cos(Math.PI * p);
-        const snapBokeh = 12.7 * (0.5 - 0.5 * Math.cos(Math.PI * progress(t, t0, 0.215)));
-        sc *= 1 - 0.13 * e;
-        blurPx = Math.max(blurPx, snapBokeh);
+        sc *= Math.exp(Math.log(0.62) * e);
+        blurPx = Math.max(blurPx, 11.5 * e);
         alpha *= 1 - e;
         break;
       }
@@ -1155,9 +1215,9 @@ export const computeShotCameraPose = ({ shot, exitEnd, lineInfo, safe, t, W, H }
     }
   }
 
-  const transBlur = clamp(blurPx / 16, 0, 1);
+  const transBlur = clamp(blurPx / 14, 0, 1);
   const revealAlpha = shot.transIn === 'floodIn'
-    ? alpha
+    ? (t < (shot.floodInAt ?? shot.floodAt ?? shot.show) ? 0 : 1)
     : (t <= shot.show ? 0 : softReveal(progress(t, shot.show, revealDurationFor(shot))));
   const visualAlpha = alpha * revealAlpha;
   return { x, y, scale: sc, rotation, alpha, blurPx, transBlur, revealAlpha, visualAlpha };
@@ -1196,10 +1256,26 @@ export const glowDensityScaleFor = ({ layout, lineChars = 1, pieceChars = 1 }) =
  * fast Montage Shutter shots still lock XY dead-still before vocal start while misting in smoothly.
  */
 export const revealDurationFor = (shot, enterDur = 0.6, timeScale = 1) => {
-  if (isShutterShot(shot)) return Math.max(0.5, 0.56 * timeScale);
+  const vocalLead = Number.isFinite(shot?.start) && Number.isFinite(shot?.show)
+    ? (shot.start - shot.show)
+    : 0.6;
+  const shutter = isShutterShot(shot);
+  if (shot?.transIn === 'shutterBlackoutIn') {
+    return vocalLead >= 0.46 ? 0.24 : clamp(0.24 + (0.46 - vocalLead) * 1.15, 0.24, 0.56);
+  }
+  if (!shutter && !shot?.calm && shot?.temperament !== 'gentle') {
+    if (shot?.transIn === 'ascendFlowIn') {
+      return vocalLead >= 0.34 ? 0.32 : clamp(0.32 + (0.34 - vocalLead) * 0.9, 0.32, 0.52);
+    }
+    if (shot?.transIn === 'beamSweepIn' || shot?.transIn === 'focusPullIn') {
+      return vocalLead >= 0.36 ? 0.38 : clamp(0.38 + (0.36 - vocalLead) * 0.85, 0.38, 0.54);
+    }
+  }
+  if (shutter) return vocalLead < 0.33 ? Math.max(0.65, 0.68 * timeScale) : Math.max(0.5, 0.56 * timeScale);
   const k = timeScale < 1 ? 0.82 + 0.18 * timeScale : 1;
   if (shot?.calm || shot?.temperament === 'gentle') return Math.max(0.74, Math.max(0.96, enterDur) * k);
-  return Math.max(0.54, Math.min(0.62, Math.max(0.58, enterDur * 0.82)) * k);
+  const baseReveal = Math.max(0.54, Math.min(0.62, Math.max(0.58, enterDur * 0.82)) * k);
+  return vocalLead < 0.33 ? Math.max(0.66, baseReveal) : baseReveal;
 };
 
 /**
@@ -1234,8 +1310,8 @@ export const computeGlyphOpticalState = ({
   const isPageLayout = shot?.layout === 'page' || shot?.layout === 'vertical' || isWorld;
   const charDur = Math.max(0.1, fEnd - fStart);
   const holdExtra = 0.25 * Math.min(2, emptyBeat ?? 0);
-  const snapSettleGate = shot?.transIn === 'opticalSnapIn'
-    ? smoothstep((shot.show ?? 0) + 0.22, (shot.show ?? 0) + 0.34, t)
+  const snapSettleGate = isSnapLockIn(shot?.transIn)
+    ? smoothstep((shot.show ?? 0) + 0.22, (shot.show ?? 0) + 0.36, t)
     : 1;
   const anticipation = smoothstep(fStart - 0.22, fStart + 0.04, t) * snapSettleGate;
   const inChar = isShutter
@@ -1270,11 +1346,13 @@ export const computeGlyphOpticalState = ({
     afterA = isShutter ? 0.64 : 0.68;
     pastA = isWorld && isShutter ? 0.285 : (isShutter ? 0.34 : 0.4);
   } else if (daylight) {
-    unsungA = (isShutter ? 0.48 : 0.46) + heroPoise + 0.05 * anticipation * (1 - sungDone);
-    afterA = isShutter ? 0.55 : 0.58;
+    const daySceneLift = (shot?.fusionScene === 'lumiere' || shot?.fusionScene === 'nebbia') ? 0.08 : 0;
+    unsungA = (isShutter ? 0.48 : 0.46) + heroPoise + daySceneLift + 0.05 * anticipation * (1 - sungDone);
+    afterA = Math.max(unsungA + 0.02, isShutter ? 0.55 : 0.58);
     pastA = isWorld && isShutter ? 0.198 : (isWorld ? 0.25 : isShutter ? 0.28 : 0.34);
   } else {
-    unsungA = (shot?.calm ? 0.48 : isShutter ? 0.5 : 0.49) + heroPoise + 0.05 * anticipation * (1 - sungDone);
+    const pinwheelLift = shot?.transIn === 'ascendFlowIn' ? 0.05 : 0;
+    unsungA = (shot?.calm ? 0.48 : isShutter ? 0.5 : 0.49) + heroPoise + pinwheelLift + 0.05 * anticipation * (1 - sungDone);
     afterA = shot?.calm ? 0.63 : isShutter ? 0.58 : 0.65;
     pastA = pastRecedeFloor ?? (isWorld && isShutter ? 0.215 : (isWorld ? 0.27 : isShutter ? 0.3 : 0.38));
   }
@@ -1340,7 +1418,7 @@ export const sampleGlyphPose = ({ shot, glyph, piece, wordMeta = null, daylight 
   const enterP = (t - glyph.enterAt) / enterDur;
   const revealP = (t - glyph.enterAt) / revealDur;
   if (revealP < 0) return { visible: false, x: glyph.x, y: glyph.y, sx: 1, sy: 1, rotation: glyph.rotation ?? 0, sharpAlpha: 0, stateAlpha: 0, activeFocus: 0, charFocus: 0, sungDone: 0, o };
-  const lockSnapKerning = shot.transIn === 'opticalSnapIn';
+  const lockSnapKerning = isSnapLockIn(shot.transIn);
   if (enterP < 1) {
     enterSpec.fn(clamp(enterP), g, o);
     if (lockSnapKerning) {
