@@ -4,7 +4,7 @@
 // Without AI or while waiting, the upgraded local mood + curator stands in immediately.
 
 import { clamp } from './motion.mjs';
-import { analyzeLyricCadence, localMood, resolveAudioBpm } from './mood.mjs';
+import { analyzeLyricCadence, analyzeRainAndComfort, localMood, resolveAudioBpm } from './mood.mjs';
 import { normalizeText } from './lyrics.mjs';
 import { curateSongLocal, deriveLegacyCuration, normalizeSceneAlias, sanitizeScenePair } from './curator.mjs';
 
@@ -100,9 +100,9 @@ const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首�
 
 【一、一首歌一灵魂：五大场景选角宪法（最重要！）】
 本引擎拥有 5 套鲜明的电影视觉体系，任何一首歌全曲只允许选 1 个主场景（primaryScene），或仅在主副歌/说唱段存在显著情绪反差时再配 1 个副高潮场景（contrastScene）——严禁一首歌混用 3 个及以上场景！
-五大场景气质：
-- nebbia（雾笺）：极悲/伤感/雨夜/雪夜/思念独白慢歌；玻璃雨丝、冷暖双街灯追词、原位哈气白雾、清润宋体。
-- lumiere（绘光）：空灵/温柔/治愈/梦幻抒情/剧场吟唱；体积丁达尔光束、十字星芒、剧场熄灯呼吸、高雅衬线体。
+五大场景气质（严格区分温馨慢歌与凄冷悲歌，慢歌 ≠ 雾笺，慢歌更 ≠ 下雨！）：
+- lumiere（绘光）：温馨/温柔/治愈/浪漫情歌/睡前晚安/慵懒微醺 R&B/平静怀旧慢歌/剧场吟唱；清澈丁达尔斜射光刃、十字星芒、剧场熄灯呼吸、高雅衬线体（凡基调温暖、柔和、治愈、浪漫或慵懒的慢歌，一律首选 lumiere！）。
+- nebbia（雾笺）：仅限真正凄冷悲伤/失恋心碎/孤寂寒夜/明确雨雪慢歌；冷暖街灯散景、原位哈气白雾、清润宋体（严禁把普通慢歌、温馨情歌或仅提到“玻璃/车窗/夜晚”但无雨无悲痛的歌曲归入 nebbia！）。
 - diorama（镜台）：宏大/史诗/山海/远行/阔步流行；2.5D 三层建筑透视门廊、Z 轴纵深穿廊、宽幕大字距仪式感。
 - hanabi（花火）：欢快/明朗/盛夏/青春/派对/热血高能；暖金晚霞辉光、35mm 胶片边轨、垂直旋升、副歌踩拍烟花。
 - metaphor（隐喻）：冷峻/暗黑摇滚/硬核说唱/工业电子/哲学解构；瑞士印刷巨字海报、费曼/星图精密草稿、无边玄墨浪潮、锐利黑体。
@@ -129,6 +129,7 @@ const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首�
 - warmth：0~1 光影色温（0 清冷，0.5 中性，1 暖阳灯火）。
 - palette：2~4 个 #rrggbb 电影莫兰迪色（明度清透 L 62%~88%，和谐邻近色 + 至多 1 点睛色；严禁廉价荧光霓虹与脏暗泥黄）。
 - weather：主氛围元素（none / dust / rain / snow / petals / fireflies / embers / stars）。
+  铁律："rain" 严格仅限歌词明确写到下雨（如雨夜/雨声/淋雨/rain）或极度凄冷心碎悲歌（valence <= 0.30）且主场景为 nebbia 时使用！普通慢歌、温馨情歌、慵懒 R&B、怀旧歌及一切 lumiere/diorama/hanabi/metaphor 场景严禁填 "rain"（请按意境选 dust / stars / fireflies / petals），summary 也严禁无故脑补套用“雨夜独白/雨夜车窗”模板！
 - motif：背景线描徽章风格（celestial / botanical / geometric / editorial；metaphor 仅用 editorial 或 geometric）。
 - sections：数组，对应用户给出的每个段落 P：
   {"p": 段落编号, "use": "primary"或"contrast", "energy": 0~1, "motion": "gentle"|"lyrical"|"dramatic"|"punchy", "scene": "center"|"stanza"|"vertical"|"hero"|"collage"|"whisper", "weather": 氛围元素或点睛元素(sparkler/fireworks), "burst": 0~1, "keyword": "该段原样出现的核心实词"}
@@ -260,24 +261,35 @@ export const validateDirection = (json, analysis) => {
   let primaryScene;
   let contrastScene;
 
+  const rainComfort = analyzeRainAndComfort({ analysis, summary, moodArc });
   if (rawPrimary) {
     const cadence = analyzeLyricCadence(analysis);
-    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth }, {
+    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth, motif, summary, moodArc }, {
       hasRap: cadence.hasRapBurst || cadence.rapParaShare >= 0.35,
       hasHighPeak: sections.some((s) => (s.energy ?? 0) >= 0.68),
+      analysis,
+      rainComfort,
     });
     primaryScene = pair.primaryScene;
     contrastScene = pair.contrastScene;
   } else {
     const derived = deriveLegacyCuration(
-      { summary, valence, energy, warmth, weather, motif, sections },
+      { summary, moodArc, valence, energy, warmth, weather, motif, sections },
       analysis,
     );
     primaryScene = derived.primaryScene;
     contrastScene = derived.contrastScene;
   }
 
-  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks on non-Hanabi scenes.
+  const allowRain = primaryScene === 'nebbia' && (
+    rainComfort.hasExplicitRain
+    || (valence <= 0.3 && warmth <= 0.38 && rainComfort.hasGriefSignal)
+  );
+  const safeSongWeather = weather === 'rain' && !allowRain
+    ? (warmth >= 0.54 ? 'fireflies' : (motif === 'celestial' ? 'stars' : 'dust'))
+    : weather;
+
+  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks/rain on incompatible scenes.
   for (const sec of sections) {
     if (!contrastScene) {
       delete sec.use;
@@ -289,7 +301,9 @@ export const validateDirection = (json, analysis) => {
     if (sec.weather === 'fireworks' && targetScene !== 'hanabi') {
       sec.weather = (valence < 0.45 && energy < 0.65) || targetScene === 'lumiere' || targetScene === 'nebbia'
         ? 'sparkler'
-        : (weather ?? 'dust');
+        : (safeSongWeather ?? 'dust');
+    } else if (sec.weather === 'rain' && (targetScene !== 'nebbia' || !allowRain)) {
+      sec.weather = targetScene === 'diorama' ? 'stars' : (safeSongWeather ?? 'dust');
     }
   }
 
@@ -304,7 +318,7 @@ export const validateDirection = (json, analysis) => {
     energy,
     warmth,
     palette: palette.length >= 2 ? palette : [],
-    weather,
+    weather: safeSongWeather,
     motif,
     sections,
   };

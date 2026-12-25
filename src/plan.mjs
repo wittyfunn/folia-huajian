@@ -15,6 +15,7 @@ import { MOVING_KINDS, pageStyleOf } from './layouts.mjs';
 import { sanitizePalette } from './color.mjs';
 import { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, pickFireworkSkyAnchor, planFusionTimeline } from './fusion.mjs';
 import { SCENE_PROFILES, curateFromDirection, normalizeCurationDepth, resolveParagraphScene } from './curator.mjs';
+import { analyzeRainAndComfort } from './mood.mjs';
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
 export const LINE_LEAD = 0.45;
@@ -169,7 +170,31 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
   const palette = direction.palette?.length >= 2
     ? sanitizePalette(direction.palette, mood, primaryGamut)
     : pickPalette(mood, curation.primaryScene);
-  const base = WEATHERS[direction.weather] ? direction.weather : 'dust';
+  const motif = direction.motif ?? null;
+  const rainComfort = analyzeRainAndComfort({
+    analysis,
+    song,
+    summary: direction.summary ?? '',
+    moodArc: direction.moodArc ?? '',
+  });
+  const anyRequestedRain = direction.weather === 'rain' || (direction.sections ?? []).some((s) => s.weather === 'rain');
+  const allowNebbiaRain = !rainComfort.hasWarmComfort && (
+    rainComfort.hasExplicitRain
+    || (
+      anyRequestedRain
+      && mood.valence <= 0.32
+      && mood.warmth <= 0.38
+      && mood.energy < 0.65
+      && rainComfort.hasGriefSignal
+    )
+  );
+  const dryNebbiaWeather = motif === 'celestial' || /星|月|夜空|star|moon/iu.test(`${direction.summary ?? ''} ${direction.moodArc ?? ''}`)
+    ? 'stars'
+    : 'dust';
+  const rawBase = WEATHERS[direction.weather] ? direction.weather : 'dust';
+  const base = rawBase === 'rain' && (curation.primaryScene !== 'nebbia' || !allowNebbiaRain)
+    ? (curation.primaryScene === 'diorama' ? 'stars' : (mood.warmth >= 0.56 && curation.primaryScene !== 'metaphor' ? 'fireflies' : dryNebbiaWeather))
+    : rawBase;
   const sections = new Map((direction.sections ?? []).map((section) => [section.p, section]));
 
   const paragraphs = [];
@@ -287,7 +312,6 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
   }
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
-  const motif = direction.motif ?? null;
   paragraphs.forEach((p, idx) => {
     const pPace = paceOf({ density: densityOf(analysis, p), bpm, calm });
     p.fusionScene = resolveParagraphScene(curation, { ...p, motif }, idx, paragraphs.length, {
@@ -307,7 +331,8 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
         : null;
       if (!p.accent) p.burst = 0;
     }
-    // 2. Metaphor bans fireworks, sparklers, petals & fireflies completely.
+    // 2. Metaphor bans fireworks, sparklers, petals, fireflies, rain & snow completely;
+    //    Non-nebbia scenes ban rain completely; Dry Nebbia (`!allowNebbiaRain`) purifies false rain & never coerces fireflies into rain!
     if (p.fusionScene === 'metaphor') {
       if (p.accent) {
         p.accent = null;
@@ -316,11 +341,17 @@ export const buildPlan = ({ analysis, direction, seed, segment, song, tempo = nu
       if (p.weather === 'petals' || p.weather === 'fireflies' || p.weather === 'rain' || p.weather === 'snow') {
         p.weather = p.energy >= 0.68 ? 'embers' : 'dust';
       }
-    } else if (profile.forbiddenWeathers.includes(p.weather)) {
+    } else if (p.fusionScene === 'nebbia') {
+      if (profile.forbiddenWeathers.includes(p.weather)) {
+        p.weather = base === 'snow' ? 'snow' : dryNebbiaWeather;
+      }
+      if (p.weather === 'rain' && !allowNebbiaRain) {
+        p.weather = dryNebbiaWeather;
+      }
+    } else if (profile.forbiddenWeathers.includes(p.weather) || p.weather === 'rain') {
       if (p.fusionScene === 'hanabi') p.weather = mood.warmth >= 0.5 ? 'fireflies' : 'dust';
       else if (p.fusionScene === 'diorama') p.weather = 'stars';
-      else if (p.fusionScene === 'nebbia') p.weather = base === 'snow' ? 'snow' : 'rain';
-      else p.weather = 'dust';
+      else p.weather = mood.warmth >= 0.58 ? 'fireflies' : 'dust';
     }
 
     if (p.accent === 'sparkler') {
@@ -436,20 +467,20 @@ const BACKGROUND = { column: 'mesh', ribbon: 'staff', tableau: 'squares', drop: 
 const GUIDES = { calm: ['underline'], lively: ['underline', 'frame', 'crosshair', 'diamondFrame', 'arches'] };
 /* Certified pure 5-Scene Fusion fallbacks (zero whipIn, zero panIn, zero wipeIn). */
 const OPENERS = {
-  gentle: ['beamSweepIn', 'rainWashIn'],
+  gentle: ['beamSweepIn', 'mistDissolveIn'],
   lyrical: ['lightsOutIn', 'beamSweepIn'],
   shutter: ['razorSnapIn', 'floodIn', 'shutterBlackoutIn'],
   silk: ['ascendFlowIn', 'corridorCraneIn', 'bloomBurstIn'],
 };
 const CUTS = {
-  gentle: ['beamSweepIn', 'rainWashIn'],
+  gentle: ['beamSweepIn', 'mistDissolveIn'],
   lyrical: ['beamSweepIn'],
   shutter: ['razorSnapIn'],
   silk: ['ascendFlowIn', 'corridorPushIn', 'beamSweepIn'],
 };
 const CALM_SHOTS = {
-  opener: ['warmBreathIn', 'rainWashIn', 'lightsOutIn'],
-  cut: ['rainWashIn', 'beamSweepIn'],
+  opener: ['warmBreathIn', 'mistDissolveIn', 'lightsOutIn'],
+  cut: ['mistDissolveIn', 'beamSweepIn'],
 };
 const PAGE_DECOR = { page: ['margin'], vertical: ['grid'], world: ['squares'] };
 
@@ -596,13 +627,18 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     paragraph.fastEngine = fastEngine;
     const fusionPool = FUSION_POOLS[fusionScene] ?? FUSION_POOLS.lumiere;
     const pools = poolsFor({ temperament, fastEngine, calm });
-    // Strictly seal each scene to its own certified 60fps transition whitelist (never mix global OPENERS/CUTS).
-    const openers = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
-      ? CALM_SHOTS.opener
-      : [...fusionPool.openers];
-    const cuts = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
-      ? CALM_SHOTS.cut
-      : [...fusionPool.cuts];
+    // Strictly seal each scene to its own certified 60fps transition whitelist; Dry Nebbia (`weather !== 'rain'`) uses pure bokeh `mistDissolveIn` without wet glass curtain.
+    const isDryNebbia = fusionScene === 'nebbia' && paragraph.weather !== 'rain';
+    const openers = isDryNebbia
+      ? ['warmBreathIn', 'mistDissolveIn']
+      : (calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+        ? CALM_SHOTS.opener
+        : [...fusionPool.openers]);
+    const cuts = isDryNebbia
+      ? ['mistDissolveIn']
+      : (calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+        ? CALM_SHOTS.cut
+        : [...fusionPool.cuts]);
     const common = {
       paragraph: paragraph.index,
       temperament,
@@ -812,7 +848,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
 // ---------------------------------------------------------------- paragraph transitions & single-origin t0 schedule
 
 const TRANSITIONS = {
-  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['rainWash', 0.9]],
+  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['mistDissolve', 0.9]],
   gentle: [['beamSweep', 1.8], ['warmBreath', 1.4]],
   lyrical: [['lightsOut', 1.8], ['beamSweep', 1.2]],
   shutter: [['inkFlood', 4.0], ['shutterBlackout', 1.8], ['razorSnap', 1.0]],
@@ -841,7 +877,10 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
     const old = before[before.length - 1];
     const next = after[0];
     const fusionScene = paragraphs[i].fusionScene;
-    const sceneTable = FUSION_POOLS[fusionScene]?.transitions ?? null;
+    const isDryNebbia = fusionScene === 'nebbia' && paragraphs[i].weather !== 'rain' && paragraphs[i - 1].weather !== 'rain';
+    const sceneTable = isDryNebbia
+      ? [['warmBreath', 3.0], ['mistDissolve', 1.0]]
+      : (FUSION_POOLS[fusionScene]?.transitions ?? null);
     const transKey = calm ? 'calm' : (paragraphs[i].fastEngine ?? paragraphs[i].temperament);
     const kind = paragraphs[i].climax && fusionScene === 'metaphor' && !calm && (next.start - old.sungEnd) < 0.28
       ? 'shutterBlackout'
@@ -891,9 +930,12 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
     } else if (kind === 'lightsOut') {
       next.transIn = vocalGap >= 0.22 ? 'lightsOutIn' : 'beamSweepIn';
     } else if (kind === 'warmBreath' || kind === 'breath') {
-      next.transIn = vocalGap >= 0.46 ? 'warmBreathIn' : 'rainWashIn';
-    } else if (kind === 'rainWash' || kind === 'mistDissolve') {
-      next.transIn = 'rainWashIn';
+      const tightNebbiaFallback = next.weather === 'rain' ? 'rainWashIn' : 'mistDissolveIn';
+      next.transIn = vocalGap >= 0.46 ? 'warmBreathIn' : tightNebbiaFallback;
+    } else if (kind === 'mistDissolve') {
+      next.transIn = 'mistDissolveIn';
+    } else if (kind === 'rainWash') {
+      next.transIn = next.weather === 'rain' ? 'rainWashIn' : 'mistDissolveIn';
     } else if (kind === 'beamSweep' || kind === 'focusPull') {
       next.transIn = 'beamSweepIn';
     } else {

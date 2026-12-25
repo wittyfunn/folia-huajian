@@ -525,22 +525,24 @@ export const mountStage = ({ folium, container, ctx, director }) => {
       const sceneScale = fusion === 'metaphor' ? 0.68 : 1;
       const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * sceneScale * Math.min(1.2, density + 0.1));
       const out = name && name !== 'none' ? { [name]: amount } : {};
-      // Nebbia rainy/snowy-night intimacy: layer window-rain (or snow) streaks & soft bokeh condensation motes.
+      // Nebbia intimacy: ONLY emit window-rain streaks when paragraph weather is genuinely `'rain'` (Dry Nebbia stays crystal-clear motes/stars + streetlamp Bokeh!).
       if (fusion === 'nebbia') {
-        if (name === 'snow' || plan.weather === 'snow') {
+        if (name === 'snow') {
           out.snow = Math.max(out.snow ?? 0, amount * 0.65);
-        } else if (name !== 'none') {
+        } else if (name === 'rain') {
           out.rain = Math.max(out.rain ?? 0, amount * 0.62);
         }
         out.dust = Math.max(out.dust ?? 0, amount * 0.55);
-      } else if (fusion === 'metaphor') {
-        delete out.petals;
-        delete out.fireflies;
+      } else {
         delete out.rain;
-        delete out.snow;
-      } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
-        out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
-        out.dust = Math.max(out.dust ?? 0, amount * 0.5);
+        if (fusion === 'metaphor') {
+          delete out.petals;
+          delete out.fireflies;
+          delete out.snow;
+        } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
+          out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
+          out.dust = Math.max(out.dust ?? 0, amount * 0.5);
+        }
       }
       return out;
     };

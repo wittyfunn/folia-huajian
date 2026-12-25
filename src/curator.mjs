@@ -4,7 +4,7 @@
 // local & legacy v1/v2 curation, and defining differentiated 5-scene signature profiles.
 
 import { clamp } from './motion.mjs';
-import { analyzeLyricCadence, resolveAudioBpm, scoreSceneLexicons } from './mood.mjs';
+import { analyzeLyricCadence, analyzeRainAndComfort, resolveAudioBpm, scoreSceneLexicons } from './mood.mjs';
 
 export const FUSION_SCENES = ['hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'];
 export const FUSION_SCENE_NAMES = {
@@ -104,6 +104,7 @@ const PURE_REASONS = {
 export const sanitizeScenePair = (rawPrimary, rawContrast = null, mood = null, options = {}) => {
   const v = mood?.valence ?? 0.5;
   const e = mood?.energy ?? 0.5;
+  const w = mood?.warmth ?? 0.5;
   const calm = v < 0.45 && e < 0.65;
   const verySadQuiet = v < 0.4 && e < 0.56;
   const pureBright = v >= 0.72 && e >= 0.66 && !options.hasRap;
@@ -112,17 +113,39 @@ export const sanitizeScenePair = (rawPrimary, rawContrast = null, mood = null, o
   let contrast = normalizeSceneAlias(rawContrast);
 
   if (!primary) {
-    if (calm) primary = v < 0.36 ? 'nebbia' : 'lumiere';
+    if (calm) primary = v < 0.35 ? 'nebbia' : 'lumiere';
     else if (v >= 0.64 && e >= 0.62) primary = 'hanabi';
     else if (v <= 0.42 && e >= 0.64) primary = 'metaphor';
     else if (e >= 0.56) primary = 'diorama';
     else primary = 'lumiere';
   }
 
-  // Hard mood guardrails on primaryScene.
-  if (calm && primary === 'hanabi') primary = v < 0.36 ? 'nebbia' : 'lumiere';
-  if (verySadQuiet && (primary === 'metaphor' || primary === 'diorama')) primary = v < 0.36 ? 'nebbia' : 'lumiere';
-  if (pureBright && (primary === 'nebbia' || primary === 'metaphor')) primary = 'hanabi';
+  // Hard mood guardrails & runtime warm/cozy self-healing on `primaryScene` (skipped when user explicitly locks a single scene).
+  if (calm && primary === 'hanabi') primary = v < 0.35 ? 'nebbia' : 'lumiere';
+  if (!options.explicitLock) {
+    if (verySadQuiet && (primary === 'metaphor' || primary === 'diorama')) primary = v < 0.35 ? 'nebbia' : 'lumiere';
+    if (pureBright && (primary === 'nebbia' || primary === 'metaphor')) primary = 'hanabi';
+
+    // Tier-1 Self-Healing: warm, cozy, romantic, healing or positive chill tracks (cached v1-v3 or fresh AI) must route to `lumiere` (or `diorama`), never sad `nebbia`!
+    if (primary === 'nebbia') {
+      const rc = options.rainComfort ?? analyzeRainAndComfort({
+        analysis: options.analysis ?? null,
+        song: options.song ?? null,
+        summary: mood?.summary ?? '',
+        moodArc: mood?.moodArc ?? '',
+      });
+      const positiveOrWarm = (v >= 0.45 && !(rc.hasExplicitRain && rc.hasGriefSignal))
+        || (v >= 0.4 && w >= 0.48 && !rc.hasExplicitRain && !rc.hasGriefSignal)
+        || rc.hasWarmComfort;
+      if (positiveOrWarm) {
+        const useDiorama = e >= 0.6 && v >= 0.46 && (contrast === 'metaphor' || mood?.motif === 'editorial' || mood?.motif === 'geometric');
+        primary = useDiorama ? 'diorama' : 'lumiere';
+        if (contrast === 'lumiere' && primary === 'lumiere') {
+          contrast = e >= 0.58 ? 'diorama' : null;
+        }
+      }
+    }
+  }
 
   if (options.curationDepth === 'pure' || !contrast || contrast === primary) {
     return { primaryScene: primary, contrastScene: null, goldPair: null };
@@ -220,7 +243,7 @@ export const SCENE_PROFILES = {
     emblemMotifs: ['celestial', 'botanical'],
     emblemAlphaMul: 0.92,
     allowedWeathers: ['dust', 'stars', 'petals', 'fireflies', 'snow', 'none'],
-    forbiddenWeathers: [],
+    forbiddenWeathers: ['rain', 'embers'],
     allowFireworks: false,
     inkFloodWeight: 0,
   },
@@ -244,7 +267,7 @@ export const SCENE_PROFILES = {
     emblemMotifs: ['editorial', 'geometric'],
     emblemAlphaMul: 1.08,
     allowedWeathers: ['embers', 'dust', 'none'],
-    forbiddenWeathers: ['petals', 'fireflies'],
+    forbiddenWeathers: ['petals', 'fireflies', 'rain', 'snow'],
     allowFireworks: false,
     inkFloodWeight: 3.2,
   },
@@ -268,7 +291,7 @@ export const SCENE_PROFILES = {
     emblemMotifs: ['geometric', 'celestial'],
     emblemAlphaMul: 1.0,
     allowedWeathers: ['stars', 'dust', 'embers', 'none'],
-    forbiddenWeathers: ['petals', 'fireflies'],
+    forbiddenWeathers: ['petals', 'fireflies', 'rain', 'snow'],
     allowFireworks: false,
     inkFloodWeight: 0,
   },
@@ -319,15 +342,15 @@ const rhythmAffinity = (scene, { bpmEff, density, rapParaShare, beatPunch, bassR
   const treble = trebleRatio ?? 0.28;
 
   if (scene === 'nebbia') {
-    let s = (bpm < 96 ? 0.62 : bpm < 108 ? 0.4 : 0.18) + (density < 3.1 ? 0.24 : 0.06) + (punch < 0.42 ? 0.14 : 0);
+    let s = (bpm < 96 ? 0.55 : bpm < 108 ? 0.36 : 0.16) + (density < 3.1 ? 0.22 : 0.06) + (punch < 0.42 ? 0.11 : 0);
     if (mode === 'minor') s += 0.1;
-    if (cjkPureShort && valence < 0.45) s += 0.1;
+    if (cjkPureShort && valence < 0.38) s += 0.1;
     return clamp(s);
   }
   if (scene === 'lumiere') {
-    let s = (bpm >= 62 && bpm <= 108 ? 0.58 : 0.28) + (density >= 1.7 && density <= 3.9 ? 0.24 : 0.08) + (punch < 0.52 ? 0.12 : 0);
-    if (treble > 0.26) s += 0.08;
-    if (cjkPureShort) s += 0.08;
+    let s = (bpm <= 108 ? 0.62 : 0.28) + (density <= 3.9 ? 0.24 : 0.08) + (punch < 0.52 ? 0.14 : 0);
+    if (treble > 0.25) s += 0.08;
+    if (cjkPureShort && valence >= 0.38) s += 0.08;
     return clamp(s);
   }
   if (scene === 'hanabi') {
@@ -457,7 +480,7 @@ export const curateSongLocal = (analysis, mood, audio = null, options = {}) => {
 
   const explicit = normalizeSceneAlias(options.fusionStyle);
   if (explicit) {
-    const locked = sanitizeScenePair(explicit, null, mood, { curationDepth: 'pure' });
+    const locked = sanitizeScenePair(explicit, null, mood, { curationDepth: 'pure', explicitLock: true });
     return {
       primaryScene: locked.primaryScene,
       contrastScene: null,
@@ -803,10 +826,19 @@ export const curateFromDirection = (direction, analysis, audio = null, options =
   if (direction.primaryScene) {
     const cadence = analysis ? analyzeLyricCadence(analysis) : null;
     const hasRap = Boolean(cadence?.hasRapBurst || (cadence?.rapParaShare ?? 0) >= 0.35);
+    const rainComfort = analyzeRainAndComfort({
+      analysis,
+      song: options.song ?? null,
+      summary: direction.summary ?? '',
+      moodArc: direction.moodArc ?? '',
+    });
     const pair = sanitizeScenePair(direction.primaryScene, direction.contrastScene, direction, {
       curationDepth: depth,
       hasRap,
       hasHighPeak: (direction.sections ?? []).some((s) => (s.energy ?? 0) >= 0.68),
+      analysis,
+      song: options.song ?? null,
+      rainComfort,
     });
     const hasExplicitContrastSections = (direction.sections ?? []).some((s) => s.use === 'contrast' || s.use === 'c');
     const contrastScene = pair.contrastScene;

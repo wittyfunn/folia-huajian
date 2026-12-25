@@ -2143,13 +2143,13 @@ export const createShots = (env) => {
     return dir * 0.15 * Math.sin(Math.PI * rawU);
   };
 
-  /* Nebbia 5A (`rainWash`) dual-layer 512x256 crystalline wet rain-streaked glass curtain sliding down at -8° + ambient rain breath. */
+  /* Nebbia 5A (`rainWash`) dual-layer 512x256 crystalline wet rain-streaked glass curtain sliding down at -8° + ambient rain breath (strictly authentic rainy Nebbia only; Dry Nebbia `mistDissolveOut` stays clean bokeh!). */
   const poseRainWash = (t) => {
     let activeWash = null;
     for (const s of live.values()) {
       const sh = s.shot;
       if (!sh || sh.fusionScene !== 'nebbia') continue;
-      if (sh.transOut === 'rainWashOut' || sh.transOut === 'mistDissolveOut') {
+      if (sh.transOut === 'rainWashOut' && sh.weather === 'rain') {
         const t0 = sh.outAt ?? sh.exitStart;
         if (t > t0 - 0.04 && t < t0 + 0.66) {
           activeWash = { t0, bounds: s.bounds };

@@ -3375,5 +3375,180 @@ check('anti-mediocrity SCENE_PROFILES & UI transparency: layout blacklists, cura
   assert.ok(shotsSrc.includes("if (s.shot.fusionScene !== 'metaphor') return null;"), 'shutterRail must be exclusive to metaphor');
   assert.ok(shotsSrc.includes('+ 132'), 'dioramaPortal must enforce >=132px horizontal text bbox safety exclusion');
 });
+
+check('v1.5.1 warm/slow rain discipline & runtime cache self-healing: cozy slow songs route to lumiere (0 rain/rainWash), dry nebbia stays rain-free, true rainy ballads keep full rainWash', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { EXTRA_SONGS } = await import('./fixtures.mjs');
+  const { localMood } = await import('../src/mood.mjs');
+  const { curateSongLocal } = await import('../src/curator.mjs');
+
+  const mkSlowLines = (texts, dur = 4.2, gap = 0.9, chorusFrom = 4) => texts.map((txt, i) => {
+    const start = 4 + i * (dur + gap) + (i === chorusFrom ? 1.8 : 0);
+    return {
+      fullText: txt,
+      startTime: start,
+      endTime: start + dur,
+      isChorus: i >= chorusFrom,
+      blockIndex: i < chorusFrom ? 0 : 1,
+      renderHints: { renderEndTime: start + dur + 0.4 },
+    };
+  });
+
+  // 1. Tier 1: Multilingual (ZH / EN / JA) cozy, romantic, healing & bedtime slow songs (even mentioning window / streetlamp / goodnight / miss you)
+  //    MUST route to `lumiere`, emit 0 `'rain'` paragraphs, and schedule 0 `rainWash` transitions!
+  const warmSlowCorpus = [
+    {
+      label: 'ZH cozy bedtime love song',
+      song: { title: '微风与晚安' },
+      bpm: 78,
+      lines: [
+        '街灯柔和照在安静的车窗边',
+        '热茶和毛衣把想念烘得很温暖',
+        '亲爱的晚安 躺进温柔怀里入睡',
+        '微风轻轻吹过透明心事与微笑',
+        '只要你开心 我会一直陪在你身边',
+        '拥抱这一刻心安 慢慢走向余生',
+      ],
+    },
+    {
+      label: 'EN cozy romantic R&B slow ballad',
+      song: { title: 'Cozy Goodnight' },
+      bpm: 82,
+      lines: [
+        'Sitting by the window in the midnight glow',
+        'Coffee on the table as the evening settles slow',
+        'Hold you in my arms darling stay with me tonight',
+        'Every tender whisper feels so warm and right',
+        'Sweetheart I love you more than yesterday',
+        'Goodnight my love let our worries float away',
+      ],
+    },
+    {
+      label: 'JA healing gentle slow ballad',
+      song: { title: 'おやすみのぬくもり' },
+      bpm: 76,
+      lines: [
+        '窓のそばで やさしい風に吹かれて',
+        'あたたかいぬくもり そっと抱きしめる',
+        'いつもそばにいて ほほえみをくれたね',
+        '静かな夜に 安心の灯りがともる',
+        '大好きだよ おやすみ愛しい人',
+        '木漏れ日のような夢で また会おう',
+      ],
+    },
+  ];
+
+  for (const sample of warmSlowCorpus) {
+    const an = analyzeLyrics(mkSlowLines(sample.lines));
+    const aud = { bpm: sample.bpm, confidence: 0.84, loudness: 0.36, beatPunch: 0.24, mode: 'major', modeConfidence: 0.55 };
+    const mood = localMood({ analysis: an, song: sample.song, theme: null, audio: aud });
+    const cur = curateSongLocal(an, mood, aud, { song: sample.song });
+    assert.equal(cur.primaryScene, 'lumiere', `[${sample.label}] expected lumiere, got ${cur.primaryScene} (v=${mood.valence}, w=${mood.warmth})`);
+    assert.notEqual(mood.weather, 'rain', `[${sample.label}] warm slow song falsely assigned rain weather`);
+
+    const dir = localDirection({ analysis: an, song: sample.song, theme: null, audio: aud });
+    const pl = buildPlan({ analysis: an, direction: dir, seed: 2026, segment: fallbackSegment, song: sample.song, tempo: aud });
+    assert.equal(pl.curation.primaryScene, 'lumiere', `[${sample.label}] plan primaryScene=${pl.curation.primaryScene}`);
+    assert.notEqual(pl.weather, 'rain', `[${sample.label}] plan.weather must not be rain`);
+    assert.ok(pl.paragraphs.every((p) => p.weather !== 'rain'), `[${sample.label}] leaked rain paragraph`);
+    assert.ok(pl.shots.every((s) => s.transIn !== 'rainWashIn' && s.transOut !== 'rainWashOut'), `[${sample.label}] leaked rainWash transition`);
+  }
+
+  // 2. Tier 2: Non-rain smoky / nostalgic / introspective slow ballad in `nebbia` (Dry Nebbia) -> 0 rain streaks & 0 `rainWash`!
+  const dryNostalgicAn = analyzeLyrics(mkSlowLines([
+    '旧街角的金箔招牌 在星光下慢慢褪色',
+    '烟雾酒吧的角落 萨克斯吹着沉默的往事',
+    '一步一步走过长阶 把旧时光装进口袋',
+    '回望那盏老街灯 在雾气里静默守候',
+    '岁月无声流转 终究学会平静告别从前',
+    '留下一口微苦余味 在夜色里独自清醒',
+  ]));
+  const dryCachedDir = {
+    v: 3,
+    src: 'ai',
+    summary: '烟雾酒吧与旧街星光下的怀旧独白',
+    primaryScene: 'nebbia',
+    contrastScene: null,
+    valence: 0.31,
+    energy: 0.38,
+    warmth: 0.3,
+    palette: ['#c7dbf6', '#f4e1c4'],
+    weather: 'rain', // Even if cached AI direction hallucinated `rain`, Dry Nebbia must purify it at runtime!
+    motif: 'celestial',
+    sections: [
+      { p: 0, energy: 0.32, motion: 'gentle', scene: 'stanza', weather: 'rain' },
+      { p: 1, energy: 0.42, motion: 'lyrical', scene: 'center', weather: 'rain' },
+    ],
+  };
+  const drySnapshotBefore = JSON.stringify(dryCachedDir);
+  const dryPlan = buildPlan({
+    analysis: dryNostalgicAn,
+    direction: dryCachedDir,
+    seed: 309,
+    segment: fallbackSegment,
+    song: { title: '旧街金箔' },
+  });
+  assert.equal(JSON.stringify(dryCachedDir), drySnapshotBefore, 'runtime self-healing must never mutate cached direction object');
+  assert.equal(dryPlan.curation.primaryScene, 'nebbia', 'nostalgic dry slow song keeps nebbia streetlamp bokeh atmosphere');
+  assert.notEqual(dryPlan.weather, 'rain', 'Dry Nebbia must purify top-level plan.weather away from rain');
+  assert.ok(dryPlan.paragraphs.every((p) => p.weather !== 'rain'), `Dry Nebbia leaked rain paragraphs: ${dryPlan.paragraphs.map((p) => p.weather)}`);
+  assert.ok(dryPlan.shots.every((s) => s.transIn !== 'rainWashIn' && s.transOut !== 'rainWashOut'), 'Dry Nebbia must use mistDissolve/warmBreath with 0 rainWash');
+  assert.ok(dryPlan.shots.some((s) => s.transIn === 'mistDissolveIn' || s.transIn === 'warmBreathIn'), 'Dry Nebbia should schedule mistDissolveIn/warmBreathIn');
+
+  // 3. Tier 3: Genuine rainy / heartbreak sad ballads (`SONGS.ballad` & `SONGS.cur_nebbia`) 100% preserve `nebbia` + `rain` + `rainWash`!
+  for (const rainyFixture of [SONGS.ballad, EXTRA_SONGS.cur_nebbia]) {
+    const rAn = analyzeLyrics(rainyFixture.lines);
+    const rDir = localDirection({ analysis: rAn, song: rainyFixture.song, theme: rainyFixture.theme });
+    const rPlan = buildPlan({ analysis: rAn, direction: rDir, seed: 515, segment: fallbackSegment, song: rainyFixture.song });
+    assert.equal(rPlan.curation.primaryScene, 'nebbia', `${rainyFixture.song.title} must stay in nebbia`);
+    assert.ok(rPlan.paragraphs.some((p) => p.weather === 'rain'), `${rainyFixture.song.title} lost authentic rain particles`);
+    assert.ok(rPlan.shots.some((s) => s.transIn === 'rainWashIn' || s.transOut === 'rainWashOut'), `${rainyFixture.song.title} lost authentic rainWash curtain`);
+  }
+
+  // 4. Runtime Self-Healing on already-cached false-rain `mod-data.json` patterns (warm `玻璃`/`微风香水` & `lumiere` section rain leak):
+  const cachedGlass = {
+    v: 3, src: 'ai', summary: '雨夜玻璃窗，把透明心事唱给入睡的你',
+    primaryScene: 'nebbia', contrastScene: null, valence: 0.58, energy: 0.38, warmth: 0.42, weather: 'rain', motif: 'botanical',
+    sections: [{ p: 0, energy: 0.35, scene: 'stanza', weather: 'rain' }, { p: 1, energy: 0.42, scene: 'center', weather: 'rain' }],
+  };
+  const cozyAn = analyzeLyrics(mkSlowLines(warmSlowCorpus[0].lines));
+  const healedGlassPlan = buildPlan({ analysis: cozyAn, direction: cachedGlass, seed: 77, segment: fallbackSegment, song: { title: '玻璃' } });
+  assert.equal(healedGlassPlan.curation.primaryScene, 'lumiere', 'cached v=0.58 warm ballad must self-heal from nebbia to lumiere');
+  assert.ok(healedGlassPlan.paragraphs.every((p) => p.weather !== 'rain'));
+  assert.ok(healedGlassPlan.shots.every((s) => s.transIn !== 'rainWashIn' && s.transOut !== 'rainWashOut'));
+
+  const cachedLumiereRainLeak = {
+    v: 3, src: 'ai', summary: '深夜吉他声里，把喜欢调成静音。',
+    primaryScene: 'lumiere', contrastScene: null, valence: 0.48, energy: 0.38, warmth: 0.55, weather: 'dust', motif: 'botanical',
+    sections: [{ p: 0, energy: 0.35, scene: 'stanza', weather: 'dust' }, { p: 1, energy: 0.42, scene: 'hero', weather: 'rain' }],
+  };
+  const healedLumierePlan = buildPlan({ analysis: cozyAn, direction: cachedLumiereRainLeak, seed: 88, segment: fallbackSegment, song: { title: '歡迎光臨' } });
+  assert.equal(healedLumierePlan.curation.primaryScene, 'lumiere');
+  assert.ok(healedLumierePlan.paragraphs.every((p) => p.weather !== 'rain'), 'lumiere must strictly block section-level rain leaks');
+
+  // Verify `stage.mjs` and `shots.mjs` source-level rain firewalls remain intact.
+  const stageSrc = fs.readFileSync(new URL('../src/stage.mjs', import.meta.url), 'utf8');
+  const shotsSrc = fs.readFileSync(new URL('../src/shots.mjs', import.meta.url), 'utf8');
+  assert.ok(stageSrc.includes("} else if (name === 'rain') {") && stageSrc.includes('delete out.rain;'), 'stage.mjs must gate out.rain strictly to nebbia + name === "rain"');
+  assert.ok(shotsSrc.includes("sh.transOut === 'rainWashOut' && sh.weather === 'rain'"), 'poseRainWash must fire strictly on rainy Nebbia rainWashOut');
+
+  // Replay live local `mod-data.json` (read-only) if present: 0 non-nebbia rain leaks across all user cached tracks!
+  const appData = process.env.APPDATA ?? '';
+  const modDataPath = appData ? path.join(appData, 'Folia', 'mods-data', 'huajian', 'mod-data.json') : '';
+  if (modDataPath && fs.existsSync(modDataPath)) {
+    const raw = JSON.parse(fs.readFileSync(modDataPath, 'utf8'));
+    for (const [k, rec] of Object.entries(raw)) {
+      if (!k.startsWith('dir:') || !rec?.d) continue;
+      const d = rec.d;
+      const pl = buildPlan({ analysis: cozyAn, direction: d, seed: 19, segment: fallbackSegment, song: { title: k } });
+      for (const p of pl.paragraphs) {
+        if (p.fusionScene !== 'nebbia') {
+          assert.notEqual(p.weather, 'rain', `live cached song ${k} leaked rain onto ${p.fusionScene}`);
+        }
+      }
+    }
+  }
+});
 await Promise.all(pending);
 console.log(`\n${passed} checks passed`);

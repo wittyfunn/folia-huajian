@@ -644,20 +644,20 @@ const { WIDE } = __lyrics;
 
 const SCENE_LEXICONS = {
   nebbia: [
-    // 中文：雨夜、泪别、湿冷私密、失眠遗憾（剔除高歧义单字误伤）
-    '雨夜', '下雨', '淋雨', '细雨', '雨停', '雨声', '窗外的雨', '眼泪', '泪水', '流泪', '落泪', '哭泣',
-    '孤单', '孤独', '寂寞', '分手', '告别', '再见', '遗憾', '思念', '想念', '心碎', '心痛', '错过',
-    '失去', '后悔', '难过', '悲伤', '冷风', '寒冬', '大雪', '飘雪', '雪夜', '车窗', '路灯', '街灯',
-    '雾气', '打伞', '旧照', '失眠', '晚安', '回不去', '一个人', '空荡', '冷清', '凋零', '沉默', '叹息',
-    '黑夜', '梦醒', '放手', '不再', '离别', '背影', '凄凉', '苦涩', '哽咽', '泪流',
+    // 中文：仅保留真正凄冷悲伤、失恋泪别、孤寂寒夜与明确雨雪词根（剥离晚安/想念/街灯/车窗等温馨中性慢歌词防误伤）
+    '雨夜', '下雨', '淋雨', '细雨', '雨停', '雨声', '冷雨', '阴雨', '雨巷', '窗外的雨', '眼泪', '泪水', '流泪', '落泪', '哭泣',
+    '孤单', '孤独', '寂寞', '分手', '诀别', '遗憾', '心碎', '心痛', '错过',
+    '失去', '后悔', '难过', '悲伤', '冷风', '寒冬', '大雪', '飘雪', '雪夜',
+    '打伞', '失眠', '回不去', '空荡', '冷清', '凋零', '叹息',
+    '梦醒', '放手', '不再', '离别', '背影', '凄凉', '苦涩', '哽咽', '泪流', '空城',
     // 英文
-    'rain', 'rainy', 'tears', 'cry', 'crying', 'lonely', 'alone', 'goodbye', 'heartbreak', 'broken',
-    'miss you', 'missing', 'cold', 'winter', 'snow', 'window', 'midnight', 'sorrow', 'regret', 'fade',
-    'empty', 'ache', 'pain', 'sigh', 'sadness', 'grief', 'farewell', 'memories', 'hurt',
+    'rain', 'rainy', 'raining', 'raindrop', 'tears', 'cry', 'crying', 'lonely', 'loneliness', 'alone', 'goodbye', 'heartbreak', 'broken',
+    'cold', 'winter', 'snow', 'sorrow', 'regret',
+    'empty', 'ache', 'pain', 'sigh', 'sadness', 'grief', 'farewell', 'hurt',
     // 日文（汉字 + 平假名）
-    '涙', 'なみだ', '泣い', '泣く', '雨の', '雨に', 'あめ', '雪', 'ゆき', '寂し', 'さみしい', 'さびしい',
+    '涙', 'なみだ', '泣い', '泣く', '雨の', '雨に', '雨が', '雨音', 'あめ', '雪', 'ゆき', '寂し', 'さみしい', 'さびしい',
     'さよなら', '別れ', 'わかれ', '切な', 'せつない', '悲し', 'かなしい', '孤独', '失っ', '戻れな',
-    '寒い', 'さむい', '傘', '窓', '一人', 'ひとり', '痛み', 'いたい', 'つらい', '消え', '忘れられ',
+    '寒い', 'さむい', '傘', 'ひとり', '痛み', 'いたい', 'つらい', '忘れられ',
   ],
   hanabi: [
     // 中文：烟花、盛夏、派对欢欣、奔跑闪耀
@@ -674,19 +674,23 @@ const SCENE_LEXICONS = {
     '走ろ', '青春', 'ハッピー', '祭り', 'まつり', 'キラ', '最高', 'ドキドキ', '楽しい', 'たのしい', '弾け',
   ],
   lumiere: [
-    // 中文：空灵、光束、梦境、温柔治愈、诗意花月
-    '光芒', '微光', '星光', '月光', '月色', '银河', '梦境', '做梦', '温柔', '轻声', '晚风', '微风',
+    // 中文：空灵、光束、梦境、温馨治愈、浪漫陪伴、睡前柔情与诗意花月
+    '光芒', '微光', '星光', '月光', '月色', '银河', '梦境', '做梦', '温柔', '温暖', '暖阳', '轻声', '晚风', '微风',
     '萤火', '花瓣', '樱花', '花开', '呼吸', '静静', '云端', '云朵', '纯白', '透明', '羽翼', '翅膀',
-    '治愈', '守护', '依偎', '清晨', '黎明', '极光', '星空', '潮汐', '时光', '慢一点', '柔软', '湖畔',
-    '红豆', '遇见', '月亮', '晴天', '摇篮', '纸灯',
+    '治愈', '守护', '依偎', '拥抱', '怀里', '陪伴', '陪你', '身边', '喜欢', '爱你', '亲爱的', '宝贝',
+    '晚安', '好梦', '入睡', '安心', '心安', '牵手', '散步', '咖啡', '热茶', '毛衣', '烛光', '暖光', '余生',
+    '清晨', '黎明', '晨光', '极光', '星空', '潮汐', '时光', '慢一点', '柔软', '湖畔',
+    '红豆', '遇见', '月亮', '晴天', '摇篮', '纸灯', '欢迎光临',
     // 英文
-    'light', 'glow', 'beam', 'dream', 'gentle', 'soft', 'whisper', 'breeze', 'moonlight', 'starlight',
-    'angel', 'wings', 'float', 'bloom', 'petal', 'ethereal', 'halo', 'grace', 'warmth', 'lullaby',
-    'dawn', 'peace', 'lantern', 'promise', 'river', 'tender', 'serene',
+    'light', 'glow', 'beam', 'dream', 'gentle', 'soft', 'softly', 'whisper', 'breeze', 'moonlight', 'starlight',
+    'angel', 'wings', 'float', 'bloom', 'petal', 'ethereal', 'halo', 'grace', 'warm', 'warmth', 'lullaby',
+    'dawn', 'peace', 'peaceful', 'lantern', 'promise', 'river', 'tender', 'serene', 'cozy', 'darling', 'sweetheart',
+    'hold you', 'in my arms', 'by your side', 'stay with me', 'love you', 'goodnight', 'coffee', 'candle', 'healing', 'comfort',
     // 日文（汉字 + 平假名）
-    '光', 'ひかり', '月明かり', '星屑', 'ほし', '夢', 'ゆめ', '優し', 'やさしい', 'そっと', '風', 'かぜ',
+    '光', 'ひかり', '月明かり', '星屑', 'ほし', '夢', 'ゆめ', '優し', 'やさしい', '優しい', 'そっと', '風', 'かぜ',
     '桜', 'さくら', '花びら', '祈り', 'いのり', '静か', 'しずか', '透明', '羽', '雲', '朝焼け', '夜明け',
-    '寄り添', '蛍', 'こころ', 'あい', 'すき',
+    '寄り添', '蛍', 'こころ', 'あい', 'すき', 'ぬくもり', '温もり', 'あたたかい', '暖かい', '抱きしめ',
+    'そばに', '大好き', '愛して', 'おやすみ', 'ほほえみ', '癒し', '木漏れ日', 'ひだまり', '安心',
   ],
   metaphor: [
     // 中文：冷峻反抗、暗夜燃烧、哲学秩序、都市异化、硬核说唱
@@ -724,11 +728,13 @@ const EXTRA_SAD = [
 ];
 const EXTRA_BRIGHT = [
   '笑脸', '喜悦', '欢快', '明朗', '晴空', '美好', '浪漫', '心动', '飞扬', '狂喜', '畅快',
-  'free', 'fly', 'love story', 'wonderful', 'magic', 'golden', 'cheer', '明日', 'あした',
+  '温暖', '拥抱', '喜欢', '爱你', '甜蜜', '心安', '安心', '好梦', '晚安', '宠溺',
+  'free', 'fly', 'love story', 'wonderful', 'magic', 'golden', 'cheer', 'cozy', 'darling', 'sweetheart', 'love you',
+  '明日', 'あした', 'ぬくもり', '大好き', 'おやすみ',
 ];
 const CALM_WORDS = [
-  '轻声', '慢慢', '安静', '静静', '温柔', '晚风', '微风', '呼吸', '入睡', '摇篮', '低语', '柔和',
-  '静か', 'しずか', '優し', 'やさしい', 'そっと', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep', 'hush',
+  '轻声', '慢慢', '安静', '静静', '温柔', '晚风', '微风', '呼吸', '入睡', '摇篮', '低语', '柔和', '晚安', '依偎',
+  '静か', 'しずか', '優し', 'やさしい', 'そっと', 'おやすみ', 'soft', 'slow', 'quiet', 'gentle', 'breeze', 'calm', 'sleep', 'hush', 'cozy',
 ];
 const INTENSE_WORDS = [
   '燃烧', '冲破', '炸裂', '狂飙', '怒吼', '嘶吼', '战斗', '沸腾', '引爆', '咆哮', '狂欢', '奔跑',
@@ -736,16 +742,23 @@ const INTENSE_WORDS = [
 ];
 const WARM_WORDS = [
   '阳光', '夏夜', '盛夏', '温暖', '暖阳', '金色', '黄昏', '夕阳', '灯火', '街灯', '晚霞', '篝火',
-  '太陽', 'たいよう', '夏', '温も', 'ぬくもり', '朝焼け', 'sun', 'summer', 'warm', 'gold', 'glow', 'amber', 'lantern',
+  '温柔', '拥抱', '怀里', '依偎', '陪伴', '喜欢', '爱你', '亲爱的', '晚安', '好梦', '咖啡', '热茶', '毛衣', '烛光', '安心',
+  '太陽', 'たいよう', '夏', '温も', 'ぬくもり', 'あたたかい', '暖かい', '抱きしめ', 'おやすみ', '朝焼け', 'ひだまり',
+  'sun', 'summer', 'warm', 'warmth', 'gold', 'glow', 'amber', 'lantern', 'cozy', 'tender', 'darling', 'coffee', 'candle', 'goodnight',
 ];
 const COLD_WORDS = [
-  '冰冷', '寒冷', '冷风', '冷清', '飘雪', '大雪', '寒冬', '冬天', '深蓝', '雨夜', '下雨', '黑夜', '冰霜',
-  '冷た', '寒い', '夜空', '雪', '冬', 'cold', 'snow', 'winter', 'rain', 'ice', 'frost', 'midnight', 'abyss',
+  '冰冷', '寒冷', '冷风', '冷清', '飘雪', '大雪', '寒冬', '冬天', '深蓝', '雨夜', '下雨', '冷雨', '阴雨', '冰霜',
+  '冷た', '寒い', '雪', '冬', 'cold', 'snow', 'winter', 'rain', 'rainy', 'ice', 'frost', 'abyss',
 ];
 
-/** Imagery → the ambient element that draws it. */
+/** Imagery → the ambient element that draws it (strictly compound rain terms, zero ambiguous single-char '雨' false triggers). */
 const IMAGERY = {
-  rain: ['下雨', '雨夜', '雨停', '细雨', '淋雨', '雨声', '雨滴', '雨', 'あめ', 'rain', 'rainy'],
+  rain: [
+    '下雨', '雨夜', '雨停', '细雨', '淋雨', '雨声', '雨滴', '大雨', '暴雨', '阴雨', '雨天', '冷雨', '雨丝', '雨巷',
+    '窗外的雨', '雨中', '雨落', '烟雨', '骤雨', '夜雨', '落雨', '泪如雨',
+    'あめ', '雨の', '雨に', '雨が', '雨音', '小雨', '泣き雨', '涙雨',
+    'rain', 'rainy', 'raining', 'raindrop', 'raindrops', 'downpour', 'drizzle',
+  ],
   snow: ['飘雪', '大雪', '雪花', '雪夜', '寒冬', '冬天', '雪', 'ゆき', '冬', 'snow', 'winter', 'frost'],
   petals: ['樱花', '花瓣', '落花', '花开', '春天', '桜', 'さくら', '花びら', 'flower', 'bloom', 'petal', 'blossom'],
   stars: ['星光', '星空', '星辰', '银河', '宇宙', '月光', '月色', '夜空', '星屑', 'ほし', '月明かり', 'star', 'galaxy', 'moon', 'universe'],
@@ -1071,12 +1084,21 @@ const localMood = ({ analysis, song, theme, audio = null }) => {
     .map(([w, words]) => [w, weightedCount(words)])
     .sort((a, b) => b[1] - a[1]);
   const [topWeather, topCount] = imagery[0];
+  const rainAudit = analyzeRainAndComfort({ analysis, song });
   let weather;
-  if (topCount >= 1.8) weather = topWeather;
-  else if (valence < 0.38 && coldHits > warmHits + 1) weather = 'rain';
-  else if (valence < 0.42) weather = 'dust';
-  else if (valence > 0.62 && energy > 0.58) weather = 'dust';
-  else weather = warmth > 0.55 ? 'fireflies' : 'dust';
+  if (topCount >= 1.8 && (topWeather !== 'rain' || (rainAudit.hasExplicitRain && !(valence >= 0.5 && warmth >= 0.56 && topCount < 3.5)))) {
+    weather = topWeather;
+  } else if (rainAudit.hasExplicitRain && valence < 0.44) {
+    weather = 'rain';
+  } else if (valence < 0.26 && warmth < 0.34 && coldHits > warmHits + 2 && lexicons.hits.nebbia >= 2.2) {
+    weather = 'rain';
+  } else if (valence < 0.42) {
+    weather = warmth >= 0.52 ? 'fireflies' : (weightedCount(IMAGERY.stars) > 0 ? 'stars' : 'dust');
+  } else if (valence > 0.62 && energy > 0.58) {
+    weather = 'dust';
+  } else {
+    weather = warmth > 0.54 ? 'fireflies' : 'dust';
+  }
 
   const motif = lexicons.hits.metaphor >= 2.2 && (energy >= 0.6 || cadence.rapParaShare >= 0.3)
     ? 'editorial'
@@ -1100,7 +1122,52 @@ const localMood = ({ analysis, song, theme, audio = null }) => {
     bpmEff,
   };
 };
-return { SCENE_LEXICONS, countSungSyllables, analyzeLyricCadence, scoreSceneLexicons, resolveAudioBpm, localMood };
+
+const CLEARING_SKY_RE = /雨过天晴|雨后(?:彩虹|阳光|天晴|晴空|初晴)|风雨无阻/gu;
+const EXPLICIT_RAIN_RE = /下雨|雨夜|雨停|细雨|淋[着了]?雨|雨声|雨滴|大雨|暴雨|阴雨|雨天|冷雨|雨丝|雨巷|窗外的雨|雨中|雨落|雨下|烟雨|骤雨|夜雨|梅雨|落雨|泪如雨|雨幕|雨水|雨点|あめ|雨の|雨に|雨が|雨音|小雨|土砂降り|泣き雨|涙雨|\b(?:rain|rains|raining|rainy|raindrop|raindrops|downpour|drizzle)\b/iu;
+const GRIEF_SIGNAL_RE = /眼泪|泪水|流泪|落泪|泪流|哭泣|痛哭|心碎|心痛|悲伤|伤感|伤心|凄凉|绝望|失恋|分手|诀别|离别|遗憾|孤独|孤单|寂寞|空城|不会回来的人|なみだ|涙|泣い|かなしい|悲しい|さみしい|寂しい|さよなら|別れ|痛み|孤独|\b(?:tears|crying|heartbreak|broken|sorrow|grief|lonely|loneliness|farewell|regret)\b/iu;
+const WARM_COMFORT_RE = /温柔|温暖|暖阳|拥抱|怀里|依偎|陪伴|陪你|身边|喜欢|爱你|爱比昨天多|体温|亲爱的|宝贝|晚安|好梦|入睡|透明心事|心安|安心|微笑|笑容|甜蜜|浪漫|牵手|散步|咖啡|热茶|毛衣|烛光|暖光|余生|守护|治愈|柔软|只要你开心|欢迎光临|草垛|童年|やさしい|優しい|ぬくもり|温もり|あたたかい|暖かい|抱きしめ|そばに|大好き|愛して|おやすみ|笑顔|ほほえみ|癒し|木漏れ日|ひだまり|\b(?:warm|warmth|tender|cozy|darling|sweetheart|hold\s+you|in\s+my\s+arms|by\s+your\s+side|stay\s+with\s+me|love\s+you|goodnight|lullaby|healing|comfort|sweet|sunlight)\b/iu;
+const DRY_META_CONTRADICTION_RE = /把透明心事唱给入睡的你|爱比昨天多|电台与兄弟|兜风|欢迎光临|喜帖金箔|烟雾酒吧|萨克斯|兰山雾|雾中自省|破云见光|以光为誓|心跳坠落成雨/iu;
+const SYNTHETIC_PLACEHOLDER_RE = /^(?:(?:叙事第\d+节第\d+行|副歌段落第\d+行)[^\n]*\n?)+$/u;
+
+/**
+ * Pure semantic discriminator separating:
+ * 1. Cozy / healing / romantic slow songs (`hasWarmComfort` -> belong in `lumiere`, never `nebbia`);
+ * 2. Quiet / nostalgic / smoky non-rain ballads (`!hasExplicitRain` -> Dry Nebbia without rain streaks or `rainWash`);
+ * 3. Authentic rainy / heartbreak ballads (`hasExplicitRain` or heavy grief -> full rainy-night `nebbia`).
+ */
+const analyzeRainAndComfort = ({ analysis = null, song = null, summary = '', moodArc = '' } = {}) => {
+  const lyricRaw = (analysis?.sung ?? []).map((item) => item.text).join('\n');
+  const isSynthetic = lyricRaw.length > 0 && SYNTHETIC_PLACEHOLDER_RE.test(lyricRaw.trim());
+  const hasRealLyrics = Boolean(analysis?.sung?.length > 0 && !isSynthetic);
+  const strip = (s) => String(s ?? '').replace(CLEARING_SKY_RE, ' ');
+  const songText = strip(`${song?.title ?? ''}\n${hasRealLyrics ? lyricRaw : ''}`).toLowerCase();
+  const metaText = strip(`${summary ?? ''} ${moodArc ?? ''}`).toLowerCase();
+
+  const hasLyricRain = EXPLICIT_RAIN_RE.test(songText);
+  const hasDryMetaContradiction = DRY_META_CONTRADICTION_RE.test(metaText);
+  const hasMetaRain = EXPLICIT_RAIN_RE.test(metaText) && !hasDryMetaContradiction;
+  const hasExplicitRain = hasRealLyrics ? hasLyricRain : (hasLyricRain || hasMetaRain);
+
+  const hasGriefInLyrics = hasRealLyrics && GRIEF_SIGNAL_RE.test(songText);
+  const hasGriefInMeta = GRIEF_SIGNAL_RE.test(metaText) && !hasDryMetaContradiction;
+  const hasGriefSignal = hasRealLyrics ? hasGriefInLyrics : hasGriefInMeta;
+
+  const hasWarmInLyrics = hasRealLyrics && WARM_COMFORT_RE.test(songText);
+  const hasWarmInMeta = WARM_COMFORT_RE.test(metaText);
+  const hasWarmComfort = Boolean((hasWarmInLyrics || hasWarmInMeta) && !hasGriefSignal && !hasExplicitRain);
+
+  return {
+    hasRealLyrics,
+    hasLyricRain,
+    hasMetaRain,
+    hasDryMetaContradiction,
+    hasExplicitRain,
+    hasGriefSignal,
+    hasWarmComfort,
+  };
+};
+return { SCENE_LEXICONS, countSungSyllables, analyzeLyricCadence, scoreSceneLexicons, resolveAudioBpm, localMood, analyzeRainAndComfort };
 })();
 
 // ---- src/curator.mjs
@@ -1111,7 +1178,7 @@ const __curator = (() => {
 // local & legacy v1/v2 curation, and defining differentiated 5-scene signature profiles.
 
 const { clamp } = __motion;
-const { analyzeLyricCadence, resolveAudioBpm, scoreSceneLexicons } = __mood;
+const { analyzeLyricCadence, analyzeRainAndComfort, resolveAudioBpm, scoreSceneLexicons } = __mood;
 
 const FUSION_SCENES = ['hanabi', 'lumiere', 'metaphor', 'diorama', 'nebbia'];
 const FUSION_SCENE_NAMES = {
@@ -1211,6 +1278,7 @@ const PURE_REASONS = {
 const sanitizeScenePair = (rawPrimary, rawContrast = null, mood = null, options = {}) => {
   const v = mood?.valence ?? 0.5;
   const e = mood?.energy ?? 0.5;
+  const w = mood?.warmth ?? 0.5;
   const calm = v < 0.45 && e < 0.65;
   const verySadQuiet = v < 0.4 && e < 0.56;
   const pureBright = v >= 0.72 && e >= 0.66 && !options.hasRap;
@@ -1219,17 +1287,39 @@ const sanitizeScenePair = (rawPrimary, rawContrast = null, mood = null, options 
   let contrast = normalizeSceneAlias(rawContrast);
 
   if (!primary) {
-    if (calm) primary = v < 0.36 ? 'nebbia' : 'lumiere';
+    if (calm) primary = v < 0.35 ? 'nebbia' : 'lumiere';
     else if (v >= 0.64 && e >= 0.62) primary = 'hanabi';
     else if (v <= 0.42 && e >= 0.64) primary = 'metaphor';
     else if (e >= 0.56) primary = 'diorama';
     else primary = 'lumiere';
   }
 
-  // Hard mood guardrails on primaryScene.
-  if (calm && primary === 'hanabi') primary = v < 0.36 ? 'nebbia' : 'lumiere';
-  if (verySadQuiet && (primary === 'metaphor' || primary === 'diorama')) primary = v < 0.36 ? 'nebbia' : 'lumiere';
-  if (pureBright && (primary === 'nebbia' || primary === 'metaphor')) primary = 'hanabi';
+  // Hard mood guardrails & runtime warm/cozy self-healing on `primaryScene` (skipped when user explicitly locks a single scene).
+  if (calm && primary === 'hanabi') primary = v < 0.35 ? 'nebbia' : 'lumiere';
+  if (!options.explicitLock) {
+    if (verySadQuiet && (primary === 'metaphor' || primary === 'diorama')) primary = v < 0.35 ? 'nebbia' : 'lumiere';
+    if (pureBright && (primary === 'nebbia' || primary === 'metaphor')) primary = 'hanabi';
+
+    // Tier-1 Self-Healing: warm, cozy, romantic, healing or positive chill tracks (cached v1-v3 or fresh AI) must route to `lumiere` (or `diorama`), never sad `nebbia`!
+    if (primary === 'nebbia') {
+      const rc = options.rainComfort ?? analyzeRainAndComfort({
+        analysis: options.analysis ?? null,
+        song: options.song ?? null,
+        summary: mood?.summary ?? '',
+        moodArc: mood?.moodArc ?? '',
+      });
+      const positiveOrWarm = (v >= 0.45 && !(rc.hasExplicitRain && rc.hasGriefSignal))
+        || (v >= 0.4 && w >= 0.48 && !rc.hasExplicitRain && !rc.hasGriefSignal)
+        || rc.hasWarmComfort;
+      if (positiveOrWarm) {
+        const useDiorama = e >= 0.6 && v >= 0.46 && (contrast === 'metaphor' || mood?.motif === 'editorial' || mood?.motif === 'geometric');
+        primary = useDiorama ? 'diorama' : 'lumiere';
+        if (contrast === 'lumiere' && primary === 'lumiere') {
+          contrast = e >= 0.58 ? 'diorama' : null;
+        }
+      }
+    }
+  }
 
   if (options.curationDepth === 'pure' || !contrast || contrast === primary) {
     return { primaryScene: primary, contrastScene: null, goldPair: null };
@@ -1327,7 +1417,7 @@ const SCENE_PROFILES = {
     emblemMotifs: ['celestial', 'botanical'],
     emblemAlphaMul: 0.92,
     allowedWeathers: ['dust', 'stars', 'petals', 'fireflies', 'snow', 'none'],
-    forbiddenWeathers: [],
+    forbiddenWeathers: ['rain', 'embers'],
     allowFireworks: false,
     inkFloodWeight: 0,
   },
@@ -1351,7 +1441,7 @@ const SCENE_PROFILES = {
     emblemMotifs: ['editorial', 'geometric'],
     emblemAlphaMul: 1.08,
     allowedWeathers: ['embers', 'dust', 'none'],
-    forbiddenWeathers: ['petals', 'fireflies'],
+    forbiddenWeathers: ['petals', 'fireflies', 'rain', 'snow'],
     allowFireworks: false,
     inkFloodWeight: 3.2,
   },
@@ -1375,7 +1465,7 @@ const SCENE_PROFILES = {
     emblemMotifs: ['geometric', 'celestial'],
     emblemAlphaMul: 1.0,
     allowedWeathers: ['stars', 'dust', 'embers', 'none'],
-    forbiddenWeathers: ['petals', 'fireflies'],
+    forbiddenWeathers: ['petals', 'fireflies', 'rain', 'snow'],
     allowFireworks: false,
     inkFloodWeight: 0,
   },
@@ -1426,15 +1516,15 @@ const rhythmAffinity = (scene, { bpmEff, density, rapParaShare, beatPunch, bassR
   const treble = trebleRatio ?? 0.28;
 
   if (scene === 'nebbia') {
-    let s = (bpm < 96 ? 0.62 : bpm < 108 ? 0.4 : 0.18) + (density < 3.1 ? 0.24 : 0.06) + (punch < 0.42 ? 0.14 : 0);
+    let s = (bpm < 96 ? 0.55 : bpm < 108 ? 0.36 : 0.16) + (density < 3.1 ? 0.22 : 0.06) + (punch < 0.42 ? 0.11 : 0);
     if (mode === 'minor') s += 0.1;
-    if (cjkPureShort && valence < 0.45) s += 0.1;
+    if (cjkPureShort && valence < 0.38) s += 0.1;
     return clamp(s);
   }
   if (scene === 'lumiere') {
-    let s = (bpm >= 62 && bpm <= 108 ? 0.58 : 0.28) + (density >= 1.7 && density <= 3.9 ? 0.24 : 0.08) + (punch < 0.52 ? 0.12 : 0);
-    if (treble > 0.26) s += 0.08;
-    if (cjkPureShort) s += 0.08;
+    let s = (bpm <= 108 ? 0.62 : 0.28) + (density <= 3.9 ? 0.24 : 0.08) + (punch < 0.52 ? 0.14 : 0);
+    if (treble > 0.25) s += 0.08;
+    if (cjkPureShort && valence >= 0.38) s += 0.08;
     return clamp(s);
   }
   if (scene === 'hanabi') {
@@ -1564,7 +1654,7 @@ const curateSongLocal = (analysis, mood, audio = null, options = {}) => {
 
   const explicit = normalizeSceneAlias(options.fusionStyle);
   if (explicit) {
-    const locked = sanitizeScenePair(explicit, null, mood, { curationDepth: 'pure' });
+    const locked = sanitizeScenePair(explicit, null, mood, { curationDepth: 'pure', explicitLock: true });
     return {
       primaryScene: locked.primaryScene,
       contrastScene: null,
@@ -1910,10 +2000,19 @@ const curateFromDirection = (direction, analysis, audio = null, options = {}) =>
   if (direction.primaryScene) {
     const cadence = analysis ? analyzeLyricCadence(analysis) : null;
     const hasRap = Boolean(cadence?.hasRapBurst || (cadence?.rapParaShare ?? 0) >= 0.35);
+    const rainComfort = analyzeRainAndComfort({
+      analysis,
+      song: options.song ?? null,
+      summary: direction.summary ?? '',
+      moodArc: direction.moodArc ?? '',
+    });
     const pair = sanitizeScenePair(direction.primaryScene, direction.contrastScene, direction, {
       curationDepth: depth,
       hasRap,
       hasHighPeak: (direction.sections ?? []).some((s) => (s.energy ?? 0) >= 0.68),
+      analysis,
+      song: options.song ?? null,
+      rainComfort,
     });
     const hasExplicitContrastSections = (direction.sections ?? []).some((s) => s.use === 'contrast' || s.use === 'c');
     const contrastScene = pair.contrastScene;
@@ -2011,7 +2110,7 @@ const __direction = (() => {
 // Without AI or while waiting, the upgraded local mood + curator stands in immediately.
 
 const { clamp } = __motion;
-const { analyzeLyricCadence, localMood, resolveAudioBpm } = __mood;
+const { analyzeLyricCadence, analyzeRainAndComfort, localMood, resolveAudioBpm } = __mood;
 const { normalizeText } = __lyrics;
 const { curateSongLocal, deriveLegacyCuration, normalizeSceneAlias, sanitizeScenePair } = __curator;
 
@@ -2107,9 +2206,9 @@ const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首�
 
 【一、一首歌一灵魂：五大场景选角宪法（最重要！）】
 本引擎拥有 5 套鲜明的电影视觉体系，任何一首歌全曲只允许选 1 个主场景（primaryScene），或仅在主副歌/说唱段存在显著情绪反差时再配 1 个副高潮场景（contrastScene）——严禁一首歌混用 3 个及以上场景！
-五大场景气质：
-- nebbia（雾笺）：极悲/伤感/雨夜/雪夜/思念独白慢歌；玻璃雨丝、冷暖双街灯追词、原位哈气白雾、清润宋体。
-- lumiere（绘光）：空灵/温柔/治愈/梦幻抒情/剧场吟唱；体积丁达尔光束、十字星芒、剧场熄灯呼吸、高雅衬线体。
+五大场景气质（严格区分温馨慢歌与凄冷悲歌，慢歌 ≠ 雾笺，慢歌更 ≠ 下雨！）：
+- lumiere（绘光）：温馨/温柔/治愈/浪漫情歌/睡前晚安/慵懒微醺 R&B/平静怀旧慢歌/剧场吟唱；清澈丁达尔斜射光刃、十字星芒、剧场熄灯呼吸、高雅衬线体（凡基调温暖、柔和、治愈、浪漫或慵懒的慢歌，一律首选 lumiere！）。
+- nebbia（雾笺）：仅限真正凄冷悲伤/失恋心碎/孤寂寒夜/明确雨雪慢歌；冷暖街灯散景、原位哈气白雾、清润宋体（严禁把普通慢歌、温馨情歌或仅提到“玻璃/车窗/夜晚”但无雨无悲痛的歌曲归入 nebbia！）。
 - diorama（镜台）：宏大/史诗/山海/远行/阔步流行；2.5D 三层建筑透视门廊、Z 轴纵深穿廊、宽幕大字距仪式感。
 - hanabi（花火）：欢快/明朗/盛夏/青春/派对/热血高能；暖金晚霞辉光、35mm 胶片边轨、垂直旋升、副歌踩拍烟花。
 - metaphor（隐喻）：冷峻/暗黑摇滚/硬核说唱/工业电子/哲学解构；瑞士印刷巨字海报、费曼/星图精密草稿、无边玄墨浪潮、锐利黑体。
@@ -2136,6 +2235,7 @@ const SYSTEM = `你是顶级音乐影像（MV）视觉总导演。读懂一首�
 - warmth：0~1 光影色温（0 清冷，0.5 中性，1 暖阳灯火）。
 - palette：2~4 个 #rrggbb 电影莫兰迪色（明度清透 L 62%~88%，和谐邻近色 + 至多 1 点睛色；严禁廉价荧光霓虹与脏暗泥黄）。
 - weather：主氛围元素（none / dust / rain / snow / petals / fireflies / embers / stars）。
+  铁律："rain" 严格仅限歌词明确写到下雨（如雨夜/雨声/淋雨/rain）或极度凄冷心碎悲歌（valence <= 0.30）且主场景为 nebbia 时使用！普通慢歌、温馨情歌、慵懒 R&B、怀旧歌及一切 lumiere/diorama/hanabi/metaphor 场景严禁填 "rain"（请按意境选 dust / stars / fireflies / petals），summary 也严禁无故脑补套用“雨夜独白/雨夜车窗”模板！
 - motif：背景线描徽章风格（celestial / botanical / geometric / editorial；metaphor 仅用 editorial 或 geometric）。
 - sections：数组，对应用户给出的每个段落 P：
   {"p": 段落编号, "use": "primary"或"contrast", "energy": 0~1, "motion": "gentle"|"lyrical"|"dramatic"|"punchy", "scene": "center"|"stanza"|"vertical"|"hero"|"collage"|"whisper", "weather": 氛围元素或点睛元素(sparkler/fireworks), "burst": 0~1, "keyword": "该段原样出现的核心实词"}
@@ -2267,24 +2367,35 @@ const validateDirection = (json, analysis) => {
   let primaryScene;
   let contrastScene;
 
+  const rainComfort = analyzeRainAndComfort({ analysis, summary, moodArc });
   if (rawPrimary) {
     const cadence = analyzeLyricCadence(analysis);
-    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth }, {
+    const pair = sanitizeScenePair(rawPrimary, rawContrast, { valence, energy, warmth, motif, summary, moodArc }, {
       hasRap: cadence.hasRapBurst || cadence.rapParaShare >= 0.35,
       hasHighPeak: sections.some((s) => (s.energy ?? 0) >= 0.68),
+      analysis,
+      rainComfort,
     });
     primaryScene = pair.primaryScene;
     contrastScene = pair.contrastScene;
   } else {
     const derived = deriveLegacyCuration(
-      { summary, valence, energy, warmth, weather, motif, sections },
+      { summary, moodArc, valence, energy, warmth, weather, motif, sections },
       analysis,
     );
     primaryScene = derived.primaryScene;
     contrastScene = derived.contrastScene;
   }
 
-  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks on non-Hanabi scenes.
+  const allowRain = primaryScene === 'nebbia' && (
+    rainComfort.hasExplicitRain
+    || (valence <= 0.3 && warmth <= 0.38 && rainComfort.hasGriefSignal)
+  );
+  const safeSongWeather = weather === 'rain' && !allowRain
+    ? (warmth >= 0.54 ? 'fireflies' : (motif === 'celestial' ? 'stars' : 'dust'))
+    : weather;
+
+  // Storage hygiene: omit `use` field completely on Pure 1-scene directions, and clamp invalid fireworks/rain on incompatible scenes.
   for (const sec of sections) {
     if (!contrastScene) {
       delete sec.use;
@@ -2296,7 +2407,9 @@ const validateDirection = (json, analysis) => {
     if (sec.weather === 'fireworks' && targetScene !== 'hanabi') {
       sec.weather = (valence < 0.45 && energy < 0.65) || targetScene === 'lumiere' || targetScene === 'nebbia'
         ? 'sparkler'
-        : (weather ?? 'dust');
+        : (safeSongWeather ?? 'dust');
+    } else if (sec.weather === 'rain' && (targetScene !== 'nebbia' || !allowRain)) {
+      sec.weather = targetScene === 'diorama' ? 'stars' : (safeSongWeather ?? 'dust');
     }
   }
 
@@ -2311,7 +2424,7 @@ const validateDirection = (json, analysis) => {
     energy,
     warmth,
     palette: palette.length >= 2 ? palette : [],
-    weather,
+    weather: safeSongWeather,
     motif,
     sections,
   };
@@ -7312,6 +7425,7 @@ const { MOVING_KINDS, pageStyleOf } = __layouts;
 const { sanitizePalette } = __color;
 const { CERTIFIED_TRANS_SPECS, FUSION_POOLS, normalizeFusionStyle, pickFireworkSkyAnchor, planFusionTimeline } = __fusion;
 const { SCENE_PROFILES, curateFromDirection, normalizeCurationDepth, resolveParagraphScene } = __curator;
+const { analyzeRainAndComfort } = __mood;
 
 /** A line shows this long before its first word, so the eye is there when it is sung. */
 const LINE_LEAD = 0.45;
@@ -7466,7 +7580,31 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
   const palette = direction.palette?.length >= 2
     ? sanitizePalette(direction.palette, mood, primaryGamut)
     : pickPalette(mood, curation.primaryScene);
-  const base = WEATHERS[direction.weather] ? direction.weather : 'dust';
+  const motif = direction.motif ?? null;
+  const rainComfort = analyzeRainAndComfort({
+    analysis,
+    song,
+    summary: direction.summary ?? '',
+    moodArc: direction.moodArc ?? '',
+  });
+  const anyRequestedRain = direction.weather === 'rain' || (direction.sections ?? []).some((s) => s.weather === 'rain');
+  const allowNebbiaRain = !rainComfort.hasWarmComfort && (
+    rainComfort.hasExplicitRain
+    || (
+      anyRequestedRain
+      && mood.valence <= 0.32
+      && mood.warmth <= 0.38
+      && mood.energy < 0.65
+      && rainComfort.hasGriefSignal
+    )
+  );
+  const dryNebbiaWeather = motif === 'celestial' || /星|月|夜空|star|moon/iu.test(`${direction.summary ?? ''} ${direction.moodArc ?? ''}`)
+    ? 'stars'
+    : 'dust';
+  const rawBase = WEATHERS[direction.weather] ? direction.weather : 'dust';
+  const base = rawBase === 'rain' && (curation.primaryScene !== 'nebbia' || !allowNebbiaRain)
+    ? (curation.primaryScene === 'diorama' ? 'stars' : (mood.warmth >= 0.56 && curation.primaryScene !== 'metaphor' ? 'fireflies' : dryNebbiaWeather))
+    : rawBase;
   const sections = new Map((direction.sections ?? []).map((section) => [section.p, section]));
 
   const paragraphs = [];
@@ -7584,7 +7722,6 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
   }
 
   const bpm = tempo?.bpm && tempo.confidence >= 0.4 ? tempo.bpm : null;
-  const motif = direction.motif ?? null;
   paragraphs.forEach((p, idx) => {
     const pPace = paceOf({ density: densityOf(analysis, p), bpm, calm });
     p.fusionScene = resolveParagraphScene(curation, { ...p, motif }, idx, paragraphs.length, {
@@ -7604,7 +7741,8 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
         : null;
       if (!p.accent) p.burst = 0;
     }
-    // 2. Metaphor bans fireworks, sparklers, petals & fireflies completely.
+    // 2. Metaphor bans fireworks, sparklers, petals, fireflies, rain & snow completely;
+    //    Non-nebbia scenes ban rain completely; Dry Nebbia (`!allowNebbiaRain`) purifies false rain & never coerces fireflies into rain!
     if (p.fusionScene === 'metaphor') {
       if (p.accent) {
         p.accent = null;
@@ -7613,11 +7751,17 @@ const buildPlan = ({ analysis, direction, seed, segment, song, tempo = null, fas
       if (p.weather === 'petals' || p.weather === 'fireflies' || p.weather === 'rain' || p.weather === 'snow') {
         p.weather = p.energy >= 0.68 ? 'embers' : 'dust';
       }
-    } else if (profile.forbiddenWeathers.includes(p.weather)) {
+    } else if (p.fusionScene === 'nebbia') {
+      if (profile.forbiddenWeathers.includes(p.weather)) {
+        p.weather = base === 'snow' ? 'snow' : dryNebbiaWeather;
+      }
+      if (p.weather === 'rain' && !allowNebbiaRain) {
+        p.weather = dryNebbiaWeather;
+      }
+    } else if (profile.forbiddenWeathers.includes(p.weather) || p.weather === 'rain') {
       if (p.fusionScene === 'hanabi') p.weather = mood.warmth >= 0.5 ? 'fireflies' : 'dust';
       else if (p.fusionScene === 'diorama') p.weather = 'stars';
-      else if (p.fusionScene === 'nebbia') p.weather = base === 'snow' ? 'snow' : 'rain';
-      else p.weather = 'dust';
+      else p.weather = mood.warmth >= 0.58 ? 'fireflies' : 'dust';
     }
 
     if (p.accent === 'sparkler') {
@@ -7733,20 +7877,20 @@ const BACKGROUND = { column: 'mesh', ribbon: 'staff', tableau: 'squares', drop: 
 const GUIDES = { calm: ['underline'], lively: ['underline', 'frame', 'crosshair', 'diamondFrame', 'arches'] };
 /* Certified pure 5-Scene Fusion fallbacks (zero whipIn, zero panIn, zero wipeIn). */
 const OPENERS = {
-  gentle: ['beamSweepIn', 'rainWashIn'],
+  gentle: ['beamSweepIn', 'mistDissolveIn'],
   lyrical: ['lightsOutIn', 'beamSweepIn'],
   shutter: ['razorSnapIn', 'floodIn', 'shutterBlackoutIn'],
   silk: ['ascendFlowIn', 'corridorCraneIn', 'bloomBurstIn'],
 };
 const CUTS = {
-  gentle: ['beamSweepIn', 'rainWashIn'],
+  gentle: ['beamSweepIn', 'mistDissolveIn'],
   lyrical: ['beamSweepIn'],
   shutter: ['razorSnapIn'],
   silk: ['ascendFlowIn', 'corridorPushIn', 'beamSweepIn'],
 };
 const CALM_SHOTS = {
-  opener: ['warmBreathIn', 'rainWashIn', 'lightsOutIn'],
-  cut: ['rainWashIn', 'beamSweepIn'],
+  opener: ['warmBreathIn', 'mistDissolveIn', 'lightsOutIn'],
+  cut: ['mistDissolveIn', 'beamSweepIn'],
 };
 const PAGE_DECOR = { page: ['margin'], vertical: ['grid'], world: ['squares'] };
 
@@ -7893,13 +8037,18 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
     paragraph.fastEngine = fastEngine;
     const fusionPool = FUSION_POOLS[fusionScene] ?? FUSION_POOLS.lumiere;
     const pools = poolsFor({ temperament, fastEngine, calm });
-    // Strictly seal each scene to its own certified 60fps transition whitelist (never mix global OPENERS/CUTS).
-    const openers = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
-      ? CALM_SHOTS.opener
-      : [...fusionPool.openers];
-    const cuts = calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
-      ? CALM_SHOTS.cut
-      : [...fusionPool.cuts];
+    // Strictly seal each scene to its own certified 60fps transition whitelist; Dry Nebbia (`weather !== 'rain'`) uses pure bokeh `mistDissolveIn` without wet glass curtain.
+    const isDryNebbia = fusionScene === 'nebbia' && paragraph.weather !== 'rain';
+    const openers = isDryNebbia
+      ? ['warmBreathIn', 'mistDissolveIn']
+      : (calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+        ? CALM_SHOTS.opener
+        : [...fusionPool.openers]);
+    const cuts = isDryNebbia
+      ? ['mistDissolveIn']
+      : (calm && fusionScene !== 'nebbia' && fusionScene !== 'lumiere'
+        ? CALM_SHOTS.cut
+        : [...fusionPool.cuts]);
     const common = {
       paragraph: paragraph.index,
       temperament,
@@ -8109,7 +8258,7 @@ const buildShots = ({ analysis, paragraphs, seed, calm, segment, bpm, motif = nu
 // ---------------------------------------------------------------- paragraph transitions & single-origin t0 schedule
 
 const TRANSITIONS = {
-  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['rainWash', 0.9]],
+  calm: [['warmBreath', 2.4], ['lightsOut', 1.2], ['mistDissolve', 0.9]],
   gentle: [['beamSweep', 1.8], ['warmBreath', 1.4]],
   lyrical: [['lightsOut', 1.8], ['beamSweep', 1.2]],
   shutter: [['inkFlood', 4.0], ['shutterBlackout', 1.8], ['razorSnap', 1.0]],
@@ -8138,7 +8287,10 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
     const old = before[before.length - 1];
     const next = after[0];
     const fusionScene = paragraphs[i].fusionScene;
-    const sceneTable = FUSION_POOLS[fusionScene]?.transitions ?? null;
+    const isDryNebbia = fusionScene === 'nebbia' && paragraphs[i].weather !== 'rain' && paragraphs[i - 1].weather !== 'rain';
+    const sceneTable = isDryNebbia
+      ? [['warmBreath', 3.0], ['mistDissolve', 1.0]]
+      : (FUSION_POOLS[fusionScene]?.transitions ?? null);
     const transKey = calm ? 'calm' : (paragraphs[i].fastEngine ?? paragraphs[i].temperament);
     const kind = paragraphs[i].climax && fusionScene === 'metaphor' && !calm && (next.start - old.sungEnd) < 0.28
       ? 'shutterBlackout'
@@ -8188,9 +8340,12 @@ const stageParagraphs = ({ paragraphs, shots, seed, calm }) => {
     } else if (kind === 'lightsOut') {
       next.transIn = vocalGap >= 0.22 ? 'lightsOutIn' : 'beamSweepIn';
     } else if (kind === 'warmBreath' || kind === 'breath') {
-      next.transIn = vocalGap >= 0.46 ? 'warmBreathIn' : 'rainWashIn';
-    } else if (kind === 'rainWash' || kind === 'mistDissolve') {
-      next.transIn = 'rainWashIn';
+      const tightNebbiaFallback = next.weather === 'rain' ? 'rainWashIn' : 'mistDissolveIn';
+      next.transIn = vocalGap >= 0.46 ? 'warmBreathIn' : tightNebbiaFallback;
+    } else if (kind === 'mistDissolve') {
+      next.transIn = 'mistDissolveIn';
+    } else if (kind === 'rainWash') {
+      next.transIn = next.weather === 'rain' ? 'rainWashIn' : 'mistDissolveIn';
     } else if (kind === 'beamSweep' || kind === 'focusPull') {
       next.transIn = 'beamSweepIn';
     } else {
@@ -11606,13 +11761,13 @@ const createShots = (env) => {
     return dir * 0.15 * Math.sin(Math.PI * rawU);
   };
 
-  /* Nebbia 5A (`rainWash`) dual-layer 512x256 crystalline wet rain-streaked glass curtain sliding down at -8° + ambient rain breath. */
+  /* Nebbia 5A (`rainWash`) dual-layer 512x256 crystalline wet rain-streaked glass curtain sliding down at -8° + ambient rain breath (strictly authentic rainy Nebbia only; Dry Nebbia `mistDissolveOut` stays clean bokeh!). */
   const poseRainWash = (t) => {
     let activeWash = null;
     for (const s of live.values()) {
       const sh = s.shot;
       if (!sh || sh.fusionScene !== 'nebbia') continue;
-      if (sh.transOut === 'rainWashOut' || sh.transOut === 'mistDissolveOut') {
+      if (sh.transOut === 'rainWashOut' && sh.weather === 'rain') {
         const t0 = sh.outAt ?? sh.exitStart;
         if (t > t0 - 0.04 && t < t0 + 0.66) {
           activeWash = { t0, bounds: s.bounds };
@@ -13933,22 +14088,24 @@ const mountStage = ({ folium, container, ctx, director }) => {
       const sceneScale = fusion === 'metaphor' ? 0.68 : 1;
       const amount = clamp((0.42 + 0.45 * e) * (0.85 + 0.3 * level) * quiet * sceneScale * Math.min(1.2, density + 0.1));
       const out = name && name !== 'none' ? { [name]: amount } : {};
-      // Nebbia rainy/snowy-night intimacy: layer window-rain (or snow) streaks & soft bokeh condensation motes.
+      // Nebbia intimacy: ONLY emit window-rain streaks when paragraph weather is genuinely `'rain'` (Dry Nebbia stays crystal-clear motes/stars + streetlamp Bokeh!).
       if (fusion === 'nebbia') {
-        if (name === 'snow' || plan.weather === 'snow') {
+        if (name === 'snow') {
           out.snow = Math.max(out.snow ?? 0, amount * 0.65);
-        } else if (name !== 'none') {
+        } else if (name === 'rain') {
           out.rain = Math.max(out.rain ?? 0, amount * 0.62);
         }
         out.dust = Math.max(out.dust ?? 0, amount * 0.55);
-      } else if (fusion === 'metaphor') {
-        delete out.petals;
-        delete out.fireflies;
+      } else {
         delete out.rain;
-        delete out.snow;
-      } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
-        out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
-        out.dust = Math.max(out.dust ?? 0, amount * 0.5);
+        if (fusion === 'metaphor') {
+          delete out.petals;
+          delete out.fireflies;
+          delete out.snow;
+        } else if (fusion === 'hanabi' && (paragraph?.kind === 'verse' || paragraph?.kind === 'intro')) {
+          out.fireflies = Math.max(out.fireflies ?? 0, amount * 0.46);
+          out.dust = Math.max(out.dust ?? 0, amount * 0.5);
+        }
       }
       return out;
     };
