@@ -1,4 +1,4 @@
-// 花笺 1.3.0 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 import * as PIXI from './vendor/pixi.min.mjs';
 

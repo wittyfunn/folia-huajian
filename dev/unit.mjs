@@ -606,7 +606,7 @@ check('folium 2.2 & folia 0.8.4: manifest upgraded to folium 2 without <0.8.0 ex
   const fs = await import('node:fs');
   const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
   assert.equal(manifest.folium, 2);
-  assert.equal(manifest.version, '1.3.0');
+  assert.equal(manifest.version, '2.0.0');
   assert.ok(!manifest.folia.includes('<0.8.0') && manifest.folia.includes('0.8.0'), manifest.folia);
   assert.deepEqual(manifest.secrets, ['apiKey']);
   assert.ok(Array.isArray(manifest.contexts) && manifest.contexts.includes('main'));
