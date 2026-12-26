@@ -9,7 +9,7 @@
 // (director.mjs) and the stage (stage.mjs).
 
 import { createStore } from './store.mjs';
-import { createDirector } from './director.mjs';
+import { createDirector, wireAiControlPlane } from './director.mjs';
 import { mountStage } from './stage.mjs';
 import { createEvaluator } from './evaluate.mjs';
 import { PROVIDERS } from './providers.mjs';
@@ -30,7 +30,9 @@ const SECTION_SETTINGS = [
   { key: 'model', type: 'text', group: T('接口', 'API'), label: T('模型', 'Model'),
     description: T('推荐便宜、快、不带思考的模型。不确定就运行命令“花笺：测试 AI 连接”看可用列表', 'A fast model without reasoning'), defaultValue: '', placeholder: 'deepseek-chat / qwen-plus / gpt-4o-mini …' },
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
-    description: T('由 Folia 加密保存。本机模型（Ollama、LM Studio）可以不填', 'Stored encrypted by Folia') },
+    description: T('由 Folia 加密保存，并与当前接口来源安全绑定。本机免密服务（Ollama、LM Studio、localhost）可不填且不会附带旧密钥', 'Stored encrypted by Folia and bound to the confirmed endpoint origin') },
+  { key: 'confirmKeyOrigin', type: 'boolean', group: T('接口', 'API'), label: T('确认将当前密钥用于新接口', 'Confirm using current key for new endpoint'),
+    description: T('切换服务商或修改接口地址后，会自动暂停携带旧密钥的请求以防泄露；请直接更换新密钥，或确认旧密钥可用于新接口时点此开关完成绑定（确认后自动复位）', 'Requests pause when provider/URL changes; replace the key or toggle this once to bind the current key to the new endpoint'), defaultValue: false },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('这个任务用不上思考，开着会慢很多、贵很多。“自动”按服务商选择关闭方式', 'Not needed here; "auto" picks the switch'), defaultValue: 'auto', options: [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },
@@ -114,10 +116,6 @@ export default async function activate(folium) {
 
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: config });
-  section.settings.onChange(() => director.onSetupChanged());
-  folium.secrets?.subscribe?.((key) => {
-    if (key === 'apiKey') director.onSetupChanged();
-  });
 
   folium.registries.visualizers.register({
     id: 'stage',
@@ -133,27 +131,7 @@ export default async function activate(folium) {
     keywords: ['花笺', 'huajian', '歌词动画', ...keywords],
     run,
   });
-  command('test', '花笺：测试 AI 连接', 'Huajian: test AI connection', async () => {
-    const report = await director.testConnection();
-    if (report.chatError) {
-      const sample = report.models?.length ? `；可用模型示例：${report.models.slice(0, 6).join(', ')}` : '';
-      return `连接失败：${report.chatError}${report.modelListed === false ? sample : ''}`;
-    }
-    if (!report.chat) {
-      if (report.modelsError) return `获取模型失败：${report.modelsError}`;
-      const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
-      return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
-    }
-    const jsonStatus = report.chat.directJson ? 'JSON 一次直通' : 'JSON 平衡栈提取正常';
-    const thinkStatus = report.chat.thought ? '，但模型仍在“思考”（建议在设置里切换关闭思考方式）' : '，思考已关闭';
-    return `连接正常：${report.chat.ms} ms · ${jsonStatus}${thinkStatus}`;
-  }, ['测试', '连接']);
-  command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);
-  command('describe', '花笺：AI 怎么理解这首歌', 'Huajian: how the AI reads this song', () => director.describe(), ['理解', '情绪']);
-  command('usage', '花笺：AI 用量', 'Huajian: AI usage', async () => {
-    const usage = await director.usage();
-    return `已分析 ${usage.calls} 次，记住 ${usage.songs} 首；累计 ${usage.input} 输入 / ${usage.output} 输出 token`;
-  }, ['用量', '花费']);
+  const disposeControlPlane = wireAiControlPlane({ folium, section, getConfig: config, director, command });
 
   // Developer builds only (node dev/build.mjs --dev): the release has no evaluator.
   const evaluator = createEvaluator?.({ folium, store, director }) ?? null;
@@ -162,5 +140,5 @@ export default async function activate(folium) {
     command('evaluate-force', '花笺（开发）：重新问 AI 并运行评测集', 'Huajian (dev): re-ask the AI and evaluate', () => evaluator.evaluate({ force: true }), ['评测', 'eval']);
   }
 
-  return () => director.dispose();
+  return () => disposeControlPlane();
 }

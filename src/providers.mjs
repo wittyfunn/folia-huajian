@@ -41,32 +41,174 @@ const HOST_RULES = [
   [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
 ];
 
-/** `auto` resolves by preset, then by host; anything else is used as given. */
-export const thinkingMethodFor = ({ method, provider, url }) => {
+const NON_REASONING_OPENAI_MODEL = /^(?:openai\/)?(?:gpt-(?:3\.5|4(?:\.1)?o?(?:-mini|-nano|-turbo)?)(?:-\d{4}-\d{2}-\d{2})?|chatgpt-4o-latest)$/i;
+const NON_REASONING_GEMINI_MODEL = /^(?:google\/|models\/)?gemini-(?:1\.5-|2\.0-flash(?!-thinking))/i;
+
+/** True for OpenAI o1 / o3 / o4 / gpt-5 reasoning models that prefer `max_completion_tokens`. */
+export const prefersMaxCompletionTokens = (model) => /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i.test(String(model ?? '').trim());
+
+/** `auto` resolves by preset, then by host, skipping `reasoning_effort` on known classic non-reasoning models. */
+export const thinkingMethodFor = ({ method, provider, url, model = '' }) => {
   if (method && method !== 'auto') return method;
-  if (PROVIDERS[provider]?.thinking) return PROVIDERS[provider].thinking;
-  const host = String(url).toLowerCase();
-  return HOST_RULES.find(([pattern]) => pattern.test(host))?.[1] ?? 'none';
+  const raw = PROVIDERS[provider]?.thinking
+    ?? HOST_RULES.find(([pattern]) => pattern.test(String(url).toLowerCase()))?.[1]
+    ?? 'none';
+  const trimmedModel = String(model ?? '').trim();
+  if (raw === 'reasoning_effort' && trimmedModel) {
+    if (NON_REASONING_OPENAI_MODEL.test(trimmedModel) || NON_REASONING_GEMINI_MODEL.test(trimmedModel)) {
+      return 'none';
+    }
+  }
+  return raw;
 };
 
 /** The base URL in effect: the user's own, or the preset's. */
 export const baseUrlFor = ({ provider, baseUrl }) => String(baseUrl ?? '').trim() || PROVIDERS[provider]?.url || '';
 
-/** Local servers (Ollama, LM Studio, anything on this machine) need no key. */
-export const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim());
+const cleanRawUrlInput = (raw) => String(raw ?? '')
+  .replace(/[\u200B-\u200D\uFEFF]/g, '')
+  .trim()
+  .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+  .trim();
+
+const isLoopbackHostname = (hostname) => {
+  const host = String(hostname ?? '').toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '[::1]' || host === '::1' || host === '0.0.0.0') return true;
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
+  return false;
+};
+
+const looksLikeBareLocalHost = (raw) => /^(?:localhost|[a-z0-9-]+\.localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(raw);
+
+/**
+ * Parses and normalizes a raw base URL string into canonical `{ origin, basePath, canonicalUrl, isLocal }`,
+ * or `{ ok: false, code, error }` with a clear Chinese diagnostic.
+ */
+export const parseEndpointBase = (rawBase) => {
+  const cleaned = cleanRawUrlInput(rawBase);
+  if (!cleaned) {
+    return { ok: false, code: 'no-endpoint', error: '还没有选择服务商或填写接口地址' };
+  }
+  if (/\s/.test(cleaned)) {
+    return { ok: false, code: 'whitespace-in-url', error: '接口地址中包含多余空格，请检查后重试' };
+  }
+  if (cleaned.includes('\\')) {
+    return { ok: false, code: 'backslash-in-url', error: '接口地址包含反斜杠“\\”，请改为英文正斜杠 https://...' };
+  }
+  if (/^https?：\/\//i.test(cleaned)) {
+    return { ok: false, code: 'fullwidth-colon', error: '接口地址包含中文冒号，请改为英文 https:// 或 http://' };
+  }
+  if (/^https?\/\/[^/]/i.test(cleaned) || /^:\/\//.test(cleaned)) {
+    return { ok: false, code: 'missing-scheme', error: '接口地址协议格式有误，请以完整的 https:// 或 http:// 开头' };
+  }
+
+  let candidate = cleaned;
+  let assumedScheme = null;
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(candidate);
+  if (schemeMatch) {
+    const proto = schemeMatch[1].toLowerCase();
+    if (proto !== 'http' && proto !== 'https') {
+      return { ok: false, code: 'invalid-protocol', error: '接口地址仅支持 https:// 或本机 http:// 协议' };
+    }
+  } else if (looksLikeBareLocalHost(candidate)) {
+    assumedScheme = 'http';
+    candidate = `http://${candidate}`;
+  } else {
+    const hostPart = candidate.split(/[/?#]/)[0];
+    if (!hostPart.includes('.') && !/:\d+$/.test(hostPart)) {
+      return {
+        ok: false,
+        code: 'missing-scheme',
+        error: '接口地址缺少 https:// 或域名格式不完整（例如 https://api.example.com/v1；若已选服务商预设可留空）',
+      };
+    }
+    assumedScheme = 'https';
+    candidate = `https://${candidate}`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, code: 'invalid-url', error: '接口地址格式无效，请填写如 https://api.example.com/v1 的完整地址' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, code: 'invalid-protocol', error: '接口地址仅支持 https:// 或本机 http:// 协议' };
+  }
+  if (parsed.username || parsed.password || /@/.test(candidate.split(/[/?#]/)[2] ?? '')) {
+    return { ok: false, code: 'userinfo-in-url', error: '接口地址不支持内嵌账号密码，请将密钥填入下方“API 密钥”加密框' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, code: 'invalid-url', error: '接口地址缺少有效域名或主机名' };
+  }
+  if (parsed.search && /(?:^|[?&])(?:x[_-]?api[_-]?key|api[_-]?key|key|token|secret|access[_-]?token|auth)=/i.test(parsed.search)) {
+    return { ok: false, code: 'secret-in-url', error: '请勿将密钥直接拼在接口地址 URL 参数中，请填入下方“API 密钥”加密框' };
+  }
+
+  let basePath = parsed.pathname
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions?|models)$/i, '')
+    .replace(/\/+$/, '');
+  if (!basePath) basePath = '/v1';
+
+  const origin = parsed.origin;
+  const canonicalUrl = `${origin}${basePath}`;
+  const isLocal = isLoopbackHostname(parsed.hostname);
+  const querySuffix = `${parsed.search || ''}`;
+
+  return {
+    ok: true,
+    origin,
+    hostname: parsed.hostname.toLowerCase(),
+    protocol: parsed.protocol,
+    basePath,
+    canonicalUrl,
+    targetId: canonicalUrl,
+    isLocal,
+    assumedScheme,
+    querySuffix,
+  };
+};
+
+/** Resolves `{ provider, baseUrl }` into a canonical endpoint target identity for auth gating & requests. */
+export const resolveEndpointTarget = ({ provider = 'custom', baseUrl = '' } = {}) => {
+  const customUrl = cleanRawUrlInput(baseUrl);
+  const preset = PROVIDERS[provider] ?? null;
+  const effectiveRaw = customUrl || preset?.url || '';
+  const parsed = parseEndpointBase(effectiveRaw);
+  if (!parsed.ok) return parsed;
+  const presetNoAuth = Boolean(!customUrl && preset?.local);
+  const isLocal = Boolean(parsed.isLocal || presetNoAuth);
+  const presetTitle = !customUrl && preset && provider !== 'custom' ? preset.label.replace(/（.*?）/g, '').trim() : '';
+  const label = presetTitle ? `${presetTitle} (${parsed.origin})` : parsed.canonicalUrl;
+  return {
+    ...parsed,
+    provider: String(provider ?? 'custom'),
+    customBaseUrl: Boolean(customUrl),
+    isLocal,
+    presetNoAuth,
+    label,
+  };
+};
+
+/** Local servers (Ollama, LM Studio, localhost, *.localhost, 127.0.0.0/8, [::1]) need no key by default. */
+export const isLocalUrl = (url) => {
+  const parsed = parseEndpointBase(url);
+  return Boolean(parsed.ok && parsed.isLocal);
+};
 
 /**
  * `<base>/<endpoint>`: a bare host gets `/v1` first (DeepSeek, most gateways);
  * a base that already has a path (`/v1`, `/api/v3`, `/v1beta/openai`) is used
- * as is. A full `.../chat/completions` URL is trimmed back to its base first.
+ * as is. A full `.../chat/completions` (or singular typo) URL is trimmed back to its base first.
  */
 export const endpointUrl = (base, endpoint) => {
-  let url = String(base ?? '').trim();
-  if (!url) return null;
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cut = url.search(/[?#]/);
-  const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions?|models)$/i, '');
-  if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
-  return `${path}/${endpoint}${query}`;
+  const cleaned = cleanRawUrlInput(base);
+  if (!cleaned) return null;
+  const parsed = parseEndpointBase(cleaned);
+  if (!parsed.ok) return null;
+  return `${parsed.canonicalUrl}/${String(endpoint).replace(/^\/+/, '')}${parsed.querySuffix}`;
 };

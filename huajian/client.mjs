@@ -1,4 +1,4 @@
-// 花笺 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺 2.0.1 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 import * as PIXI from './vendor/pixi.min.mjs';
 
@@ -18,9 +18,31 @@ const createStore = (storage, log) => {
   let index = null; // direction song keys, most recent first
   let audioIndex = null; // audio snapshot song keys, most recent first
 
+  const safeGet = (key) => {
+    try {
+      return Promise.resolve(storage.get(key)).catch(() => undefined);
+    } catch {
+      return Promise.resolve(undefined);
+    }
+  };
+  const safeDelete = (key) => {
+    try {
+      return Promise.resolve(storage.delete(key)).catch(() => {});
+    } catch {
+      return Promise.resolve();
+    }
+  };
+  const rawSet = (key, value) => {
+    try {
+      return Promise.resolve(storage.set(key, value));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
   const loadList = async (cache, key) => {
     if (cache) return cache;
-    const stored = await storage.get(key).catch(() => null);
+    const stored = await safeGet(key);
     return Array.isArray(stored) ? stored : [];
   };
   const loadIndex = async () => {
@@ -35,22 +57,22 @@ const createStore = (storage, log) => {
   /* A write past the 1 MB cap fails: drop the oldest third of both audio and direction caches and retry. */
   const safeSet = async (key, value) => {
     try {
-      await storage.set(key, value);
+      await rawSet(key, value);
     } catch (error) {
       log.warn('写入数据文件失败，清理最旧的三分之一后重试', { message: String(error?.message ?? error) });
       const audKeys = await loadAudioIndex();
       if (audKeys.length > 0) {
         const droppedAud = audKeys.splice(Math.floor((audKeys.length * 2) / 3));
-        await Promise.all(droppedAud.map((songKey) => storage.delete(`${AUDIO_PREFIX}${songKey}`).catch(() => {})));
-        await storage.set(AUDIO_INDEX, audKeys).catch(() => {});
+        await Promise.all(droppedAud.map((songKey) => safeDelete(`${AUDIO_PREFIX}${songKey}`)));
+        await rawSet(AUDIO_INDEX, audKeys).catch(() => {});
       }
       const dirKeys = await loadIndex();
       if (dirKeys.length > 0) {
         const droppedDir = dirKeys.splice(Math.floor((dirKeys.length * 2) / 3));
-        await Promise.all(droppedDir.map((songKey) => storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {})));
-        await storage.set(INDEX_KEY, dirKeys).catch(() => {});
+        await Promise.all(droppedDir.map((songKey) => safeDelete(`${SONG_PREFIX}${songKey}`)));
+        await rawSet(INDEX_KEY, dirKeys).catch(() => {});
       }
-      await storage.set(key, value);
+      await rawSet(key, value);
     }
   };
 
@@ -60,20 +82,20 @@ const createStore = (storage, log) => {
     list.unshift(songKey);
     const evicted = list.splice(MAX_SONGS);
     if (evicted.length > 0) {
-      await Promise.all(evicted.map((key) => storage.delete(`${prefix}${key}`).catch(() => {})));
+      await Promise.all(evicted.map((key) => safeDelete(`${prefix}${key}`)));
     }
     await safeSet(indexKey, list);
   };
 
   return {
     /** `{ fp, d, at }`: the lyric fingerprint it was made for, the direction, when. */
-    getDirection: async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
+    getDirection: async (songKey) => (songKey ? (await safeGet(`${SONG_PREFIX}${songKey}`)) ?? null : null),
     putDirection: async (songKey, fingerprint, direction) => {
       await safeSet(`${SONG_PREFIX}${songKey}`, { fp: fingerprint, d: direction, at: Date.now() });
       await touchList(await loadIndex(), INDEX_KEY, SONG_PREFIX, songKey);
     },
     forget: async (songKey) => {
-      await storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {});
+      await safeDelete(`${SONG_PREFIX}${songKey}`);
       const keys = await loadIndex();
       const at = keys.indexOf(songKey);
       if (at !== -1) {
@@ -82,13 +104,13 @@ const createStore = (storage, log) => {
       }
     },
     /** Tempo and key heard for a song (`{ f: features, s: rhythm snapshot }`), kept for the last MAX_SONGS songs. */
-    getAudio: async (songKey) => (songKey ? (await storage.get(`${AUDIO_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
+    getAudio: async (songKey) => (songKey ? (await safeGet(`${AUDIO_PREFIX}${songKey}`)) ?? null : null),
     putAudio: async (songKey, record) => {
       await safeSet(`${AUDIO_PREFIX}${songKey}`, record);
       await touchList(await loadAudioIndex(), AUDIO_INDEX, AUDIO_PREFIX, songKey);
     },
     count: async () => (await loadIndex()).length,
-    get: (key) => storage.get(key).catch(() => undefined),
+    get: (key) => safeGet(key),
     set: (key, value) => safeSet(key, value),
   };
 };
@@ -2498,55 +2520,833 @@ const HOST_RULES = [
   [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
 ];
 
-/** `auto` resolves by preset, then by host; anything else is used as given. */
-const thinkingMethodFor = ({ method, provider, url }) => {
+const NON_REASONING_OPENAI_MODEL = /^(?:openai\/)?(?:gpt-(?:3\.5|4(?:\.1)?o?(?:-mini|-nano|-turbo)?)(?:-\d{4}-\d{2}-\d{2})?|chatgpt-4o-latest)$/i;
+const NON_REASONING_GEMINI_MODEL = /^(?:google\/|models\/)?gemini-(?:1\.5-|2\.0-flash(?!-thinking))/i;
+
+/** True for OpenAI o1 / o3 / o4 / gpt-5 reasoning models that prefer `max_completion_tokens`. */
+const prefersMaxCompletionTokens = (model) => /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i.test(String(model ?? '').trim());
+
+/** `auto` resolves by preset, then by host, skipping `reasoning_effort` on known classic non-reasoning models. */
+const thinkingMethodFor = ({ method, provider, url, model = '' }) => {
   if (method && method !== 'auto') return method;
-  if (PROVIDERS[provider]?.thinking) return PROVIDERS[provider].thinking;
-  const host = String(url).toLowerCase();
-  return HOST_RULES.find(([pattern]) => pattern.test(host))?.[1] ?? 'none';
+  const raw = PROVIDERS[provider]?.thinking
+    ?? HOST_RULES.find(([pattern]) => pattern.test(String(url).toLowerCase()))?.[1]
+    ?? 'none';
+  const trimmedModel = String(model ?? '').trim();
+  if (raw === 'reasoning_effort' && trimmedModel) {
+    if (NON_REASONING_OPENAI_MODEL.test(trimmedModel) || NON_REASONING_GEMINI_MODEL.test(trimmedModel)) {
+      return 'none';
+    }
+  }
+  return raw;
 };
 
 /** The base URL in effect: the user's own, or the preset's. */
 const baseUrlFor = ({ provider, baseUrl }) => String(baseUrl ?? '').trim() || PROVIDERS[provider]?.url || '';
 
-/** Local servers (Ollama, LM Studio, anything on this machine) need no key. */
-const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim());
+const cleanRawUrlInput = (raw) => String(raw ?? '')
+  .replace(/[\u200B-\u200D\uFEFF]/g, '')
+  .trim()
+  .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+  .trim();
+
+const isLoopbackHostname = (hostname) => {
+  const host = String(hostname ?? '').toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '[::1]' || host === '::1' || host === '0.0.0.0') return true;
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
+  return false;
+};
+
+const looksLikeBareLocalHost = (raw) => /^(?:localhost|[a-z0-9-]+\.localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(raw);
+
+/**
+ * Parses and normalizes a raw base URL string into canonical `{ origin, basePath, canonicalUrl, isLocal }`,
+ * or `{ ok: false, code, error }` with a clear Chinese diagnostic.
+ */
+const parseEndpointBase = (rawBase) => {
+  const cleaned = cleanRawUrlInput(rawBase);
+  if (!cleaned) {
+    return { ok: false, code: 'no-endpoint', error: '还没有选择服务商或填写接口地址' };
+  }
+  if (/\s/.test(cleaned)) {
+    return { ok: false, code: 'whitespace-in-url', error: '接口地址中包含多余空格，请检查后重试' };
+  }
+  if (cleaned.includes('\\')) {
+    return { ok: false, code: 'backslash-in-url', error: '接口地址包含反斜杠“\\”，请改为英文正斜杠 https://...' };
+  }
+  if (/^https?：\/\//i.test(cleaned)) {
+    return { ok: false, code: 'fullwidth-colon', error: '接口地址包含中文冒号，请改为英文 https:// 或 http://' };
+  }
+  if (/^https?\/\/[^/]/i.test(cleaned) || /^:\/\//.test(cleaned)) {
+    return { ok: false, code: 'missing-scheme', error: '接口地址协议格式有误，请以完整的 https:// 或 http:// 开头' };
+  }
+
+  let candidate = cleaned;
+  let assumedScheme = null;
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(candidate);
+  if (schemeMatch) {
+    const proto = schemeMatch[1].toLowerCase();
+    if (proto !== 'http' && proto !== 'https') {
+      return { ok: false, code: 'invalid-protocol', error: '接口地址仅支持 https:// 或本机 http:// 协议' };
+    }
+  } else if (looksLikeBareLocalHost(candidate)) {
+    assumedScheme = 'http';
+    candidate = `http://${candidate}`;
+  } else {
+    const hostPart = candidate.split(/[/?#]/)[0];
+    if (!hostPart.includes('.') && !/:\d+$/.test(hostPart)) {
+      return {
+        ok: false,
+        code: 'missing-scheme',
+        error: '接口地址缺少 https:// 或域名格式不完整（例如 https://api.example.com/v1；若已选服务商预设可留空）',
+      };
+    }
+    assumedScheme = 'https';
+    candidate = `https://${candidate}`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, code: 'invalid-url', error: '接口地址格式无效，请填写如 https://api.example.com/v1 的完整地址' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, code: 'invalid-protocol', error: '接口地址仅支持 https:// 或本机 http:// 协议' };
+  }
+  if (parsed.username || parsed.password || /@/.test(candidate.split(/[/?#]/)[2] ?? '')) {
+    return { ok: false, code: 'userinfo-in-url', error: '接口地址不支持内嵌账号密码，请将密钥填入下方“API 密钥”加密框' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, code: 'invalid-url', error: '接口地址缺少有效域名或主机名' };
+  }
+  if (parsed.search && /(?:^|[?&])(?:x[_-]?api[_-]?key|api[_-]?key|key|token|secret|access[_-]?token|auth)=/i.test(parsed.search)) {
+    return { ok: false, code: 'secret-in-url', error: '请勿将密钥直接拼在接口地址 URL 参数中，请填入下方“API 密钥”加密框' };
+  }
+
+  let basePath = parsed.pathname
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions?|models)$/i, '')
+    .replace(/\/+$/, '');
+  if (!basePath) basePath = '/v1';
+
+  const origin = parsed.origin;
+  const canonicalUrl = `${origin}${basePath}`;
+  const isLocal = isLoopbackHostname(parsed.hostname);
+  const querySuffix = `${parsed.search || ''}`;
+
+  return {
+    ok: true,
+    origin,
+    hostname: parsed.hostname.toLowerCase(),
+    protocol: parsed.protocol,
+    basePath,
+    canonicalUrl,
+    targetId: canonicalUrl,
+    isLocal,
+    assumedScheme,
+    querySuffix,
+  };
+};
+
+/** Resolves `{ provider, baseUrl }` into a canonical endpoint target identity for auth gating & requests. */
+const resolveEndpointTarget = ({ provider = 'custom', baseUrl = '' } = {}) => {
+  const customUrl = cleanRawUrlInput(baseUrl);
+  const preset = PROVIDERS[provider] ?? null;
+  const effectiveRaw = customUrl || preset?.url || '';
+  const parsed = parseEndpointBase(effectiveRaw);
+  if (!parsed.ok) return parsed;
+  const presetNoAuth = Boolean(!customUrl && preset?.local);
+  const isLocal = Boolean(parsed.isLocal || presetNoAuth);
+  const presetTitle = !customUrl && preset && provider !== 'custom' ? preset.label.replace(/（.*?）/g, '').trim() : '';
+  const label = presetTitle ? `${presetTitle} (${parsed.origin})` : parsed.canonicalUrl;
+  return {
+    ...parsed,
+    provider: String(provider ?? 'custom'),
+    customBaseUrl: Boolean(customUrl),
+    isLocal,
+    presetNoAuth,
+    label,
+  };
+};
+
+/** Local servers (Ollama, LM Studio, localhost, *.localhost, 127.0.0.0/8, [::1]) need no key by default. */
+const isLocalUrl = (url) => {
+  const parsed = parseEndpointBase(url);
+  return Boolean(parsed.ok && parsed.isLocal);
+};
 
 /**
  * `<base>/<endpoint>`: a bare host gets `/v1` first (DeepSeek, most gateways);
  * a base that already has a path (`/v1`, `/api/v3`, `/v1beta/openai`) is used
- * as is. A full `.../chat/completions` URL is trimmed back to its base first.
+ * as is. A full `.../chat/completions` (or singular typo) URL is trimmed back to its base first.
  */
 const endpointUrl = (base, endpoint) => {
-  let url = String(base ?? '').trim();
-  if (!url) return null;
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cut = url.search(/[?#]/);
-  const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions?|models)$/i, '');
-  if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
-  return `${path}/${endpoint}${query}`;
+  const cleaned = cleanRawUrlInput(base);
+  if (!cleaned) return null;
+  const parsed = parseEndpointBase(cleaned);
+  if (!parsed.ok) return null;
+  return `${parsed.canonicalUrl}/${String(endpoint).replace(/^\/+/, '')}${parsed.querySuffix}`;
 };
-return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isLocalUrl, endpointUrl };
+return { PROVIDERS, THINKING_OFF, prefersMaxCompletionTokens, thinkingMethodFor, baseUrlFor, parseEndpointBase, resolveEndpointTarget, isLocalUrl, endpointUrl };
+})();
+
+// ---- src/security.mjs
+const __security = (() => {
+// Cryptographic salted key-origin binding gate, secret fragment redaction, and
+// wire-boundary origin/header firewall for OpenAI-compatible AI requests.
+// Zero plaintext or unsalted key hashes ever touch storage, logs, errors, or HUD.
+
+const BINDING_STORAGE_KEY = 'keyBinding';
+const BINDING_VERSION = 1;
+const LEGACY_UNCONFIRMED_TARGET = '__legacy_unconfirmed__';
+
+const SHA256_H0 = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const encoder = new TextEncoder();
+const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+const bytesToHex = (bytes) => {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) hex += bytes[i].toString(16).padStart(2, '0');
+  return hex;
+};
+
+/* Pure-JS FIPS 180-4 SHA-256 so salted HMAC works identically in Node, HTTPS, file://, and custom Electron schemes. */
+const sha256Bytes = (inputBytes) => {
+  const len = inputBytes.length;
+  const bitLen = len * 8;
+  const paddedLen = (((len + 9 + 63) >> 6) << 6);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(inputBytes);
+  buf[len] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000) >>> 0, false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const H = new Uint32Array(SHA256_H0);
+  const W = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) W[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ ((~e) & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + W[i]) | 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) | 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) | 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) | 0;
+    }
+    H[0] = (H[0] + a) | 0;
+    H[1] = (H[1] + b) | 0;
+    H[2] = (H[2] + c) | 0;
+    H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0;
+    H[5] = (H[5] + f) | 0;
+    H[6] = (H[6] + g) | 0;
+    H[7] = (H[7] + h) | 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 8; i += 1) outView.setUint32(i * 4, H[i] >>> 0, false);
+  return out;
+};
+
+/** RFC 2104 HMAC-SHA-256 keyed digest (hex), irreversible without the per-install random salt. */
+const hmacSha256Hex = (salt, message) => {
+  let keyBytes = encoder.encode(String(salt ?? ''));
+  if (keyBytes.length > 64) keyBytes = sha256Bytes(keyBytes);
+  const msgBytes = encoder.encode(String(message ?? ''));
+  const innerInput = new Uint8Array(64 + msgBytes.length);
+  const outerInput = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i += 1) {
+    const k = i < keyBytes.length ? keyBytes[i] : 0;
+    innerInput[i] = k ^ 0x36;
+    outerInput[i] = k ^ 0x5c;
+  }
+  innerInput.set(msgBytes, 64);
+  const innerHash = sha256Bytes(innerInput);
+  outerInput.set(innerHash, 64);
+  return bytesToHex(sha256Bytes(outerInput));
+};
+
+const generateSaltHex = (byteLength = 32) => {
+  const bytes = new Uint8Array(byteLength);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteLength; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256) ^ ((Date.now() >>> (i % 24)) & 0xff);
+    }
+  }
+  return bytesToHex(bytes);
+};
+
+const normalizeSecret = (raw) => {
+  if (typeof raw !== 'string') return '';
+  return raw.trim();
+};
+
+const fingerprintApiKey = (saltHex, rawApiKey) => {
+  const key = normalizeSecret(rawApiKey);
+  if (!key || !saltHex) return null;
+  return `hmac-sha256:${hmacSha256Hex(saltHex, key)}`;
+};
+
+const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Scrubs full API keys, URL-encoded keys, partial key prefixes/suffixes/chunks echoed by upstream 401 bodies
+ * (e.g. `sk-proj-abcd****xyz9` or hex/UUID `a1b2****wxyz`), and common credential/header patterns.
+ */
+const redactSecret = (text, apiKey = '') => {
+  let out = String(text ?? '');
+  if (!out) return '';
+  const raw = typeof apiKey === 'string' ? apiKey : '';
+  const trimmed = raw.trim();
+
+  for (const candidate of [raw, trimmed]) {
+    if (!candidate) continue;
+    if (out.includes(candidate)) out = out.split(candidate).join('[已隐藏]');
+    try {
+      const encoded = encodeURIComponent(candidate);
+      if (encoded && encoded !== candidate && out.includes(encoded)) out = out.split(encoded).join('[已隐藏]');
+    } catch {
+      // Ignore malformed surrogate pairs.
+    }
+  }
+
+  // Scrub non-sk `prefix4****suffix4` / `prefix4...suffix4` masked echoes of the active key.
+  if (trimmed.length >= 8) {
+    const pre4 = escapeRegExp(trimmed.slice(0, 4));
+    const suf4 = escapeRegExp(trimmed.slice(-4));
+    const maskedEchoRe = new RegExp(`${pre4}[*.\\u2026]{2,}[A-Za-z0-9_-]{0,16}${suf4}`, 'g');
+    out = out.replace(maskedEchoRe, '[已隐藏]');
+  }
+
+  // Scrub partial fragments (step-1 sliding 6-char substrings covering both odd & even offsets) of the active API key.
+  if (trimmed.length >= 6) {
+    const windowLen = Math.min(6, trimmed.length);
+    const scanSlice = trimmed.slice(0, 256);
+    const fragments = new Set();
+    for (let i = 0; i <= scanSlice.length - windowLen; i += 1) fragments.add(scanSlice.slice(i, i + windowLen));
+    fragments.add(trimmed.slice(-windowLen));
+    for (const frag of fragments) {
+      if (frag && out.includes(frag)) out = out.split(frag).join('[已隐藏]');
+    }
+  } else if (trimmed.length >= 3 && out.includes(trimmed)) {
+    out = out.split(trimmed).join('[已隐藏]');
+  }
+
+  return out
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, '$1[已隐藏]')
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{4,}/gi, '$1[已隐藏]')
+    .replace(/\b(?:sk|rk|pk|ak|gsk|xai|hf|tvly)-[A-Za-z0-9_*-]{3,}(?:[*.\u2026]+[A-Za-z0-9_-]+)?/gi, '[已隐藏]')
+    .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, '[已隐藏]')
+    .replace(/("?(?:api[_-]?key|x-api-key|authorization|access[_-]?token|secret|token)"?\s*[:=]\s*"?)[^"\s,&}]{4,}/gi, '$1[已隐藏]');
+};
+
+const isValidSalt = (salt) => typeof salt === 'string' && /^[0-9a-f]{32,128}$/i.test(salt);
+
+const formatUnconfirmedMessage = (target, previousLabel) => {
+  const nextName = target?.label || target?.origin || '新接口';
+  const prevName = previousLabel && previousLabel !== LEGACY_UNCONFIRMED_TARGET ? `（原绑定于「${previousLabel}」）` : '';
+  return `接口来源已变更为「${nextName}」${prevName}：为防止旧 API 密钥泄露，已暂停携带旧密钥请求。请更换新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
+};
+
+/**
+ * Unified non-reversible salted key <-> canonical endpoint target gate.
+ * All AI outbound paths (auto-analysis, prefetch, manual reanalyze, testConnection, requestDirection)
+ * MUST obtain credentials exclusively through this gate.
+ */
+const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext = () => true }) => {
+  let state = null;
+  let lockChain = Promise.resolve();
+
+  const withLock = (fn) => {
+    const next = lockChain.then(fn, fn);
+    lockChain = next.catch(() => {});
+    return next;
+  };
+
+  const persist = async (nextState) => {
+    if (!isMainContext()) return;
+    state = nextState;
+    await store.set(BINDING_STORAGE_KEY, {
+      v: BINDING_VERSION,
+      salt: state.salt,
+      keyFp: state.keyFp,
+      targetId: state.targetId,
+      origin: state.origin,
+      label: state.label,
+      localAuth: Boolean(state.localAuth),
+      awaitingTarget: Boolean(state.awaitingTarget),
+      updatedAt: state.updatedAt,
+    });
+  };
+
+  const readCurrentSecret = async () => {
+    if (!isMainContext()) return { ok: false, value: '' };
+    try {
+      const raw = await getSecret();
+      return { ok: true, value: normalizeSecret(raw) };
+    } catch {
+      return { ok: false, value: '' };
+    }
+  };
+
+  const ensureBootedLocked = async (bootTarget) => {
+    if (!isMainContext() || state) return;
+    const saved = await store.get(BINDING_STORAGE_KEY);
+    const secretRes = await readCurrentSecret();
+    const salt = isValidSalt(saved?.salt) ? saved.salt : generateSaltHex(32);
+
+    if (saved && typeof saved === 'object' && saved.v === BINDING_VERSION && isValidSalt(saved.salt)) {
+      state = {
+        v: BINDING_VERSION,
+        salt,
+        keyFp: typeof saved.keyFp === 'string' ? saved.keyFp : null,
+        targetId: typeof saved.targetId === 'string' ? saved.targetId : null,
+        origin: typeof saved.origin === 'string' ? saved.origin : null,
+        label: typeof saved.label === 'string' ? saved.label : null,
+        localAuth: Boolean(saved.localAuth),
+        awaitingTarget: Boolean(saved.awaitingTarget),
+        updatedAt: Number(saved.updatedAt) || Date.now(),
+      };
+      // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp`!
+      if (!secretRes.ok) return;
+      const currentFp = fingerprintApiKey(salt, secretRes.value);
+      if (!currentFp && state.keyFp !== null) {
+        await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+      } else if (currentFp && currentFp !== state.keyFp) {
+        if (bootTarget.ok && !bootTarget.isLocal) {
+          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: bootTarget.targetId, origin: bootTarget.origin, label: bootTarget.label, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+        } else {
+          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: !bootTarget.ok && bootTarget.code === 'no-endpoint', updatedAt: Date.now() });
+        }
+      }
+      return;
+    }
+
+    // If `secrets.get` failed transiently before first baseline creation, defer boot initialization rather than writing null `keyFp`.
+    if (!secretRes.ok) return;
+    const currentFp = fingerprintApiKey(salt, secretRes.value);
+
+    // Legacy v2.0.0 smooth upgrade or fresh install:
+    if (!currentFp) {
+      await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+      return;
+    }
+
+    if (bootTarget.ok && !bootTarget.isLocal) {
+      await persist({
+        v: BINDING_VERSION,
+        salt,
+        keyFp: currentFp,
+        targetId: bootTarget.targetId,
+        origin: bootTarget.origin,
+        label: bootTarget.label,
+        localAuth: false,
+        awaitingTarget: false,
+        updatedAt: Date.now(),
+      });
+    } else {
+      await persist({
+        v: BINDING_VERSION,
+        salt,
+        keyFp: currentFp,
+        targetId: LEGACY_UNCONFIRMED_TARGET,
+        origin: null,
+        label: '原已保存接口',
+        localAuth: false,
+        awaitingTarget: false,
+        updatedAt: Date.now(),
+      });
+    }
+  };
+
+  /* Synchronizes secret changes (new key or cleared key) without ever weakening an existing key's origin lock. */
+  const syncLocked = async (config, bootTargetFallback) => {
+    const target = resolveTarget(config);
+    await ensureBootedLocked(bootTargetFallback ?? target);
+    const secretRes = await readCurrentSecret();
+    if (!secretRes.ok || !state) {
+      return { target, rawKey: '', currentFp: null, secretUnavailable: true };
+    }
+    const rawKey = secretRes.value;
+    const currentFp = fingerprintApiKey(state.salt, rawKey);
+
+    if (!currentFp) {
+      if (state.keyFp !== null || state.targetId !== null) {
+        await persist({ v: BINDING_VERSION, salt: state.salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+      }
+      return { target, rawKey: '', currentFp: null, secretUnavailable: false };
+    }
+
+    if (currentFp !== state.keyFp) {
+      // User entered a brand-new API key (fingerprint changed): bind to current remote endpoint, or stay passwordless on local.
+      if (target.ok && !target.isLocal) {
+        await persist({
+          v: BINDING_VERSION,
+          salt: state.salt,
+          keyFp: currentFp,
+          targetId: target.targetId,
+          origin: target.origin,
+          label: target.label,
+          localAuth: false,
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
+      } else {
+        await persist({
+          v: BINDING_VERSION,
+          salt: state.salt,
+          keyFp: currentFp,
+          targetId: null,
+          origin: null,
+          label: null,
+          localAuth: false,
+          awaitingTarget: !target.ok && target.code === 'no-endpoint',
+          updatedAt: Date.now(),
+        });
+      }
+      return { target, rawKey, currentFp, secretUnavailable: false };
+    }
+
+    // Same API key as before: ONLY auto-bind if this brand-new key was typed while URL was still empty in this session.
+    if (state.awaitingTarget && state.targetId === null && target.ok && !target.isLocal) {
+      await persist({
+        v: BINDING_VERSION,
+        salt: state.salt,
+        keyFp: currentFp,
+        targetId: target.targetId,
+        origin: target.origin,
+        label: target.label,
+        localAuth: false,
+        awaitingTarget: false,
+        updatedAt: Date.now(),
+      });
+    }
+    return { target, rawKey, currentFp, secretUnavailable: false };
+  };
+
+  const evaluateDecision = ({ target, rawKey, currentFp, secretUnavailable }) => {
+    if (!target.ok) {
+      return { allowed: false, code: target.code, apiKey: null, omitAuth: true, target, message: target.error };
+    }
+    if (secretUnavailable || !state) {
+      return {
+        allowed: false,
+        code: 'secret-unavailable',
+        apiKey: null,
+        omitAuth: true,
+        target,
+        message: '暂时无法读取加密密钥库，已暂停在线 AI 请求',
+      };
+    }
+    if (target.isLocal) {
+      const explicitLocalAuth = Boolean(
+        currentFp
+        && state.localAuth
+        && state.keyFp === currentFp
+        && state.targetId === target.targetId
+        && state.origin === target.origin,
+      );
+      return {
+        allowed: true,
+        code: explicitLocalAuth ? 'local-confirmed-auth' : 'local-no-auth',
+        apiKey: explicitLocalAuth ? rawKey : null,
+        omitAuth: !explicitLocalAuth,
+        target,
+        boundOrigin: explicitLocalAuth ? state.origin : null,
+        boundTargetId: explicitLocalAuth ? state.targetId : null,
+        message: '',
+      };
+    }
+    if (!currentFp) {
+      return {
+        allowed: false,
+        code: 'no-key',
+        apiKey: null,
+        omitAuth: true,
+        target,
+        message: '尚未填写 API 密钥（本机免密服务请选择 Ollama / LM Studio 或填写 localhost 地址）',
+      };
+    }
+    if (state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+      return {
+        allowed: true,
+        code: 'bound-match',
+        apiKey: rawKey,
+        omitAuth: false,
+        target,
+        boundOrigin: state.origin,
+        boundTargetId: state.targetId,
+        message: '',
+      };
+    }
+    return {
+      allowed: false,
+      code: 'key-unconfirmed',
+      apiKey: null,
+      omitAuth: true,
+      target,
+      previousOrigin: state.origin,
+      previousLabel: state.label,
+      message: formatUnconfirmedMessage(target, state.label || state.origin),
+    };
+  };
+
+  let bootTargetSnapshot = null;
+
+  return {
+    /** Captures initial startup endpoint synchronously before any `settings.onChange` can mutate it. */
+    boot(initialConfig) {
+      bootTargetSnapshot = resolveTarget(initialConfig);
+      if (!isMainContext()) return Promise.resolve();
+      return withLock(() => ensureBootedLocked(bootTargetSnapshot));
+    },
+
+    /** Authorizes an outbound AI operation for `config`; returns `{ allowed, code, apiKey, omitAuth, target, message }`. */
+    authorize(config) {
+      if (!isMainContext()) {
+        const target = resolveTarget(config);
+        return Promise.resolve({
+          allowed: false,
+          code: 'not-main-context',
+          apiKey: null,
+          omitAuth: true,
+          target,
+          message: '导出或预览窗口不发起在线 AI 请求',
+        });
+      }
+      return withLock(async () => evaluateDecision(await syncLocked(config, bootTargetSnapshot)));
+    },
+
+    /** Explicit user-initiated confirmation: binds the current API key's salted HMAC to the active endpoint target. */
+    confirmCurrentTarget(config) {
+      if (!isMainContext()) {
+        return Promise.resolve({
+          ok: false,
+          code: 'not-main-context',
+          target: resolveTarget(config),
+          message: '导出或预览窗口不支持密钥绑定操作',
+        });
+      }
+      return withLock(async () => {
+        const target = resolveTarget(config);
+        await ensureBootedLocked(bootTargetSnapshot ?? target);
+        if (!target.ok) {
+          return { ok: false, code: target.code, target, message: target.error };
+        }
+        const secretRes = await readCurrentSecret();
+        if (!secretRes.ok || !state) {
+          return { ok: false, code: 'secret-unavailable', target, message: '暂时无法读取加密密钥库，请稍后重试' };
+        }
+        const currentFp = fingerprintApiKey(state.salt, secretRes.value);
+        if (!currentFp) {
+          if (target.isLocal) {
+            return { ok: true, code: 'local-no-key', target, message: `本机接口「${target.label}」无需密钥即可直接使用` };
+          }
+          return { ok: false, code: 'no-key', target, message: '当前尚未填写 API 密钥，请先在设置中填写 API 密钥' };
+        }
+        if (!target.isLocal && state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+          return { ok: true, code: 'already-bound', target, message: `当前密钥已绑定至「${target.label}」，无需重复确认` };
+        }
+        await persist({
+          v: BINDING_VERSION,
+          salt: state.salt,
+          keyFp: currentFp,
+          targetId: target.targetId,
+          origin: target.origin,
+          label: target.label,
+          localAuth: Boolean(target.isLocal),
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
+        return {
+          ok: true,
+          code: 'confirmed',
+          target,
+          message: `已确认将当前密钥绑定至「${target.label}」，AI 导演已恢复连接`,
+        };
+      });
+    },
+  };
+};
+
+const createFirewallError = (message, code = 'security-blocked') => {
+  const error = new Error(message);
+  error.name = 'LlmError';
+  error.code = code;
+  error.retryable = false;
+  return error;
+};
+
+/**
+ * Wraps a raw `fetch` with a hard wire-boundary firewall:
+ * 1. Verifies the outgoing request URL's canonical origin & path prefix strictly match `decision.target`;
+ * 2. Strips `Authorization` / `x-api-key` unconditionally when `decision.omitAuth` is true (e.g. local passwordless services);
+ * 3. Verifies any request carrying an `Authorization` header matches `decision.boundOrigin` & `decision.boundTargetId`.
+ */
+const createGatedFetch = (rawFetch, decision) => {
+  if (!decision?.allowed || !decision.target?.ok) {
+    return async () => {
+      throw createFirewallError(decision?.message || '请求未通过密钥来源安全校验', decision?.code || 'security-blocked');
+    };
+  }
+  const { target, omitAuth, apiKey, boundOrigin, boundTargetId } = decision;
+
+  return async (requestUrl, init = {}) => {
+    let parsed;
+    try {
+      parsed = new URL(String(requestUrl));
+    } catch {
+      throw createFirewallError('请求地址格式无效', 'invalid-url');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      throw createFirewallError('请求协议或内嵌凭据不合法', 'invalid-protocol');
+    }
+    if (parsed.origin !== target.origin || !(parsed.pathname === target.basePath || parsed.pathname.startsWith(`${target.basePath}/`))) {
+      throw createFirewallError(`安全拦截：请求目标（${parsed.origin}${parsed.pathname}）与已授权接口来源（${target.canonicalUrl}）不一致`, 'origin-mismatch');
+    }
+
+    const cleanHeaders = {};
+    for (const [k, v] of Object.entries(init.headers ?? {})) {
+      const lower = k.toLowerCase();
+      if (omitAuth && (lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key')) continue;
+      cleanHeaders[k] = v;
+    }
+
+    const hasAuthHeader = Object.keys(cleanHeaders).some((k) => {
+      const lower = k.toLowerCase();
+      return lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key';
+    });
+    if (hasAuthHeader) {
+      if (omitAuth || !apiKey || boundOrigin !== parsed.origin || boundTargetId !== target.targetId) {
+        throw createFirewallError('安全拦截：禁止向未绑定来源附带授权请求头', 'auth-header-blocked');
+      }
+    }
+
+    const safeInit = { ...init, headers: cleanHeaders };
+    return rawFetch(parsed.toString(), safeInit);
+  };
+};
+return { sha256Bytes, hmacSha256Hex, generateSaltHex, normalizeSecret, fingerprintApiKey, redactSecret, createKeyBindingGate, createGatedFetch };
 })();
 
 // ---- src/llm.mjs
 const __llm = (() => {
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), hardened for official & third-party relay endpoints:
-// string-aware balanced-brace JSON extraction, unclosed `<think>` & `//` comment
-// stripping, Partial JSON Salvage on length truncation, and short backoff retries
-// for transient 429 / 5xx / network hiccups.
+// timeout capped), hardened for official, local & third-party relay endpoints:
+// - Strict omission of `Authorization` when `omitAuth` / passwordless local;
+// - `redirect: 'manual'` + cross-origin 301/302/303/307/308 interception (zero credential leak);
+// - Hard JS timeout + `AbortSignal` cancellation without passing uncloneable objects over IPC;
+// - Strict separation of non-retryable (401/402/403/404/invalid-param 400) vs transient (429 Retry-After / 5xx);
+// - `<think>...</think>`, server-prefilled `</think>`, `<thought>`, comments & Partial JSON Salvage;
+// - Full + partial fragment secret redaction on every diagnostic path.
 
-const { endpointUrl } = __providers;
+const { endpointUrl, parseEndpointBase, prefersMaxCompletionTokens } = __providers;
+const { redactSecret } = __security;
 
-const TIMEOUT_MS = 45000;
+const DEFAULT_TIMEOUT_MS = 40000;
+const LIST_MODELS_TIMEOUT_MS = 15000;
 const MAX_TOKENS = 1400;
-const MAX_ATTEMPTS = 6;
+const MAX_COMPAT_STEPS = 5;
 const MAX_TRANSIENT_RETRIES = 2;
+const MAX_RETRY_AFTER_MS = 12000;
+const MAX_SAME_ORIGIN_REDIRECTS = 2;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const createLlmError = (message, meta = {}) => {
+  const error = new Error(message);
+  error.name = 'LlmError';
+  error.code = meta.code ?? 'llm-error';
+  error.status = meta.status ?? null;
+  error.retryable = Boolean(meta.retryable);
+  error.authFailure = Boolean(meta.authFailure);
+  error.quotaFailure = Boolean(meta.quotaFailure);
+  return error;
+};
+
+const createAbortError = (reason = '请求已取消') => {
+  const error = new Error(reason);
+  error.name = 'AbortError';
+  error.code = 'aborted';
+  return error;
+};
+
+const isAbortError = (error) => Boolean(
+  error?.name === 'AbortError' || error?.code === 'aborted',
+);
+
+const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    reject(createAbortError());
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(createAbortError());
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, Math.max(0, ms));
+  timer?.unref?.();
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
+const readHeader = (headers, targetName) => {
+  if (!headers) return '';
+  const wanted = targetName.toLowerCase();
+  if (typeof headers.get === 'function') return String(headers.get(targetName) ?? headers.get(wanted) ?? '').trim();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === wanted && v !== undefined && v !== null) return String(v).trim();
+  }
+  return '';
+};
+
+const parseRetryAfterMs = (headers, now = Date.now()) => {
+  const raw = readHeader(headers, 'retry-after');
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Math.max(0, Math.round(Number(raw) * 1000));
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - now);
+  return null;
+};
 
 /* String-aware cleaner: strips `//` and `/* ... * /` comments and structural trailing commas outside strings. */
 const cleanJsonSyntax = (text) => {
@@ -2610,23 +3410,31 @@ const cleanJsonSyntax = (text) => {
   return finalOut;
 };
 
-/* Strips `<think>...</think>`, unclosed leading `<think>` preambles, and Markdown code fences. */
+/* Strips `<think>...</think>`, `<thought>...</thought>`, server-prefilled stray `</think>`, unclosed `<think>`, and Markdown fences. */
 const stripReasoningAndFences = (raw) => {
   let text = String(raw ?? '').trim();
   let hadWrapper = false;
-  if (/<think>/i.test(text)) {
+  if (/<\/?(?:think|thought)>/i.test(text)) {
     hadWrapper = true;
-    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-    // Handle unclosed leading `<think>` reasoning block followed by the JSON object.
-    if (/^<think>/i.test(text)) {
+    text = text.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+    // Handle server-prefilled reasoning templates that omit opening `<think>` and emit `...reasoning...</think>{...}`.
+    const closeMatch = /<\/(?:think|thought)>/gi;
+    let match;
+    let lastCloseEnd = -1;
+    while ((match = closeMatch.exec(text)) !== null) {
+      lastCloseEnd = match.index + match[0].length;
+    }
+    if (lastCloseEnd !== -1) text = text.slice(lastCloseEnd).trim();
+    // Handle unclosed leading `<think>` / `<thought>` reasoning block followed by the JSON object.
+    if (/^<(?:think|thought)>/i.test(text)) {
       const jsonKeyMatch = /\{\s*"(?:summary|primaryScene|valence|ok)"/.exec(text);
       if (jsonKeyMatch) text = text.slice(jsonKeyMatch.index).trim();
-      else text = text.replace(/^<think>/i, '').trim();
+      else text = text.replace(/^<(?:think|thought)>/i, '').trim();
     }
   }
   if (text.startsWith('```')) {
     hadWrapper = true;
-    text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
+    text = text.replace(/^```[a-zA-Z0-9_-]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
   } else {
     const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
     if (fenced && fenced[1].includes('{')) {
@@ -2744,6 +3552,7 @@ const salvagePartialJson = (raw) => {
 
 const inspectExtractJson = (raw, { allowPartial = false } = {}) => {
   const { text, hadWrapper } = stripReasoningAndFences(raw);
+  if (!text) throw new SyntaxError('empty content after stripping reasoning');
   const candidates = scanBalancedCandidates(text);
   let lastError = null;
   for (const { slice, complete, hadNoise } of candidates) {
@@ -2792,27 +3601,92 @@ const usageOf = (usage) => ({
   reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
 });
 
-const redact = (text, apiKey) => String(text)
-  .split(apiKey || '\u0000').join('[已隐藏]')
-  .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1[已隐藏]')
-  .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
+/**
+ * Builds clean HTTP headers. When `omitAuth` is true or `apiKey` is empty,
+ * `Authorization` is strictly absent (`'Authorization' in headers === false`).
+ */
+const headersFor = (apiKey, omitAuth = false) => {
+  const headers = { 'Content-Type': 'application/json' };
+  const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!omitAuth && trimmed) headers.Authorization = `Bearer ${trimmed}`;
+  return headers;
+};
 
-/* What a status means to someone who just pasted a key in. */
-const explainStatus = (status) => ({
-  401: '密钥无效或已过期',
-  402: '账户余额不足',
-  403: '没有权限使用这个模型或接口',
-  404: '地址或模型名不对（用“测试连接”看看可用的模型）',
-  429: '请求太频繁或额度用完了',
-}[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
+const isHardQuotaError = (errorText) => /insufficient_quota|quota[_\s-]*exceeded|余额不足|欠费|账户余额|billing|arrears|credit\s*balance/i.test(errorText);
+const isAuthErrorBody = (errorText) => /api[_ -]?key.*(?:invalid|not\s+valid|expired|incorrect|unauthorized)|invalid[_ -]?api[_ -]?key|authentication\s+fails|密钥无效|令牌无效|无效的令牌/i.test(errorText);
+const isModelErrorBody = (errorText) => /model[_\s-]*(?:not[_\s-]*found|not[_\s-]*exist|invalid|unsupported)|does\s+not\s+exist.*model|model.*does\s+not\s+exist|无此模型|模型不存在/i.test(errorText);
 
-const headersFor = (apiKey) => ({
-  'Content-Type': 'application/json',
-  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-});
+const diagnoseHttpFailure = (status, errorText, model = '') => {
+  if (status === 401 || isAuthErrorBody(errorText)) {
+    return {
+      code: 'auth-invalid',
+      authFailure: true,
+      quotaFailure: false,
+      hint: 'API 密钥无效或已过期，请核对设置中的密钥',
+    };
+  }
+  if (status === 402 || isHardQuotaError(errorText)) {
+    return {
+      code: 'quota-exhausted',
+      authFailure: false,
+      quotaFailure: true,
+      hint: '账户余额不足或套餐额度已用尽，请前往服务商后台检查额度',
+    };
+  }
+  if (status === 403) {
+    return {
+      code: 'auth-forbidden',
+      authFailure: true,
+      quotaFailure: false,
+      hint: 'API 密钥没有权限访问该接口或模型（请检查模型权限或地区限制）',
+    };
+  }
+  if (isModelErrorBody(errorText)) {
+    return {
+      code: 'model-not-found',
+      authFailure: false,
+      quotaFailure: false,
+      hint: `模型名称${model ? `「${model}」` : ''}不存在或未开放（可运行“花笺：测试 AI 连接”查看可用模型）`,
+    };
+  }
+  if (status === 404) {
+    return {
+      code: 'endpoint-not-found',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '接口路径或模型名不存在（请检查接口地址是否填错，或运行“测试连接”核对可用模型）',
+    };
+  }
+  if (status === 429) {
+    return {
+      code: 'rate-limited',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '请求过于频繁触发限流，请稍后再试',
+    };
+  }
+  if (status === 400 || status === 422) {
+    return {
+      code: 'bad-request',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '请求参数不被该接口或模型接受，请检查模型名或关闭“思考”方式',
+    };
+  }
+  if (status >= 500) {
+    return {
+      code: 'server-error',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '服务商或中转站内部繁忙出错，请稍后再试',
+    };
+  }
+  return { code: `http-${status}`, authFailure: false, quotaFailure: false, hint: '' };
+};
 
 /** The request body for this attempt, from the compat record. */
 const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens = MAX_TOKENS }, compat) => {
+  const defaultMaxField = prefersMaxCompletionTokens(model) ? 'max_completion_tokens' : 'max_tokens';
   const body = {
     model,
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
@@ -2821,29 +3695,196 @@ const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens =
     response_format: { type: 'json_object' },
     ...thinkingFields,
   };
-  body[compat.maxTokensField ?? 'max_tokens'] = maxTokens;
+  body[compat.maxTokensField ?? defaultMaxField] = maxTokens;
   if (compat.reasoningEffort && 'reasoning_effort' in body) body.reasoning_effort = compat.reasoningEffort;
   for (const field of compat.drop ?? []) delete body[field];
   return body;
 };
 
-/* Reads a 400/422 body for the field it complains about and returns the next
- * compat record, or null when there is nothing left to try. */
-const nextCompat = (compat, body, errorText) => {
+/* Reads a 400/422 body ONLY when it complains about an unsupported optional field.
+ * Never retries invalid-key, quota, or model-not-found 400 responses! */
+const nextCompat = (compat, body, errorText, model) => {
+  if (isAuthErrorBody(errorText) || isHardQuotaError(errorText) || isModelErrorBody(errorText)) {
+    return null;
+  }
   const text = errorText.toLowerCase();
-  if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
+  const defaultMaxField = prefersMaxCompletionTokens(model) ? 'max_completion_tokens' : 'max_tokens';
+  const currentMaxField = compat.maxTokensField ?? defaultMaxField;
+  if (currentMaxField === 'max_tokens' && (text.includes('max_tokens') || text.includes('max_completion_tokens'))) {
     return { ...compat, maxTokensField: 'max_completion_tokens' };
   }
-  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort')) {
+  if (currentMaxField === 'max_completion_tokens' && text.includes('max_completion_tokens') && !compat.triedMaxSwap) {
+    return { ...compat, maxTokensField: 'max_tokens', triedMaxSwap: true };
+  }
+  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort') && /value|enum|allowed|invalid|none/i.test(text) && !/unrecognized|unknown|extra_forbidden|not\s+supported/i.test(text)) {
     return { ...compat, reasoningEffort: 'low' };
   }
+  if ('response_format' in body && (text.includes('response_format') || text.includes('json_object'))) {
+    return { ...compat, drop: [...new Set([...(compat.drop ?? []), 'response_format'])] };
+  }
   const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
-  const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
-  if (!field) return null;
-  return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
+  if (named) {
+    return { ...compat, drop: [...new Set([...(compat.drop ?? []), named])] };
+  }
+  const genericUnknownParam = /unknown\s+field|unrecognized\s+request\s+argument|extra_forbidden|additional\s+properties|unsupported\s+parameter|unexpected\s+field/i.test(text);
+  if (genericUnknownParam) {
+    const fallbackField = OPTIONAL_FIELDS.find((name) => name in body);
+    if (fallbackField) return { ...compat, drop: [...new Set([...(compat.drop ?? []), fallbackField])] };
+  }
+  return null;
 };
 
-const isHardQuota429 = (errorText) => /insufficient_quota|余额不足|欠费|billing/i.test(errorText);
+/* Races a single network call against a hard JS timer AND an AbortSignal, plus `redirect: 'manual'` cross-origin firewall. */
+const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey }) => {
+  if (signal?.aborted) throw createAbortError();
+  const originParsed = new URL(url);
+  let currentUrl = url;
+
+  for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop += 1) {
+    if (signal?.aborted) throw createAbortError();
+    const callFetch = async () => {
+      const reqInit = { ...init, timeoutMs, redirect: 'manual' };
+      try {
+        return await fetch(currentUrl, reqInit);
+      } catch (err) {
+        if (/invalid-arguments[\s\S]*redirect/i.test(String(err?.message ?? err))) {
+          const { redirect: _omitted, ...fallbackInit } = reqInit;
+          return fetch(currentUrl, fallbackInit);
+        }
+        throw err;
+      }
+    };
+
+    const response = await new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(createAbortError());
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.('abort', onAbort);
+        reject(createLlmError(`接口请求超时（超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未响应）`, {
+          code: 'timeout',
+          retryable: true,
+        }));
+      }, timeoutMs);
+      timer?.unref?.();
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+
+      callFetch().then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener?.('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener?.('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+
+    // Secondary defense: if an underlying fetch implementation followed a redirect silently, verify final `response.url` origin.
+    if (response?.url) {
+      let finalParsed = null;
+      try {
+        finalParsed = new URL(response.url, currentUrl);
+      } catch {
+        finalParsed = null;
+      }
+      if (finalParsed && finalParsed.origin !== originParsed.origin) {
+        throw createLlmError(
+          `接口触发跨源重定向（${originParsed.origin} → ${finalParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+          { code: 'cross-origin-redirect', status: response.status || 302, retryable: false },
+        );
+      }
+    }
+
+    const isRedirectStatus = response?.type === 'opaqueredirect' || (response?.status >= 300 && response?.status < 400);
+    if (!isRedirectStatus) return response;
+
+    const location = readHeader(response?.headers, 'location');
+    if (!location) {
+      throw createLlmError(
+        `接口返回重定向状态（${response?.status || 302}）但未提供安全目标地址，为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+        { code: 'redirect-blocked', status: response?.status || 302, retryable: false },
+      );
+    }
+    let nextParsed;
+    try {
+      nextParsed = new URL(location, currentUrl);
+    } catch {
+      throw createLlmError(
+        `接口重定向目标地址无效（${redactSecret(location, apiKey).slice(0, 80)}），请在设置中直接填写最终接口地址`,
+        { code: 'redirect-blocked', status: response.status, retryable: false },
+      );
+    }
+    if (nextParsed.origin !== originParsed.origin || nextParsed.username || nextParsed.password) {
+      throw createLlmError(
+        `接口触发跨源重定向（${originParsed.origin} → ${nextParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+        { code: 'cross-origin-redirect', status: response.status, retryable: false },
+      );
+    }
+    const method = String(init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && (response.status === 301 || response.status === 302 || response.status === 303)) {
+      throw createLlmError(
+        `接口地址返回 ${response.status} 重定向（目标路径 ${nextParsed.pathname}），POST 请求会被降级：请在设置中将接口地址更新为最终地址`,
+        { code: 'redirect-post-downgrade', status: response.status, retryable: false },
+      );
+    }
+    if (hop >= MAX_SAME_ORIGIN_REDIRECTS) {
+      throw createLlmError('接口同源重定向次数过多，请检查接口地址配置', { code: 'redirect-loop', status: response.status, retryable: false });
+    }
+    currentUrl = nextParsed.toString();
+  }
+  throw createLlmError('接口重定向异常，请直接填写最终接口地址', { code: 'redirect-loop', retryable: false });
+};
+
+const resolveValidatedEndpoint = (baseUrl, endpoint) => {
+  const parsed = parseEndpointBase(baseUrl);
+  if (!parsed.ok) {
+    throw createLlmError(parsed.error, { code: parsed.code, retryable: false });
+  }
+  const url = endpointUrl(baseUrl, endpoint);
+  if (!url) {
+    throw createLlmError('还没有选择服务商或填写接口地址', { code: 'no-endpoint', retryable: false });
+  }
+  return { url, parsed };
+};
+
+const parseResponseJson = (response, apiKey) => {
+  try {
+    const data = response.json();
+    if (!data || typeof data !== 'object') throw new Error('non-object json');
+    return data;
+  } catch {
+    let rawPreview = '';
+    try {
+      rawPreview = redactSecret(response.text?.() ?? '', apiKey).trim();
+    } catch {
+      rawPreview = '';
+    }
+    if (/^<!doctype\s+html|^<html/i.test(rawPreview)) {
+      throw createLlmError('接口返回的是网页（HTML）而非 JSON：可能误填了聊天网页地址，请填写 API 接口地址（通常以 /v1 结尾）', {
+        code: 'non-json-html',
+        retryable: false,
+      });
+    }
+    throw createLlmError('接口返回的不是合法 JSON（接口地址可能填错了）', {
+      code: 'non-json-response',
+      retryable: false,
+    });
+  }
+};
 
 /**
  * @returns {Promise<{ json, usage, ms, thought: boolean, directJson: boolean, salvaged: boolean, compat }>}
@@ -2852,6 +3893,7 @@ const chatJson = async ({
   fetch,
   baseUrl,
   apiKey,
+  omitAuth = false,
   model,
   temperature,
   thinkingFields = {},
@@ -2860,53 +3902,99 @@ const chatJson = async ({
   maxTokens,
   compat: start = {},
   retryDelayMs = 350,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal = null,
 }) => {
-  const url = endpointUrl(baseUrl, 'chat/completions');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  if (!model) throw new Error('还没有填写模型名');
+  const { url, parsed: endpointInfo } = resolveValidatedEndpoint(baseUrl, 'chat/completions');
+  const trimmedModel = String(model ?? '').trim();
+  if (!trimmedModel) throw createLlmError('还没有填写模型名', { code: 'no-model', retryable: false });
+
   let compat = { drop: [], ...start };
+  let effectiveMaxTokens = maxTokens ?? MAX_TOKENS;
+  let bumpedReasoningBudget = false;
   let transientRetries = 0;
   const started = performance.now();
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS + MAX_TRANSIENT_RETRIES; attempt += 1) {
-    const body = bodyFor({ model, temperature, thinkingFields, system, user, maxTokens }, compat);
+  for (let attempt = 0; attempt < MAX_COMPAT_STEPS + MAX_TRANSIENT_RETRIES + 2; attempt += 1) {
+    if (signal?.aborted) throw createAbortError();
+    const body = bodyFor({ model: trimmedModel, temperature, thinkingFields, system, user, maxTokens: effectiveMaxTokens }, compat);
     let response;
     try {
-      response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
+      response = await executeGuardedFetch({
+        fetch,
+        url,
+        init: { method: 'POST', headers: headersFor(apiKey, omitAuth), body: JSON.stringify(body) },
+        timeoutMs,
+        signal,
+        apiKey,
+      });
     } catch (error) {
+      if (isAbortError(error)) throw error;
+      if (error?.name === 'LlmError' && !error.retryable) throw error;
       if (transientRetries < MAX_TRANSIENT_RETRIES) {
         transientRetries += 1;
-        await sleep(retryDelayMs * transientRetries);
+        await abortableSleep(retryDelayMs * (2 ** (transientRetries - 1)), signal);
         continue;
       }
-      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
+      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://，若服务使用 http:// 请显式写出）' : '';
+      const cleanMsg = redactSecret(error?.message ?? error, apiKey);
+      if (error?.code === 'timeout') {
+        throw createLlmError(`${cleanMsg}：服务商或中转站响应过慢，请稍后再试`, { code: 'timeout', retryable: false });
+      }
+      throw createLlmError(`无法连接接口（${endpointInfo.origin}）：${cleanMsg}${schemeHint}`, {
+        code: 'network-unreachable',
+        retryable: false,
+      });
     }
 
     if (response.ok) {
-      let data;
-      try {
-        data = response.json();
-      } catch {
-        throw new Error('接口返回的不是 JSON（地址可能填错了）');
-      }
+      const data = parseResponseJson(response, apiKey);
       const choice = data?.choices?.[0];
       const text = contentOf(choice?.message);
       const usage = usageOf(data?.usage);
       const isTruncated = choice?.finish_reason === 'length';
-      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0 || /<think>/i.test(text));
-      if (!text) {
-        throw new Error(isTruncated
-          ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
-          : '接口返回了空内容');
+      const thought = Boolean(
+        choice?.message?.reasoning_content
+        || choice?.message?.reasoning
+        || usage.reasoning > 0
+        || /<\/?(?:think|thought)>/i.test(text),
+      );
+
+      const strippedCheck = stripReasoningAndFences(text).text;
+      if (!text || !strippedCheck) {
+        if (isTruncated && thought && !bumpedReasoningBudget && effectiveMaxTokens < 3600) {
+          bumpedReasoningBudget = true;
+          effectiveMaxTokens = Math.min(4096, Math.max(2800, effectiveMaxTokens * 2));
+          continue;
+        }
+        throw createLlmError(
+          isTruncated || thought
+            ? '回答被长度上限截断：该模型在思考阶段耗尽了输出长度，请在设置中切换关闭“思考”的方式或更换非推理模型'
+            : '接口返回了空内容',
+          { code: isTruncated ? 'truncated' : 'empty-response', retryable: false },
+        );
       }
+
       let parsed;
       try {
         parsed = inspectExtractJson(text, { allowPartial: isTruncated });
       } catch {
         if (isTruncated) {
-          throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
+          if (thought && !bumpedReasoningBudget && effectiveMaxTokens < 3600) {
+            bumpedReasoningBudget = true;
+            effectiveMaxTokens = Math.min(4096, Math.max(2800, effectiveMaxTokens * 2));
+            continue;
+          }
+          throw createLlmError(
+            `回答被长度上限截断（${usage.output || '?'} token）：请在设置中确认已关闭“思考”，或更换非推理模型`,
+            { code: 'truncated', retryable: false },
+          );
         }
-        throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
+        const safePreview = redactSecret(strippedCheck.slice(0, 120), apiKey);
+        throw createLlmError(`模型没有按要求返回合法 JSON：${safePreview}`, {
+          code: 'invalid-model-json',
+          retryable: false,
+        });
       }
       return {
         json: parsed.json,
@@ -2921,41 +4009,85 @@ const chatJson = async ({
 
     const errorText = (() => {
       try {
-        return redact(response.text(), apiKey);
+        return redactSecret(response.text?.() ?? '', apiKey);
       } catch {
         return '';
       }
     })();
 
-    const isTransientHttp = (response.status === 429 && !isHardQuota429(errorText))
-      || (response.status >= 500 && response.status <= 599);
-    if (isTransientHttp && transientRetries < MAX_TRANSIENT_RETRIES) {
+    const isTransientServer = response.status === 408 || (response.status >= 500 && response.status <= 504);
+    const isTransient429 = response.status === 429 && !isHardQuotaError(errorText);
+    if ((isTransientServer || isTransient429) && transientRetries < MAX_TRANSIENT_RETRIES) {
+      const retryAfterMs = isTransient429 ? parseRetryAfterMs(response.headers) : null;
+      if (retryAfterMs !== null && retryAfterMs > MAX_RETRY_AFTER_MS) {
+        throw createLlmError(
+          `接口返回 429（触发限流，服务商要求等待 ${Math.ceil(retryAfterMs / 1000)} 秒后再试）：${errorText.slice(0, 180) || '请求过于频繁'}`,
+          { code: 'rate-limited', status: 429, retryable: false },
+        );
+      }
       transientRetries += 1;
-      await sleep(retryDelayMs * transientRetries * (response.status === 429 ? 1.5 : 1));
+      const fallbackDelay = Math.round(retryDelayMs * (2 ** (transientRetries - 1)) * (isTransient429 ? 1.5 : 1));
+      const waitMs = retryAfterMs !== null ? Math.max(retryDelayMs, retryAfterMs) : fallbackDelay;
+      await abortableSleep(waitMs, signal);
       continue;
     }
 
-    const retryable = response.status === 400 || response.status === 422;
-    const next = retryable ? nextCompat(compat, body, errorText) : null;
+    const canTryCompat = response.status === 400 || response.status === 422;
+    const next = canTryCompat ? nextCompat(compat, body, errorText, trimmedModel) : null;
     if (!next) {
-      const hint = explainStatus(response.status);
-      throw new Error(`接口返回 ${response.status}${hint ? `（${hint}）` : ''}：${errorText.slice(0, 240) || response.statusText}`);
+      const diag = diagnoseHttpFailure(response.status, errorText, trimmedModel);
+      const detail = errorText.slice(0, 220) || redactSecret(response.statusText ?? '', apiKey);
+      throw createLlmError(
+        `接口返回 ${response.status}${diag.hint ? `（${diag.hint}）` : ''}${detail ? `：${detail}` : ''}`,
+        {
+          code: diag.code,
+          status: response.status,
+          retryable: false,
+          authFailure: diag.authFailure,
+          quotaFailure: diag.quotaFailure,
+        },
+      );
     }
     compat = next;
   }
-  throw new Error('接口一直拒绝请求，换个模型试试');
+  throw createLlmError('接口连续拒绝请求参数，请更换兼容 OpenAI 协议的模型再试', { code: 'compat-exhausted', retryable: false });
 };
 
 /** GET /models, as most OpenAI-compatible servers offer it. */
-const listModels = async ({ fetch, baseUrl, apiKey }) => {
-  const url = endpointUrl(baseUrl, 'models');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
-  if (!response.ok) {
-    const hint = explainStatus(response.status);
-    throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
+const listModels = async ({ fetch, baseUrl, apiKey, omitAuth = false, timeoutMs = LIST_MODELS_TIMEOUT_MS, signal = null }) => {
+  const { url, parsed: endpointInfo } = resolveValidatedEndpoint(baseUrl, 'models');
+  let response;
+  try {
+    response = await executeGuardedFetch({
+      fetch,
+      url,
+      init: { method: 'GET', headers: headersFor(apiKey, omitAuth) },
+      timeoutMs,
+      signal,
+      apiKey,
+    });
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (error?.name === 'LlmError') throw error;
+    throw createLlmError(`无法连接接口（${endpointInfo.origin}）：${redactSecret(error?.message ?? error, apiKey)}`, {
+      code: 'network-unreachable',
+      retryable: false,
+    });
   }
-  const data = response.json();
+  if (!response.ok) {
+    let errorText = '';
+    try {
+      errorText = redactSecret(response.text?.() ?? '', apiKey);
+    } catch {
+      errorText = '';
+    }
+    const diag = diagnoseHttpFailure(response.status, errorText);
+    throw createLlmError(
+      `获取模型列表失败 ${response.status}${diag.hint ? `（${diag.hint}）` : ''}`,
+      { code: diag.code, status: response.status, retryable: false, authFailure: diag.authFailure, quotaFailure: diag.quotaFailure },
+    );
+  }
+  const data = parseResponseJson(response, apiKey);
   const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
   return list.map((item) => (typeof item === 'string' ? item : item?.id ?? item?.name)).filter(Boolean).sort();
 };
@@ -2963,17 +4095,54 @@ const listModels = async ({ fetch, baseUrl, apiKey }) => {
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
 /** "测试连接": the model list (when offered), one tiny JSON call, and structured diagnostics. */
-const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
+const testConnection = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  omitAuth = false,
+  model,
+  thinkingFields,
+  compat,
+  timeoutMs,
+  signal = null,
+}) => {
   const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null, diagnostics: null };
   try {
-    report.models = await listModels({ fetch, baseUrl, apiKey });
-    report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
+    report.models = await listModels({
+      fetch,
+      baseUrl,
+      apiKey,
+      omitAuth,
+      timeoutMs: timeoutMs ? Math.min(timeoutMs, LIST_MODELS_TIMEOUT_MS) : LIST_MODELS_TIMEOUT_MS,
+      signal,
+    });
+    report.modelListed = report.models.length === 0 || !model ? null : report.models.includes(model);
   } catch (error) {
-    report.modelsError = String(error?.message ?? error);
+    if (isAbortError(error)) throw error;
+    report.modelsError = redactSecret(error?.message ?? error, apiKey);
+    // Do not send a second request with an invalid key or cross-origin redirect if /models already caught it!
+    if (error?.authFailure || error?.quotaFailure || error?.code === 'cross-origin-redirect') {
+      if (model) report.chatError = report.modelsError;
+      return report;
+    }
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', maxTokens: 120, compat });
+      report.chat = await chatJson({
+        fetch,
+        baseUrl,
+        apiKey,
+        omitAuth,
+        model,
+        temperature: 0.2,
+        thinkingFields,
+        system: PING_SYSTEM,
+        user: '测试',
+        maxTokens: 160,
+        compat,
+        timeoutMs,
+        signal,
+      });
       report.diagnostics = {
         latencyMs: report.chat.ms,
         thought: report.chat.thought,
@@ -2982,12 +4151,13 @@ const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, c
         jsonHint: report.chat.directJson ? 'JSON 一次直通' : '含包裹文本，已由平衡栈清洗提取',
       };
     } catch (error) {
-      report.chatError = String(error?.message ?? error);
+      if (isAbortError(error)) throw error;
+      report.chatError = redactSecret(error?.message ?? error, apiKey);
     }
   }
   return report;
 };
-return { salvagePartialJson, inspectExtractJson, extractJson, usageOf, chatJson, listModels, testConnection };
+return { createLlmError, createAbortError, isAbortError, parseRetryAfterMs, salvagePartialJson, inspectExtractJson, extractJson, usageOf, headersFor, chatJson, listModels, testConnection };
 })();
 
 // ---- src/random.mjs
@@ -3052,14 +4222,17 @@ return { hashString, hash01, createRandom, between, weightedPick };
 const __director = (() => {
 // The AI director service, shared by every mount of the visualizer:
 // - Protocol v3 (`primaryScene` + optional Gold Pair `contrastScene`) with 100% zero-cost compatibility for v1/v2 caches;
-// - Awaits historical `loadAudio()` BEFORE dispatching first-call AI queries so known BPM/key reach the prompt;
-// - Dynamic `maxTokens` budget scaled by sung paragraph count (`clamp(700 + N * 115, 950, 2200)`);
+// - Unified salted HMAC key <-> canonical origin gate across auto-analysis, prefetch, reanalyze, requestDirection & testConnection;
+// - Strict omission of `Authorization` headers on passwordless local endpoints (Ollama, LM Studio, localhost, 127.0.0.1, [::1]);
+// - `setupEpoch` + `AbortController` in-flight cancellation on settings/song changes (zero stale response pollution);
+// - Lightweight auth/quota circuit breaker preventing repeated 401/403 credential stuffing across track skips;
 // - 3-Stage `curationLock` anti-bounce state machine (`t >= 18s` or paragraph >= 3 permanently freezes `primaryScene`).
 
 const { analyzeLyrics, lyricFingerprint, songKeyOf } = __lyrics;
 const { DIRECTION_VERSION, MIN_DIRECTION_VERSION, buildPrompt, localDirection, validateDirection } = __direction;
-const { chatJson, testConnection } = __llm;
-const { THINKING_OFF, baseUrlFor, isLocalUrl, thinkingMethodFor } = __providers;
+const { chatJson, createLlmError, isAbortError, testConnection } = __llm;
+const { PROVIDERS, THINKING_OFF, resolveEndpointTarget, thinkingMethodFor } = __providers;
+const { createGatedFetch, createKeyBindingGate, redactSecret } = __security;
 const { hashString } = __random;
 const { GOLD_PAIRS, curateFromDirection, formatCurationSoul, sanitizeScenePair } = __curator;
 
@@ -3079,6 +4252,8 @@ const STATUS_TEXT = {
   cached: 'AI 导演（记忆）',
   error: 'AI 出错，用本地导演',
   'no-key': '没填密钥，用本地导演',
+  'key-unconfirmed': '接口已变更，待确认密钥，暂用本地导演',
+  'circuit-open': 'AI 鉴权暂停，暂用本地导演',
   off: '本地导演',
 };
 
@@ -3173,16 +4348,52 @@ const advanceCurationLock = (entry, nextLocal, { time = null, initialRestore = f
   };
 };
 
-const createDirector = ({ folium, store, getConfig }) => {
+const hasEndpointInput = (config) => Boolean(
+  String(config?.baseUrl ?? '').trim() || PROVIDERS[config?.provider]?.url,
+);
+
+const setupSignatureOf = (config) => `${config?.provider ?? ''}|${String(config?.baseUrl ?? '').trim()}|${String(config?.model ?? '').trim()}`;
+
+const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, timeoutMs, prefetchDelayMs = PREFETCH_DELAY_MS }) => {
   const log = folium.log;
   const entries = new Map();
   const liveMounts = new Set();
   const queue = [];
+  const activeControllers = new Map();
+  let testController = null;
+  let prefetchLyricsController = null;
   let working = false;
   let compat = null;
   let usage = null;
   let prefetchTimer = null;
   let disposed = false;
+  let setupEpoch = 0;
+  let lastLoggedUnconfirmedTarget = '';
+  let lastSetupSig = setupSignatureOf(getConfig());
+
+  let circuit = {
+    open: false,
+    targetKey: '',
+    code: '',
+    status: null,
+    message: '',
+    count: 0,
+    openedAt: 0,
+  };
+
+  const resetCircuit = () => {
+    circuit = { open: false, targetKey: '', code: '', status: null, message: '', count: 0, openedAt: 0 };
+  };
+
+  const isMainContext = () => folium.env?.context === 'main';
+
+  const keyGate = createKeyBindingGate({
+    store,
+    getSecret: () => folium.secrets.get('apiKey'),
+    resolveTarget: resolveEndpointTarget,
+    isMainContext,
+  });
+  if (isMainContext()) keyGate.boot(getConfig()).catch(() => {});
 
   const loadCompat = async () => {
     compat ??= (await store.get('compat')) ?? {};
@@ -3210,7 +4421,97 @@ const createDirector = ({ folium, store, getConfig }) => {
 
   const configured = () => {
     const config = getConfig();
-    return config.ai && folium.env?.context === 'main' && Boolean(config.model) && Boolean(baseUrlFor(config));
+    return Boolean(config.ai && isMainContext() && String(config.model ?? '').trim() && hasEndpointInput(config));
+  };
+
+  const cancelPrefetchWork = () => {
+    if (prefetchTimer) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+    if (prefetchLyricsController) {
+      prefetchLyricsController.abort();
+      prefetchLyricsController = null;
+    }
+  };
+
+  const abortAllInFlight = () => {
+    cancelPrefetchWork();
+    for (const item of queue.splice(0)) item.queued = false;
+    for (const [key, controller] of activeControllers.entries()) {
+      controller.abort();
+      activeControllers.delete(key);
+    }
+    for (const entry of entries.values()) {
+      entry.askSeq = (entry.askSeq ?? 0) + 1;
+    }
+  };
+
+  /**
+   * Single unified authorization & transport choke-point for ALL AI requests.
+   * No other module or method reads the host secret store or calls raw host fetch directly.
+   */
+  const acquireSession = async ({ manual = false, allowWhenAiDisabled = false } = {}) => {
+    const config = getConfig();
+    if (!isMainContext()) {
+      return { ok: false, code: 'not-main-context', message: '导出或预览窗口不发起在线 AI 请求' };
+    }
+    if (!allowWhenAiDisabled && !config.ai) {
+      return { ok: false, code: 'ai-off', message: 'AI 导演已关闭' };
+    }
+    const decision = await keyGate.authorize(config);
+    if (!decision.allowed) {
+      return {
+        ok: false,
+        code: decision.code,
+        message: decision.message,
+        target: decision.target,
+      };
+    }
+    const targetKey = `${decision.target.targetId}|${config.model}`;
+    if (!manual && circuit.open && circuit.targetKey === targetKey) {
+      return {
+        ok: false,
+        code: 'circuit-open',
+        message: circuit.message,
+        target: decision.target,
+      };
+    }
+    const gatedFetch = createGatedFetch((url, init) => folium.net.fetch(url, init), decision);
+    return {
+      ok: true,
+      config,
+      target: decision.target,
+      targetKey,
+      baseUrl: decision.target.canonicalUrl,
+      apiKey: decision.apiKey,
+      omitAuth: decision.omitAuth,
+      authCode: decision.code,
+      fetch: gatedFetch,
+    };
+  };
+
+  const tripCircuitIfHardFailure = (error, targetKey) => {
+    if (!error || isAbortError(error)) return false;
+    const shouldTrip = Boolean(error.authFailure || error.quotaFailure || error.code === 'cross-origin-redirect');
+    if (!shouldTrip) return false;
+    const count = circuit.targetKey === targetKey ? circuit.count + 1 : 1;
+    const cleanReason = String(error.message ?? error).slice(0, 150);
+    circuit = {
+      open: true,
+      targetKey,
+      code: error.code || 'auth-circuit',
+      status: error.status ?? null,
+      message: `AI 请求已触发安全熔断暂停（${cleanReason}）：请在设置中修正后运行“测试 AI 连接”恢复`,
+      count,
+      openedAt: Date.now(),
+    };
+    cancelPrefetchWork();
+    for (const queuedEntry of queue.splice(0)) {
+      queuedEntry.queued = false;
+      if (!queuedEntry.ai) setStatus(queuedEntry, 'circuit-open', circuit.message);
+    }
+    return true;
   };
 
   /* One entry per song and lyric: a new lyric for the same song starts over. */
@@ -3248,7 +4549,9 @@ const createDirector = ({ folium, store, getConfig }) => {
       if (entries.size > 12) {
         for (const [otherKey, other] of entries) {
           if (entries.size <= 12) break;
-          if (other !== entry && other.listeners.size === 0 && !other.queued) entries.delete(otherKey);
+          if (other !== entry && other.listeners.size === 0 && !other.queued && !activeControllers.has(otherKey)) {
+            entries.delete(otherKey);
+          }
         }
       }
     } else if (duration > 0) {
@@ -3329,37 +4632,38 @@ const createDirector = ({ folium, store, getConfig }) => {
       }
     } finally {
       working = false;
+      if (queue.length > 0 && !disposed) runQueue();
     }
   };
 
   const enqueue = (entry, urgent) => {
-    if (entry.ai || entry.queued || !configured()) return;
-    if (Date.now() - entry.failedAt < RETRY_AFTER_MS) return;
+    if (disposed || entry.ai || entry.queued || !configured()) return;
+    const config = getConfig();
+    const resolved = resolveEndpointTarget(config);
+    if (!entry.manualReanalyze && resolved.ok && circuit.open && circuit.targetKey === `${resolved.targetId}|${config.model}`) {
+      setStatus(entry, 'circuit-open', circuit.message);
+      return;
+    }
+    if (!entry.manualReanalyze && Date.now() - entry.failedAt < RETRY_AFTER_MS) return;
     entry.queued = true;
     if (urgent) queue.unshift(entry);
     else queue.push(entry);
     runQueue();
   };
 
-  const hasKey = async () => {
-    const apiKey = await folium.secrets.get('apiKey').catch(() => null);
-    return { apiKey, ok: Boolean(apiKey) || isLocalUrl(baseUrlFor(getConfig())) };
-  };
-
-  /** One AI call for one lyric: the validated v3 direction, raw JSON and token cost. Throws on failure. */
-  const requestDirection = async ({ analysis, song, theme, duration, audio = null }) => {
-    const config = getConfig();
-    const baseUrl = baseUrlFor(config);
-    const { apiKey } = await hasKey();
+  const executeDirectionWithSession = async ({ analysis, song, theme, duration, audio = null }, session, signal = null) => {
+    const { config, baseUrl, apiKey, omitAuth, fetch: gatedFetch } = session;
+    // Store compat quirks purely under canonical origin+path (never raw URL with potential query tokens).
     const compatKey = `${baseUrl}|${config.model}`;
     const quirks = await loadCompat();
     const { system, user } = buildPrompt({ analysis, song, theme, duration, audio });
-    const method = thinkingMethodFor({ method: config.thinking, provider: config.provider, url: baseUrl });
+    const method = thinkingMethodFor({ method: config.thinking, provider: config.provider, url: baseUrl, model: config.model });
     const maxTokens = computeMaxTokens(analysis);
     const result = await chatJson({
-      fetch: (url, init) => folium.net.fetch(url, init),
+      fetch: gatedFetch,
       baseUrl,
       apiKey,
+      omitAuth,
       model: config.model,
       temperature: config.temperature,
       thinkingFields: THINKING_OFF[method] ?? {},
@@ -3367,7 +4671,11 @@ const createDirector = ({ folium, store, getConfig }) => {
       user,
       maxTokens,
       compat: quirks[compatKey],
+      retryDelayMs,
+      ...(timeoutMs ? { timeoutMs } : {}),
+      signal,
     });
+    if (signal?.aborted || disposed) throw createLlmError('请求已过期丢弃', { code: 'aborted' });
     quirks[compatKey] = result.compat;
     store.set('compat', quirks).catch(() => {});
     const totals = await loadUsage();
@@ -3378,26 +4686,79 @@ const createDirector = ({ folium, store, getConfig }) => {
     return { direction: validateDirection(result.json, analysis), json: result.json, result };
   };
 
-  const ask = async (entry) => {
-    if (!(await hasKey()).ok) {
+  /** One AI call for one lyric: gated through the unified key-origin firewall. Throws on failure or unconfirmed origin. */
+  const requestDirection = async ({ analysis, song, theme, duration, audio = null, signal = null }) => {
+    const session = await acquireSession({ manual: true });
+    if (!session.ok) {
+      throw createLlmError(session.message, { code: session.code, retryable: false });
+    }
+    return executeDirectionWithSession({ analysis, song, theme, duration, audio }, session, signal);
+  };
+
+  const applyBlockedSessionStatus = (entry, session) => {
+    if (session.code === 'no-key') {
       setStatus(entry, 'no-key');
       return;
     }
+    if (session.code === 'key-unconfirmed') {
+      const targetId = session.target?.targetId ?? '';
+      if (targetId && lastLoggedUnconfirmedTarget !== targetId) {
+        lastLoggedUnconfirmedTarget = targetId;
+        log.info('接口来源已变更，等待用户确认密钥绑定，暂用本地导演', { target: session.target?.label });
+      }
+      setStatus(entry, 'key-unconfirmed', session.message);
+      return;
+    }
+    if (session.code === 'circuit-open') {
+      setStatus(entry, 'circuit-open', session.message);
+      return;
+    }
+    if (session.code === 'ai-off' || session.code === 'not-main-context') {
+      setStatus(entry, 'off');
+      return;
+    }
+    setStatus(entry, 'error', session.message);
+  };
+
+  const ask = async (entry) => {
+    const epoch = setupEpoch;
+    const seq = (entry.askSeq ?? 0) + 1;
+    entry.askSeq = seq;
+    const isManual = Boolean(entry.manualReanalyze);
+
     if (entry.analysis.sung.length === 0) {
+      entry.manualReanalyze = false;
       setStatus(entry, 'local');
       return;
     }
+
+    const session = await acquireSession({ manual: isManual });
+    if (disposed || epoch !== setupEpoch || entry.askSeq !== seq) return;
+    if (!session.ok) {
+      entry.manualReanalyze = false;
+      applyBlockedSessionStatus(entry, session);
+      return;
+    }
+
     await ensureAudioLoaded(entry);
+    if (disposed || epoch !== setupEpoch || entry.askSeq !== seq) return;
+
+    const controller = new AbortController();
+    const prevController = activeControllers.get(entry.key);
+    if (prevController) prevController.abort();
+    activeControllers.set(entry.key, controller);
     setStatus(entry, 'asking');
-    const seq = (entry.askSeq ?? 0) + 1;
-    entry.askSeq = seq;
+
     try {
-      const { direction, result } = await requestDirection(entry);
-      if (entry.askSeq !== seq || disposed) return;
+      const { direction, result } = await executeDirectionWithSession(entry, session, controller.signal);
+      if (disposed || epoch !== setupEpoch || entry.askSeq !== seq || controller.signal.aborted) return;
+      resetCircuit();
+      lastLoggedUnconfirmedTarget = '';
       // Always persist full authoritative v3 direction to disk immediately.
       await store.putDirection(entry.key, entry.fingerprint, direction);
+      if (disposed || epoch !== setupEpoch || entry.askSeq !== seq || controller.signal.aborted) return;
       // If a slow relay answered late into playback (>= 20s) without manual reanalyze, avoid a jarring mid-song primary scene swap.
-      if (!entry.manualReanalyze && entry.lastPlayTime >= 20 && entry.curationLock?.locked) {
+      if (!isManual && entry.lastPlayTime >= 20 && entry.curationLock?.locked) {
         const lockedPrimary = entry.curationLock.primaryScene;
         if (direction.primaryScene !== lockedPrimary) {
           const pair = sanitizeScenePair(lockedPrimary, direction.contrastScene ?? direction.primaryScene, direction);
@@ -3424,12 +4785,18 @@ const createDirector = ({ folium, store, getConfig }) => {
         tokens: result.usage.input + result.usage.output,
       });
     } catch (error) {
-      if (entry.askSeq !== seq || disposed) return;
+      if (disposed || epoch !== setupEpoch || entry.askSeq !== seq || controller.signal.aborted || isAbortError(error)) {
+        if (!entry.ai && entry.status === 'asking') setStatus(entry, 'local');
+        return;
+      }
       entry.manualReanalyze = false;
       entry.failedAt = Date.now();
-      const message = String(error?.message ?? error).slice(0, 200);
-      log.warn('AI 导演失败，继续用本地导演', { song: entry.song?.title, message });
-      setStatus(entry, 'error', message);
+      const message = redactSecret(String(error?.message ?? error), session.apiKey).slice(0, 200);
+      const tripped = tripCircuitIfHardFailure(error, session.targetKey);
+      log.warn('AI 导演失败，继续用本地导演', { song: entry.song?.title, message, circuitOpen: tripped });
+      setStatus(entry, tripped ? 'circuit-open' : 'error', tripped ? circuit.message : message);
+    } finally {
+      if (activeControllers.get(entry.key) === controller) activeControllers.delete(entry.key);
     }
   };
 
@@ -3452,32 +4819,45 @@ const createDirector = ({ folium, store, getConfig }) => {
 
   const prefetch = async () => {
     prefetchTimer = null;
+    const epoch = setupEpoch;
     if (disposed || liveMounts.size === 0 || !getConfig().prefetch || !configured()) return;
     if (working || queue.length > 0) {
       schedulePrefetch();
       return;
     }
+    // Enforce the exact same unified auth & circuit gate BEFORE fetching lyrics or enqueueing prefetch!
+    const session = await acquireSession({ manual: false });
+    if (disposed || epoch !== setupEpoch || !session.ok) return;
+
     const song = nextSong();
     const key = songKeyOf(song);
     if (!song?.ref || !key || entries.get(key)?.ai) return;
     if (typeof folium.omni?.getLyrics !== 'function') return;
+    const lyricsController = new AbortController();
+    prefetchLyricsController = lyricsController;
     try {
       const stored = await store.getDirection(key);
       const version = Number(stored?.d?.v);
       if (version >= MIN_DIRECTION_VERSION && version <= DIRECTION_VERSION) return;
-      const lyrics = await folium.omni.getLyrics(song);
-      if (!lyrics?.lines?.length) return;
+      const lyrics = await folium.omni.getLyrics(song, { signal: lyricsController.signal });
+      if (disposed || epoch !== setupEpoch || lyricsController.signal.aborted || !lyrics?.lines?.length) return;
       const entry = ensure({ song, lines: lyrics.lines, theme: null, duration: 0 });
       await Promise.all([loadStored(entry), ensureAudioLoaded(entry)]);
+      if (disposed || epoch !== setupEpoch || lyricsController.signal.aborted) return;
       enqueue(entry, false);
     } catch (error) {
-      log.info('下一首拿不到歌词，播放时再分析', { message: String(error?.code ?? error?.message ?? error) });
+      if (!lyricsController.signal.aborted && !isAbortError(error)) {
+        log.info('下一首拿不到歌词，播放时再分析', { message: String(error?.code ?? error?.message ?? error) });
+      }
+    } finally {
+      if (prefetchLyricsController === lyricsController) prefetchLyricsController = null;
     }
   };
 
   const schedulePrefetch = () => {
-    if (prefetchTimer || disposed) return;
-    prefetchTimer = setTimeout(() => prefetch(), PREFETCH_DELAY_MS);
+    if (prefetchTimer || disposed || circuit.open) return;
+    prefetchTimer = setTimeout(() => prefetch(), prefetchDelayMs);
+    prefetchTimer?.unref?.();
   };
 
   // ------------------------------------------------------------ public
@@ -3485,6 +4865,7 @@ const createDirector = ({ folium, store, getConfig }) => {
   return {
     attach({ song, lines, theme, duration, live }) {
       const entry = ensure({ song, lines, theme, duration });
+      const attachEpoch = setupEpoch;
       const handle = {
         get entry() {
           return entry;
@@ -3519,11 +4900,28 @@ const createDirector = ({ folium, store, getConfig }) => {
         },
         detach() {
           liveMounts.delete(handle);
+          // If no remaining live mount points to this song, drop queued/in-flight auto-analysis so active song wins immediately.
+          const stillLive = [...liveMounts].some((h) => h.entry === entry);
+          if (!stillLive && !entry.manualReanalyze) {
+            const qIdx = queue.indexOf(entry);
+            if (qIdx !== -1) {
+              queue.splice(qIdx, 1);
+              entry.queued = false;
+            }
+            const ctrl = activeControllers.get(entry.key);
+            if (ctrl) {
+              entry.askSeq = (entry.askSeq ?? 0) + 1;
+              ctrl.abort();
+              activeControllers.delete(entry.key);
+              if (!entry.ai && entry.status === 'asking') setStatus(entry, 'local');
+            }
+          }
         },
       };
       if (live) liveMounts.add(handle);
       // Race-free startup: await BOTH stored direction AND stored audio snapshot before enqueueing first-call AI!
       Promise.all([loadStored(entry), live ? ensureAudioLoaded(entry) : Promise.resolve()]).then(() => {
+        if (disposed || attachEpoch !== setupEpoch) return;
         if (!live || entry.ai) {
           if (live) schedulePrefetch();
           return;
@@ -3554,6 +4952,9 @@ const createDirector = ({ folium, store, getConfig }) => {
 
     async reanalyze() {
       if (!configured()) return '还没有配置 AI：在 设置 → 模组 → 花笺 里选服务商、填模型和密钥';
+      const session = await acquireSession({ manual: true });
+      if (!session.ok) return session.message;
+
       let entry = this.current();
       if (!entry) {
         const song = folium.playback?.getState?.().song ?? null;
@@ -3578,6 +4979,8 @@ const createDirector = ({ folium, store, getConfig }) => {
         }
         return `已清除《${song.title ?? '当前歌曲'}》的旧缓存；切回播放页选中“花笺”歌词模式后会自动用新模型重新分析`;
       }
+      const prevCtrl = activeControllers.get(entry.key);
+      if (prevCtrl) prevCtrl.abort();
       await store.forget(entry.key);
       entry.askSeq = (entry.askSeq ?? 0) + 1;
       entry.ai = null;
@@ -3604,7 +5007,8 @@ const createDirector = ({ folium, store, getConfig }) => {
         const baseStatus = entry.status === 'cached' && d.v && d.v < 3
           ? `AI 导演（记忆 v${d.v} · 智能定调）`
           : (STATUS_TEXT[entry.status] ?? entry.status);
-        const head = `${baseStatus}${entry.error ? `（${entry.error.slice(0, 60)}）` : ''}`;
+        const errLimit = entry.status === 'key-unconfirmed' ? 140 : 80;
+        const head = `${baseStatus}${entry.error ? `（${entry.error.slice(0, errLimit)}）` : ''}`;
         return format(head, d, entry.analysis, entry.audio, entry.song);
       }
       const song = folium.playback?.getState?.().song ?? null;
@@ -3620,19 +5024,76 @@ const createDirector = ({ folium, store, getConfig }) => {
     },
 
     async testConnection() {
-      const config = getConfig();
-      const baseUrl = baseUrlFor(config);
-      const apiKey = await folium.secrets.get('apiKey').catch(() => null);
-      const quirks = await loadCompat();
-      const method = thinkingMethodFor({ method: config.thinking, provider: config.provider, url: baseUrl });
-      return testConnection({
-        fetch: (url, init) => folium.net.fetch(url, init),
-        baseUrl,
-        apiKey,
-        model: config.model,
-        thinkingFields: THINKING_OFF[method] ?? {},
-        compat: quirks[`${baseUrl}|${config.model}`],
-      });
+      if (testController) testController.abort();
+      const controller = new AbortController();
+      testController = controller;
+      try {
+        const session = await acquireSession({ manual: true, allowWhenAiDisabled: true });
+        if (!session.ok) {
+          return {
+            blocked: true,
+            code: session.code,
+            authMode: 'blocked',
+            models: null,
+            modelsError: session.message,
+            modelListed: null,
+            chat: null,
+            chatError: session.message,
+            diagnostics: null,
+          };
+        }
+        const { config, baseUrl, apiKey, omitAuth, authCode, fetch: gatedFetch } = session;
+        const quirks = await loadCompat();
+        const compatKey = `${baseUrl}|${config.model}`;
+        const method = thinkingMethodFor({ method: config.thinking, provider: config.provider, url: baseUrl, model: config.model });
+        const report = await testConnection({
+          fetch: gatedFetch,
+          baseUrl,
+          apiKey,
+          omitAuth,
+          model: config.model,
+          thinkingFields: THINKING_OFF[method] ?? {},
+          compat: quirks[compatKey],
+          ...(timeoutMs ? { timeoutMs } : {}),
+          signal: controller.signal,
+        });
+        report.blocked = false;
+        report.authMode = authCode;
+        const healthy = !report.chatError && (Boolean(report.chat) || (!config.model && Array.isArray(report.models)));
+        if (healthy) {
+          if (report.chat?.compat) {
+            quirks[compatKey] = report.chat.compat;
+            store.set('compat', quirks).catch(() => {});
+          }
+          const wasCircuitOpen = circuit.open;
+          resetCircuit();
+          if (wasCircuitOpen && config.ai) {
+            for (const entry of entries.values()) entry.failedAt = 0;
+            for (const handle of liveMounts) enqueue(handle.entry, true);
+          }
+        }
+        return report;
+      } finally {
+        if (testController === controller) testController = null;
+      }
+    },
+
+    async confirmKeyOrigin() {
+      const res = await keyGate.confirmCurrentTarget(getConfig());
+      if (res.ok) {
+        resetCircuit();
+        lastLoggedUnconfirmedTarget = '';
+        await this.onSetupChanged({ reason: 'confirm' });
+      }
+      return res;
+    },
+
+    getAuthStatus() {
+      return keyGate.authorize(getConfig());
+    },
+
+    getCircuitState() {
+      return { ...circuit };
     },
 
     requestDirection,
@@ -3642,19 +5103,203 @@ const createDirector = ({ folium, store, getConfig }) => {
       return { ...(await loadUsage()), songs: await store.count() };
     },
 
-    onSetupChanged() {
+    async onSetupChanged({ reason = 'settings' } = {}) {
+      setupEpoch += 1;
+      const myEpoch = setupEpoch;
+      abortAllInFlight();
+      if (testController) {
+        testController.abort();
+        testController = null;
+      }
+
+      const config = getConfig();
+      if (!isMainContext()) {
+        return {
+          allowed: false,
+          code: 'not-main-context',
+          apiKey: null,
+          omitAuth: true,
+          target: resolveEndpointTarget(config),
+          message: '导出或预览窗口不发起在线 AI 请求',
+        };
+      }
+      const nextSig = setupSignatureOf(config);
+      if (reason === 'secret' || reason === 'confirm' || nextSig !== lastSetupSig) {
+        resetCircuit();
+      }
+      lastSetupSig = nextSig;
+
+      const decision = await keyGate.authorize(config);
+      if (disposed || myEpoch !== setupEpoch) return decision;
+
+      if (!config.ai) {
+        for (const handle of liveMounts) {
+          if (!handle.entry.ai) setStatus(handle.entry, 'off');
+        }
+        return decision;
+      }
+
+      if (!decision.allowed) {
+        for (const handle of liveMounts) {
+          if (!handle.entry.ai) {
+            applyBlockedSessionStatus(handle.entry, { code: decision.code, message: decision.message, target: decision.target });
+          }
+        }
+        return decision;
+      }
+
       for (const entry of entries.values()) entry.failedAt = 0;
-      for (const handle of liveMounts) enqueue(handle.entry, true);
+      if (configured()) {
+        for (const handle of liveMounts) enqueue(handle.entry, true);
+        if ([...liveMounts].every((h) => Boolean(h.entry.ai))) schedulePrefetch();
+      }
+      return decision;
     },
 
     dispose() {
       disposed = true;
-      clearTimeout(prefetchTimer);
-      queue.length = 0;
+      setupEpoch += 1;
+      abortAllInFlight();
+      if (testController) {
+        testController.abort();
+        testController = null;
+      }
     },
   };
 };
-return { computeMaxTokens, STATUS_TEXT, advanceCurationLock, createDirector };
+
+const CONFIRM_COOLDOWN_MS = 150;
+
+/**
+ * Wires `settingsSections.onChange`, `secrets.subscribe`, the one-shot `confirmKeyOrigin` confirmation switch
+ * (with startup reset, single-field `false -> true` edge verification, and `> 150ms` post-target-change cooldown),
+ * and all AI commands onto a `director` instance.
+ */
+const wireAiControlPlane = ({ folium, section, getConfig, director, command }) => {
+  let resettingConfirmToggle = false;
+  const bootValues = { ...(section.settings.get() ?? {}) };
+  if (bootValues.confirmKeyOrigin === true) {
+    resettingConfirmToggle = true;
+    try {
+      section.settings.set?.({ confirmKeyOrigin: false });
+    } finally {
+      resettingConfirmToggle = false;
+    }
+    bootValues.confirmKeyOrigin = false;
+  }
+  let prevValues = { ...bootValues, confirmKeyOrigin: false };
+  let lastTargetId = (() => {
+    const initial = resolveEndpointTarget(getConfig());
+    return initial.ok ? initial.targetId : `invalid:${getConfig().provider}|${getConfig().baseUrl}`;
+  })();
+  let lastTargetChangedAt = -Infinity;
+
+  const offSettings = section.settings.onChange(() => {
+    if (resettingConfirmToggle) return;
+    const rawValues = { ...(section.settings.get() ?? {}) };
+    const prevSnapshot = prevValues;
+    const cfg = getConfig();
+    const nextTarget = resolveEndpointTarget(cfg);
+    const nextTargetId = nextTarget.ok ? nextTarget.targetId : `invalid:${cfg.provider}|${cfg.baseUrl}`;
+    const targetChanged = nextTargetId !== lastTargetId;
+    const now = performance.now();
+    if (targetChanged) {
+      lastTargetId = nextTargetId;
+      lastTargetChangedAt = now;
+    }
+
+    const wasConfirmTrue = prevSnapshot.confirmKeyOrigin === true;
+    const isConfirmTrue = rawValues.confirmKeyOrigin === true;
+    const allKeys = new Set([...Object.keys(prevSnapshot), ...Object.keys(rawValues)]);
+    let otherFieldChanged = false;
+    for (const k of allKeys) {
+      if (k === 'confirmKeyOrigin') continue;
+      if (rawValues[k] !== prevSnapshot[k]) {
+        otherFieldChanged = true;
+        break;
+      }
+    }
+
+    if (isConfirmTrue) {
+      resettingConfirmToggle = true;
+      try {
+        section.settings.set?.({ confirmKeyOrigin: false });
+      } finally {
+        resettingConfirmToggle = false;
+      }
+      prevValues = { ...rawValues, confirmKeyOrigin: false };
+
+      const withinCooldown = now - lastTargetChangedAt <= CONFIRM_COOLDOWN_MS;
+      const validHumanConfirm = !wasConfirmTrue && !targetChanged && !otherFieldChanged && !withinCooldown;
+
+      // Reject batch config imports, startup residual toggles, or sequential per-key writes within 150ms of a target change.
+      if (!validHumanConfirm) {
+        director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+          if (decision?.code === 'key-unconfirmed') {
+            folium.ui?.toast?.('检测到接口来源或多项配置连续变更，已忽略自动确认；请核对接口地址后再次点击“确认将当前密钥用于新接口”', { type: 'info', durationMs: 5200 });
+          }
+        }).catch(() => {});
+        return;
+      }
+      director.confirmKeyOrigin().then((res) => {
+        folium.ui?.toast?.(res.message, { type: res.ok ? 'success' : 'info', durationMs: 4200 });
+      }).catch(() => {});
+      return;
+    }
+
+    prevValues = { ...rawValues, confirmKeyOrigin: false };
+    director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+      if (targetChanged && cfg.ai && decision?.code === 'key-unconfirmed') {
+        folium.ui?.toast?.(decision.message, { type: 'info', durationMs: 5200 });
+      }
+    }).catch(() => {});
+  });
+
+  const offSecrets = folium.secrets?.subscribe?.((key) => {
+    if (key === 'apiKey') {
+      director.onSetupChanged({ reason: 'secret' }).catch(() => {});
+    }
+  });
+
+  command('test', '花笺：测试 AI 连接', 'Huajian: test AI connection', async () => {
+    const report = await director.testConnection();
+    if (report.blocked) {
+      return `已暂停连接：${report.chatError || report.modelsError}`;
+    }
+    const authTag = report.authMode === 'local-no-auth' ? '（本机免密直连，未发送授权头）' : '';
+    if (report.chatError) {
+      const sample = report.models?.length ? `；可用模型示例：${report.models.slice(0, 6).join(', ')}` : '';
+      return `连接失败：${report.chatError}${report.modelListed === false ? sample : ''}`;
+    }
+    if (!report.chat) {
+      if (report.modelsError) return `获取模型失败：${report.modelsError}`;
+      const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
+      return `连接正常${authTag}，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
+    }
+    const jsonStatus = report.chat.directJson ? 'JSON 一次直通' : 'JSON 平衡栈提取正常';
+    const thinkStatus = report.chat.thought ? '，但模型仍在“思考”（建议在设置里切换关闭思考方式）' : '，思考已关闭';
+    return `连接正常${authTag}：${report.chat.ms} ms · ${jsonStatus}${thinkStatus}`;
+  }, ['测试', '连接']);
+
+  command('confirm-key', '花笺：确认将当前密钥用于新接口', 'Huajian: confirm current API key for new endpoint', async () => {
+    const res = await director.confirmKeyOrigin();
+    return res.message;
+  }, ['确认', '密钥', '绑定', '接口']);
+
+  command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);
+  command('describe', '花笺：AI 怎么理解这首歌', 'Huajian: how the AI reads this song', () => director.describe(), ['理解', '情绪']);
+  command('usage', '花笺：AI 用量', 'Huajian: AI usage', async () => {
+    const usageTotals = await director.usage();
+    return `已分析 ${usageTotals.calls} 次，记住 ${usageTotals.songs} 首；累计 ${usageTotals.input} 输入 / ${usageTotals.output} 输出 token`;
+  }, ['用量', '花费']);
+
+  return () => {
+    offSettings?.();
+    offSecrets?.();
+    director.dispose();
+  };
+};
+return { computeMaxTokens, STATUS_TEXT, advanceCurationLock, createDirector, wireAiControlPlane };
 })();
 
 // ---- src/fusion.mjs
@@ -14778,7 +16423,7 @@ return { createEvaluator };
 // (director.mjs) and the stage (stage.mjs).
 
 const { createStore } = __store;
-const { createDirector } = __director;
+const { createDirector, wireAiControlPlane } = __director;
 const { mountStage } = __stage;
 const { createEvaluator } = __evaluate;
 const { PROVIDERS } = __providers;
@@ -14799,7 +16444,9 @@ const SECTION_SETTINGS = [
   { key: 'model', type: 'text', group: T('接口', 'API'), label: T('模型', 'Model'),
     description: T('推荐便宜、快、不带思考的模型。不确定就运行命令“花笺：测试 AI 连接”看可用列表', 'A fast model without reasoning'), defaultValue: '', placeholder: 'deepseek-chat / qwen-plus / gpt-4o-mini …' },
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
-    description: T('由 Folia 加密保存。本机模型（Ollama、LM Studio）可以不填', 'Stored encrypted by Folia') },
+    description: T('由 Folia 加密保存，并与当前接口来源安全绑定。本机免密服务（Ollama、LM Studio、localhost）可不填且不会附带旧密钥', 'Stored encrypted by Folia and bound to the confirmed endpoint origin') },
+  { key: 'confirmKeyOrigin', type: 'boolean', group: T('接口', 'API'), label: T('确认将当前密钥用于新接口', 'Confirm using current key for new endpoint'),
+    description: T('切换服务商或修改接口地址后，会自动暂停携带旧密钥的请求以防泄露；请直接更换新密钥，或确认旧密钥可用于新接口时点此开关完成绑定（确认后自动复位）', 'Requests pause when provider/URL changes; replace the key or toggle this once to bind the current key to the new endpoint'), defaultValue: false },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('这个任务用不上思考，开着会慢很多、贵很多。“自动”按服务商选择关闭方式', 'Not needed here; "auto" picks the switch'), defaultValue: 'auto', options: [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },
@@ -14883,10 +16530,6 @@ export default async function activate(folium) {
 
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: config });
-  section.settings.onChange(() => director.onSetupChanged());
-  folium.secrets?.subscribe?.((key) => {
-    if (key === 'apiKey') director.onSetupChanged();
-  });
 
   folium.registries.visualizers.register({
     id: 'stage',
@@ -14902,27 +16545,7 @@ export default async function activate(folium) {
     keywords: ['花笺', 'huajian', '歌词动画', ...keywords],
     run,
   });
-  command('test', '花笺：测试 AI 连接', 'Huajian: test AI connection', async () => {
-    const report = await director.testConnection();
-    if (report.chatError) {
-      const sample = report.models?.length ? `；可用模型示例：${report.models.slice(0, 6).join(', ')}` : '';
-      return `连接失败：${report.chatError}${report.modelListed === false ? sample : ''}`;
-    }
-    if (!report.chat) {
-      if (report.modelsError) return `获取模型失败：${report.modelsError}`;
-      const sample = report.models?.length ? `（示例：${report.models.slice(0, 6).join(', ')}）` : '';
-      return `连接正常，可用模型 ${report.models?.length ?? 0} 个${sample}，请在设置里填模型名`;
-    }
-    const jsonStatus = report.chat.directJson ? 'JSON 一次直通' : 'JSON 平衡栈提取正常';
-    const thinkStatus = report.chat.thought ? '，但模型仍在“思考”（建议在设置里切换关闭思考方式）' : '，思考已关闭';
-    return `连接正常：${report.chat.ms} ms · ${jsonStatus}${thinkStatus}`;
-  }, ['测试', '连接']);
-  command('reanalyze', '花笺：让 AI 重新分析这首歌', 'Huajian: re-analyse this song', () => director.reanalyze(), ['重新', '分析']);
-  command('describe', '花笺：AI 怎么理解这首歌', 'Huajian: how the AI reads this song', () => director.describe(), ['理解', '情绪']);
-  command('usage', '花笺：AI 用量', 'Huajian: AI usage', async () => {
-    const usage = await director.usage();
-    return `已分析 ${usage.calls} 次，记住 ${usage.songs} 首；累计 ${usage.input} 输入 / ${usage.output} 输出 token`;
-  }, ['用量', '花费']);
+  const disposeControlPlane = wireAiControlPlane({ folium, section, getConfig: config, director, command });
 
   // Developer builds only (node dev/build.mjs --dev): the release has no evaluator.
   const evaluator = createEvaluator?.({ folium, store, director }) ?? null;
@@ -14931,5 +16554,5 @@ export default async function activate(folium) {
     command('evaluate-force', '花笺（开发）：重新问 AI 并运行评测集', 'Huajian (dev): re-ask the AI and evaluate', () => evaluator.evaluate({ force: true }), ['评测', 'eval']);
   }
 
-  return () => director.dispose();
+  return () => disposeControlPlane();
 }

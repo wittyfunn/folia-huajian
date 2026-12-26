@@ -12,9 +12,31 @@ export const createStore = (storage, log) => {
   let index = null; // direction song keys, most recent first
   let audioIndex = null; // audio snapshot song keys, most recent first
 
+  const safeGet = (key) => {
+    try {
+      return Promise.resolve(storage.get(key)).catch(() => undefined);
+    } catch {
+      return Promise.resolve(undefined);
+    }
+  };
+  const safeDelete = (key) => {
+    try {
+      return Promise.resolve(storage.delete(key)).catch(() => {});
+    } catch {
+      return Promise.resolve();
+    }
+  };
+  const rawSet = (key, value) => {
+    try {
+      return Promise.resolve(storage.set(key, value));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
   const loadList = async (cache, key) => {
     if (cache) return cache;
-    const stored = await storage.get(key).catch(() => null);
+    const stored = await safeGet(key);
     return Array.isArray(stored) ? stored : [];
   };
   const loadIndex = async () => {
@@ -29,22 +51,22 @@ export const createStore = (storage, log) => {
   /* A write past the 1 MB cap fails: drop the oldest third of both audio and direction caches and retry. */
   const safeSet = async (key, value) => {
     try {
-      await storage.set(key, value);
+      await rawSet(key, value);
     } catch (error) {
       log.warn('写入数据文件失败，清理最旧的三分之一后重试', { message: String(error?.message ?? error) });
       const audKeys = await loadAudioIndex();
       if (audKeys.length > 0) {
         const droppedAud = audKeys.splice(Math.floor((audKeys.length * 2) / 3));
-        await Promise.all(droppedAud.map((songKey) => storage.delete(`${AUDIO_PREFIX}${songKey}`).catch(() => {})));
-        await storage.set(AUDIO_INDEX, audKeys).catch(() => {});
+        await Promise.all(droppedAud.map((songKey) => safeDelete(`${AUDIO_PREFIX}${songKey}`)));
+        await rawSet(AUDIO_INDEX, audKeys).catch(() => {});
       }
       const dirKeys = await loadIndex();
       if (dirKeys.length > 0) {
         const droppedDir = dirKeys.splice(Math.floor((dirKeys.length * 2) / 3));
-        await Promise.all(droppedDir.map((songKey) => storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {})));
-        await storage.set(INDEX_KEY, dirKeys).catch(() => {});
+        await Promise.all(droppedDir.map((songKey) => safeDelete(`${SONG_PREFIX}${songKey}`)));
+        await rawSet(INDEX_KEY, dirKeys).catch(() => {});
       }
-      await storage.set(key, value);
+      await rawSet(key, value);
     }
   };
 
@@ -54,20 +76,20 @@ export const createStore = (storage, log) => {
     list.unshift(songKey);
     const evicted = list.splice(MAX_SONGS);
     if (evicted.length > 0) {
-      await Promise.all(evicted.map((key) => storage.delete(`${prefix}${key}`).catch(() => {})));
+      await Promise.all(evicted.map((key) => safeDelete(`${prefix}${key}`)));
     }
     await safeSet(indexKey, list);
   };
 
   return {
     /** `{ fp, d, at }`: the lyric fingerprint it was made for, the direction, when. */
-    getDirection: async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
+    getDirection: async (songKey) => (songKey ? (await safeGet(`${SONG_PREFIX}${songKey}`)) ?? null : null),
     putDirection: async (songKey, fingerprint, direction) => {
       await safeSet(`${SONG_PREFIX}${songKey}`, { fp: fingerprint, d: direction, at: Date.now() });
       await touchList(await loadIndex(), INDEX_KEY, SONG_PREFIX, songKey);
     },
     forget: async (songKey) => {
-      await storage.delete(`${SONG_PREFIX}${songKey}`).catch(() => {});
+      await safeDelete(`${SONG_PREFIX}${songKey}`);
       const keys = await loadIndex();
       const at = keys.indexOf(songKey);
       if (at !== -1) {
@@ -76,13 +98,13 @@ export const createStore = (storage, log) => {
       }
     },
     /** Tempo and key heard for a song (`{ f: features, s: rhythm snapshot }`), kept for the last MAX_SONGS songs. */
-    getAudio: async (songKey) => (songKey ? (await storage.get(`${AUDIO_PREFIX}${songKey}`).catch(() => null)) ?? null : null),
+    getAudio: async (songKey) => (songKey ? (await safeGet(`${AUDIO_PREFIX}${songKey}`)) ?? null : null),
     putAudio: async (songKey, record) => {
       await safeSet(`${AUDIO_PREFIX}${songKey}`, record);
       await touchList(await loadAudioIndex(), AUDIO_INDEX, AUDIO_PREFIX, songKey);
     },
     count: async () => (await loadIndex()).length,
-    get: (key) => storage.get(key).catch(() => undefined),
+    get: (key) => safeGet(key),
     set: (key, value) => safeSet(key, value),
   };
 };

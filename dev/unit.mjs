@@ -606,7 +606,8 @@ check('folium 2.2 & folia 0.8.4: manifest upgraded to folium 2 without <0.8.0 ex
   const fs = await import('node:fs');
   const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
   assert.equal(manifest.folium, 2);
-  assert.equal(manifest.version, '2.0.0');
+  assert.equal(manifest.version, '2.0.1');
+  assert.deepEqual(manifest.permissions, ['filesystem.data', 'net.fetch']);
   assert.ok(!manifest.folia.includes('<0.8.0') && manifest.folia.includes('0.8.0'), manifest.folia);
   assert.deepEqual(manifest.secrets, ['apiKey']);
   assert.ok(Array.isArray(manifest.contexts) && manifest.contexts.includes('main'));
@@ -3549,6 +3550,1070 @@ check('v1.5.1 warm/slow rain discipline & runtime cache self-healing: cozy slow 
       }
     }
   }
+});
+
+check('v2.0.1 security #476 (1/5): switching Provider A -> Provider B blocks old key across auto-analysis, prefetch, reanalyze & testConnection', async () => {
+  const nodeCrypto = await import('node:crypto');
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { hmacSha256Hex } = await import('../src/security.mjs');
+
+  // Verify pure-JS RFC 2104 HMAC-SHA-256 matches Node OpenSSL byte-for-byte across short, UTF-8 & >64B keys.
+  for (const [salt, msg] of [
+    ['a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90', 'sk-provider-A-placeholder'],
+    ['f'.repeat(140), '花笺-密钥-UTF8-测试-key-1234567890'],
+    ['0123456789abcdef0123456789abcdef', ''],
+  ]) {
+    const expected = nodeCrypto.createHmac('sha256', salt).update(msg, 'utf8').digest('hex');
+    assert.equal(hmacSha256Hex(salt, msg), expected, 'HMAC-SHA-256 vector mismatch');
+  }
+
+  const KEY_A = 'sk-provider-A-placeholder-998877';
+  const requests = [];
+  const mem = new Map();
+  let currentKey = KEY_A;
+  let cfg = { ai: true, prefetch: true, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 };
+  const queuedNextSong = { id: 'next-track-1', title: '下一首测试曲', artist: '花笺', source: 'online', ref: 'ref-next-1' };
+  let currentSong = SONGS.ballad.song;
+
+  const validAiJson = {
+    summary: '雨夜微光',
+    primaryScene: 'nebbia',
+    contrastScene: null,
+    valence: 0.25,
+    energy: 0.36,
+    warmth: 0.32,
+    palette: ['#dce8f8', '#a9bdd9'],
+    weather: 'rain',
+    motif: 'celestial',
+    sections: [],
+  };
+
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => currentKey },
+    net: {
+      fetch: async (url, init) => {
+        requests.push({ url, headers: { ...(init?.headers ?? {}) }, init });
+        const payload = { choices: [{ message: { content: JSON.stringify(validAiJson) }, finish_reason: 'stop' }], usage: { prompt_tokens: 400, completion_tokens: 120 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: {
+      get: async (k) => mem.get(k),
+      set: async (k, v) => mem.set(k, structuredClone(v)),
+      delete: async (k) => mem.delete(k),
+    },
+    playback: {
+      getState: () => ({ song: currentSong }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({
+        kind: 'queue',
+        currentIndex: 0,
+        length: 2,
+        items: offset === 1 ? [{ index: 1, song: queuedNextSong }] : [{ index: 0, song: currentSong }],
+      }),
+    },
+    omni: {
+      getLyrics: async () => ({ lines: SONGS.lanterns.lines, isPureMusic: false }),
+    },
+  };
+
+  const store = createStore(folium.storage, folium.log);
+  const director = createDirector({ folium, store, getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
+
+  // Step 1: Provider A (`deepseek`) works and stores ONLY salted HMAC key binding (zero plaintext, zero bare SHA-256).
+  const h1 = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(h1.entry.status, 'ai');
+  assert.ok(requests.length >= 1 && requests.every((r) => r.url.startsWith('https://api.deepseek.com/')));
+  h1.detach();
+
+  const binding = mem.get('keyBinding');
+  assert.ok(binding && /^[0-9a-f]{64}$/.test(binding.salt), 'expected 256-bit random hex salt');
+  assert.equal(binding.origin, 'https://api.deepseek.com');
+  const rawDump = JSON.stringify([...mem.entries()]);
+  const unsaltedHash = nodeCrypto.createHash('sha256').update(KEY_A, 'utf8').digest('hex');
+  assert.ok(!rawDump.includes(KEY_A) && !rawDump.includes('provider-A') && !rawDump.includes(unsaltedHash), 'storage leaked plaintext or unsalted hash');
+
+  // Step 2: Switch to Provider B (`openai`) WITHOUT changing `apiKey`!
+  requests.length = 0;
+  currentSong = SONGS.anthem.song;
+  cfg = { ...cfg, provider: 'openai', model: 'gpt-4o-mini' };
+  await director.onSetupChanged({ reason: 'settings' });
+
+  // 2a. Auto-analysis on newly attached unanalyzed song + Prefetch timer for next queued song:
+  const h2 = director.attach({ song: SONGS.anthem.song, lines: SONGS.anthem.lines, theme: SONGS.anthem.theme, duration: 200, live: true });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(h2.entry.status, 'key-unconfirmed', `expected silent key-unconfirmed fallback, got ${h2.entry.status}`);
+  assert.equal(h2.direction.src, 'local', 'must smoothly stand in with local director');
+  assert.equal(requests.length, 0, `Auto-analysis / Prefetch leaked ${requests.length} requests to Provider B!`);
+
+  // 2b. Manual reanalyze:
+  const reMsg = await director.reanalyze();
+  assert.ok(reMsg.includes('确认将当前密钥用于新接口'), `unexpected reanalyze message: ${reMsg}`);
+  assert.equal(requests.length, 0, 'Manual reanalyze leaked request to Provider B');
+
+  // 2c. Test Connection:
+  const testReport = await director.testConnection();
+  assert.equal(testReport.blocked, true);
+  assert.equal(testReport.code, 'key-unconfirmed');
+  assert.ok(testReport.chatError.includes('确认将当前密钥用于新接口'));
+  assert.equal(requests.length, 0, 'Test Connection leaked request to Provider B');
+
+  // 2d. Direct `requestDirection` call (e.g. dev evaluator):
+  await assert.rejects(
+    () => director.requestDirection({ analysis: h2.analysis, song: SONGS.anthem.song, theme: null, duration: 200 }),
+    /确认将当前密钥用于新接口/,
+  );
+  assert.equal(requests.length, 0, 'requestDirection leaked request to Provider B');
+
+  h2.detach();
+  director.dispose();
+});
+
+check('v2.0.1 security #476 (2/5): custom baseUrl canonicalization & URL/port/scheme mutation interception', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { resolveEndpointTarget } = await import('../src/providers.mjs');
+
+  // Canonical equivalence: uppercase host, default :443, trailing slash, and `/chat/completions` suffix share exact same targetId.
+  const tBase = resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com/v1' });
+  const tCapsPort = resolveEndpointTarget({ provider: 'custom', baseUrl: '  https://API-A.Example.COM:443/v1/  ' });
+  const tBare = resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com' });
+  const tFull = resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com/v1/chat/completion' });
+  assert.equal(tBase.targetId, 'https://api-a.example.com/v1');
+  assert.equal(tCapsPort.targetId, tBase.targetId);
+  assert.equal(tBare.targetId, tBase.targetId);
+  assert.equal(tFull.targetId, tBase.targetId);
+
+  // Distinct port, scheme downgrade, or path prefix MUST produce distinct targetIds.
+  assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com:8443/v1' }).targetId, tBase.targetId);
+  assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://api-a.example.com/v1' }).targetId, tBase.targetId);
+  assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com/v2' }).targetId, tBase.targetId);
+
+  // Hostile URL inputs (userinfo spoofing, query api_key, bad protocol, spaces) must be rejected cleanly.
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://localhost@evil.example.com/v1' }).ok, false);
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api.example.com/v1?api_key=sk-123' }).code, 'secret-in-url');
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'ftp://api.example.com/v1' }).code, 'invalid-protocol');
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'deepseek-chat' }).code, 'missing-scheme');
+
+  const KEY_CUSTOM = 'sk-custom-endpoint-A-135790';
+  const requests = [];
+  const mem = new Map();
+  let cfg = { ai: true, prefetch: true, provider: 'custom', baseUrl: 'https://api-a.example.com/v1', model: 'm-1', thinking: 'none', temperature: 0.3 };
+  const nextQueued = { id: 'q2', title: '预取曲', artist: '歌手', source: 'online', ref: 'ref-q2' };
+
+  const ans = { summary: '晴空', primaryScene: 'lumiere', contrastScene: null, valence: 0.6, energy: 0.45, warmth: 0.6, palette: ['#f2e4cf', '#c9d9f0'], weather: 'dust', motif: 'botanical', sections: [] };
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => KEY_CUSTOM },
+    net: {
+      fetch: async (url, init) => {
+        requests.push({ url, headers: { ...(init?.headers ?? {}) } });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, v), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.lanterns.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextQueued }] : [{ index: 0, song: SONGS.lanterns.song }] }),
+    },
+    omni: { getLyrics: async () => ({ lines: SONGS.anthem.lines, isPureMusic: false }) },
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
+
+  // Equivalent canonical URL change (`:443` + uppercase + trailing slash) stays bound and works:
+  cfg = { ...cfg, baseUrl: 'https://API-A.EXAMPLE.COM:443/v1/' };
+  const okTest = await director.testConnection();
+  assert.equal(okTest.blocked, false);
+  assert.ok(requests.length >= 1 && requests.every((r) => r.url.startsWith('https://api-a.example.com/v1/')));
+
+  // Mutating custom URL to `https://api-b.example.com/v1` (and `:8443`, `http://` downgrade) blocks ALL paths:
+  for (const mutatedUrl of ['https://api-b.example.com/v1', 'https://api-a.example.com:8443/v1', 'http://api-a.example.com/v1']) {
+    requests.length = 0;
+    cfg = { ...cfg, baseUrl: mutatedUrl };
+    await director.onSetupChanged({ reason: 'settings' });
+    const h = director.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 180, live: true });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(h.entry.status, 'key-unconfirmed', `failed to block mutated URL ${mutatedUrl}`);
+    const rep = await director.testConnection();
+    assert.equal(rep.blocked, true);
+    assert.equal(requests.length, 0, `leaked request to ${mutatedUrl}`);
+    h.detach();
+  }
+  director.dispose();
+});
+
+check('v2.0.1 security #476 (3/5): switching to local passwordless services omits Authorization completely & preserves remote key lock', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const KEY_A = 'sk-provider-A-never-send-to-local-777';
+  const requests = [];
+  const mem = new Map();
+  let cfg = { ai: true, prefetch: true, provider: 'deepseek', baseUrl: '', model: 'qwen2.5:7b', thinking: 'none', temperature: 0.3 };
+  const nextSong = { id: 'local-next', title: '本地预取', artist: '歌手', source: 'online', ref: 'ref-local-next' };
+  const ans = { summary: '本机推理', primaryScene: 'lumiere', contrastScene: null, valence: 0.55, energy: 0.42, warmth: 0.58, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => KEY_A },
+    net: {
+      fetch: async (url, init) => {
+        requests.push({ url, headers: { ...(init?.headers ?? {}) }, rawInit: JSON.stringify(init ?? {}) });
+        if (url.endsWith('/models')) {
+          const modelsJson = { data: [{ id: 'qwen2.5:7b' }] };
+          return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(modelsJson), json: () => modelsJson };
+        }
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 120, completion_tokens: 80 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, v), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.ballad.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextSong }] : [{ index: 0, song: SONGS.ballad.song }] }),
+    },
+    omni: { getLyrics: async () => ({ lines: SONGS.anthem.lines, isPureMusic: false }) },
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
+
+  // Bind KEY_A to Provider A (`deepseek`) first.
+  const initRep = await director.testConnection();
+  assert.equal(initRep.blocked, false);
+  assert.ok(requests.some((r) => r.headers.Authorization === `Bearer ${KEY_A}`));
+
+  // Switch across Ollama preset, LM Studio preset, 127.0.0.1, [::1], *.localhost, and bare localhost:11434:
+  const localTargets = [
+    { provider: 'ollama', baseUrl: '' },
+    { provider: 'lmstudio', baseUrl: '' },
+    { provider: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' },
+    { provider: 'custom', baseUrl: 'http://[::1]:1234/v1' },
+    { provider: 'custom', baseUrl: 'http://ollama.localhost:11434/v1' },
+    { provider: 'custom', baseUrl: 'localhost:11434' },
+  ];
+
+  for (let i = 0; i < localTargets.length; i += 1) {
+    requests.length = 0;
+    await mem.delete('dir:fixture:ballad');
+    await mem.delete('dir:online:local-next');
+    cfg = { ...cfg, ...localTargets[i] };
+    await director.onSetupChanged({ reason: 'settings' });
+
+    // Trigger Test Connection + Auto-Analysis + Prefetch:
+    const rep = await director.testConnection();
+    assert.equal(rep.blocked, false, `local target ${JSON.stringify(localTargets[i])} should not block`);
+    assert.equal(rep.authMode, 'local-no-auth');
+
+    const songObj = { ...SONGS.ballad.song, id: `local-song-${i}` };
+    const h = director.attach({ song: songObj, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(h.entry.status, 'ai');
+    assert.ok(requests.length >= 3, `expected test + auto + prefetch calls on local target #${i}, got ${requests.length}`);
+
+    for (const req of requests) {
+      assert.equal(Object.hasOwn(req.headers, 'Authorization'), false, `leaked Authorization key to ${req.url}`);
+      assert.equal(Object.hasOwn(req.headers, 'authorization'), false, `leaked lowercase authorization key to ${req.url}`);
+      assert.equal(Object.hasOwn(req.headers, 'x-api-key'), false, `leaked x-api-key to ${req.url}`);
+      assert.equal(req.rawInit.includes(KEY_A), false, `leaked KEY_A string in request to ${req.url}`);
+    }
+    h.detach();
+  }
+
+  // Switching from local back to a DIFFERENT remote Provider B (`siliconflow`) must STILL block KEY_A!
+  requests.length = 0;
+  cfg = { ...cfg, provider: 'siliconflow', baseUrl: '' };
+  await director.onSetupChanged({ reason: 'settings' });
+  const bRep = await director.testConnection();
+  assert.equal(bRep.blocked, true);
+  assert.equal(bRep.code, 'key-unconfirmed');
+  assert.equal(requests.length, 0, 'local detour laundered Provider A key onto Provider B!');
+
+  director.dispose();
+});
+
+check('v2.0.1 security #476 (4/5): legacy v2.0.0 migration, new-key auto-bind, explicit confirm toggle & anti-batch-import guard', async () => {
+  const fs = await import('node:fs');
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const clientSrc = fs.readFileSync(new URL('../src/client.mjs', import.meta.url), 'utf8');
+  assert.ok(clientSrc.includes("key: 'confirmKeyOrigin'") && clientSrc.includes('确认将当前密钥用于新接口') && clientSrc.includes('wireAiControlPlane'), 'src/client.mjs must declare confirmKeyOrigin setting and wireAiControlPlane');
+
+  // Part A: Legacy v2.0.0 user with existing `apiKey` but NO `keyBinding` in storage upgrades smoothly,
+  //         AND blocks immediately even if they switch provider BEFORE playing any song!
+  const LEGACY_KEY = 'sk-legacy-upgraded-user-key-24680';
+  const legacyReqs = [];
+  const legacyMem = new Map();
+  let legacyCfg = { ai: true, prefetch: false, provider: 'dashscope', baseUrl: '', model: 'qwen-plus', thinking: 'auto', temperature: 0.3 };
+  const ans = { summary: '平滑升级', primaryScene: 'lumiere', contrastScene: null, valence: 0.52, energy: 0.4, warmth: 0.55, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+
+  const legacyFolium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => LEGACY_KEY },
+    net: {
+      fetch: async (url, init) => {
+        legacyReqs.push({ url, headers: { ...(init?.headers ?? {}) } });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 80, completion_tokens: 40 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => legacyMem.get(k), set: async (k, v) => legacyMem.set(k, v), delete: async (k) => legacyMem.delete(k) },
+    playback: {},
+    omni: {},
+  };
+
+  const legacyDir = createDirector({ folium: legacyFolium, store: createStore(legacyFolium.storage, legacyFolium.log), getConfig: () => legacyCfg, retryDelayMs: 5 });
+  // Existing provider (`dashscope`) works seamlessly:
+  const okLegacy = await legacyDir.testConnection();
+  assert.equal(okLegacy.blocked, false);
+  assert.ok(legacyReqs.length >= 1 && legacyReqs.every((r) => r.url.includes('dashscope.aliyuncs.com')));
+  // Switching to `zhipu` immediately blocks:
+  legacyReqs.length = 0;
+  legacyCfg = { ...legacyCfg, provider: 'zhipu' };
+  const blockedLegacy = await legacyDir.testConnection();
+  assert.equal(blockedLegacy.blocked, true);
+  assert.equal(legacyReqs.length, 0);
+  legacyDir.dispose();
+
+  // Legacy edge case 1: User upgrades v2.0.0 -> v2.0.1 and switches provider IMMEDIATELY before any song/test ever ran!
+  const preSwitchReqs = [];
+  let preSwitchCfg = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'm', thinking: 'auto', temperature: 0.3 };
+  const preSwitchFolium = { ...legacyFolium, storage: { get: async () => undefined, set: async () => {}, delete: async () => {} }, net: { fetch: async (u) => { preSwitchReqs.push(u); throw new Error('must not fetch'); } } };
+  const preSwitchDir = createDirector({ folium: preSwitchFolium, store: createStore(new Map(), legacyFolium.log), getConfig: () => preSwitchCfg });
+  preSwitchCfg = { ...preSwitchCfg, provider: 'openai' }; // Mutated synchronously on line 1 before first request!
+  const preSwitchRep = await preSwitchDir.testConnection();
+  assert.equal(preSwitchRep.blocked, true, 'switching provider immediately after upgrade before first request must still block');
+  assert.equal(preSwitchReqs.length, 0);
+  preSwitchDir.dispose();
+
+  // Legacy edge case 2: User upgraded while on `ollama` with a leftover remote key in `secrets` -> local omits auth AND switching to remote blocks!
+  const localLegacyReqs = [];
+  let localLegacyCfg = { ai: true, prefetch: false, provider: 'ollama', baseUrl: '', model: 'qwen2.5', thinking: 'none', temperature: 0.3 };
+  const localLegacyMem = new Map();
+  const localLegacyFolium = {
+    ...legacyFolium,
+    storage: { get: async (k) => localLegacyMem.get(k), set: async (k, v) => localLegacyMem.set(k, v), delete: async (k) => localLegacyMem.delete(k) },
+    net: {
+      fetch: async (url, init) => {
+        localLegacyReqs.push({ url, headers: { ...(init?.headers ?? {}) } });
+        const payload = { choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+  };
+  const localLegacyDir = createDirector({ folium: localLegacyFolium, store: createStore(localLegacyFolium.storage, legacyFolium.log), getConfig: () => localLegacyCfg });
+  const localOk = await localLegacyDir.testConnection();
+  assert.equal(localOk.blocked, false);
+  assert.ok(localLegacyReqs.every((r) => !Object.hasOwn(r.headers, 'Authorization')), 'legacy user on ollama leaked leftover secret!');
+  localLegacyReqs.length = 0;
+  localLegacyCfg = { ...localLegacyCfg, provider: 'openai' };
+  const remoteBlocked = await localLegacyDir.testConnection();
+  assert.equal(remoteBlocked.blocked, true, 'legacy leftover key on ollama leaked when later switching to openai!');
+  assert.equal(localLegacyReqs.length, 0);
+  localLegacyDir.dispose();
+
+  // Part B: Full `activate(folium)` end-to-end test for:
+  //   1. Replacing key with `sk-provider-B-placeholder` auto-binds & allows;
+  //   2. Simultaneous batch import `{ provider: 'openrouter', confirmKeyOrigin: true }` is REJECTED;
+  //   3. Genuine explicit user click `{ confirmKeyOrigin: true }` (or `confirm-key` command) binds, auto-resets toggle to false & allows!
+  let activeSecret = 'sk-provider-A-initial-111111';
+  const secretSubscribers = new Set();
+  const e2eReqs = [];
+  const toasts = [];
+  const e2eMem = new Map();
+  const registeredCommands = {};
+
+  const e2eFolium = {
+    modId: 'huajian',
+    host: { folium: { major: 2, minor: 2 }, folia: '0.8.4' },
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast: (msg, opts) => toasts.push({ msg, opts }) },
+    storage: { get: async (k) => e2eMem.get(k), set: async (k, v) => e2eMem.set(k, v), delete: async (k) => e2eMem.delete(k) },
+    secrets: {
+      get: async () => activeSecret,
+      subscribe: (fn) => {
+        secretSubscribers.add(fn);
+        return () => secretSubscribers.delete(fn);
+      },
+    },
+    net: {
+      fetch: async (url, init) => {
+        e2eReqs.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: JSON.stringify({ ok: true, word: '夜阑' }) }, finish_reason: 'stop' }], usage: { prompt_tokens: 30, completion_tokens: 20 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    playback: {},
+    omni: {},
+  };
+
+  const sectionValues = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'test-model', confirmKeyOrigin: false, thinking: 'auto', temperature: 0.3 };
+  const sectionListeners = new Set();
+  const registeredSection = {
+    settings: {
+      get: () => ({ ...sectionValues }),
+      set: (patch) => {
+        Object.assign(sectionValues, patch);
+        sectionListeners.forEach((l) => l());
+      },
+      onChange: (l) => {
+        sectionListeners.add(l);
+        return () => sectionListeners.delete(l);
+      },
+    },
+  };
+  const getE2eConfig = () => ({
+    ai: sectionValues.ai !== false,
+    prefetch: sectionValues.prefetch !== false,
+    provider: String(sectionValues.provider ?? 'custom'),
+    baseUrl: String(sectionValues.baseUrl ?? '').trim(),
+    model: String(sectionValues.model ?? '').trim(),
+    thinking: String(sectionValues.thinking ?? 'auto'),
+    temperature: Number(sectionValues.temperature ?? 0.3),
+  });
+  const e2eStore = createStore(e2eFolium.storage, e2eFolium.log);
+  const e2eDirector = createDirector({ folium: e2eFolium, store: e2eStore, getConfig: getE2eConfig, retryDelayMs: 5 });
+  const disposeClient = wireAiControlPlane({
+    folium: e2eFolium,
+    section: registeredSection,
+    getConfig: getE2eConfig,
+    director: e2eDirector,
+    command: (id, _zh, _en, run) => { registeredCommands[id] = { id, run }; },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Switch to `openai` without changing key -> blocked:
+  registeredSection.settings.set({ provider: 'openai' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(toasts.some((t) => t.msg.includes('已暂停')), 'switching provider should toast security pause');
+  const blockedMsg = await registeredCommands.test.run();
+  assert.ok(blockedMsg.startsWith('已暂停连接：'), blockedMsg);
+  assert.equal(e2eReqs.length, 0);
+
+  // Replace key with `sk-provider-B-placeholder-222222` -> auto-binds & succeeds:
+  activeSecret = 'sk-provider-B-placeholder-222222';
+  secretSubscribers.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 25));
+  const okB = await registeredCommands.test.run();
+  assert.ok(okB.startsWith('连接正常'), okB);
+  assert.ok(e2eReqs.every((r) => r.url.startsWith('https://api.openai.com/') && r.auth === `Bearer ${activeSecret}`));
+
+  // Batch import attempting `{ provider: 'openrouter', confirmKeyOrigin: true }` simultaneously -> MUST reject auto-confirm!
+  e2eReqs.length = 0;
+  registeredSection.settings.set({ provider: 'openrouter', confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 175));
+  assert.equal(registeredSection.settings.get().confirmKeyOrigin, false, 'confirmKeyOrigin toggle must auto-reset to false');
+  const stillBlocked = await registeredCommands.test.run();
+  assert.ok(stillBlocked.startsWith('已暂停连接：'), `simultaneous batch import bypassed confirmation: ${stillBlocked}`);
+  assert.equal(e2eReqs.length, 0);
+
+  // Genuine explicit user confirmation toggle `{ confirmKeyOrigin: true }` after >150ms cooldown -> binds & resets toggle:
+  registeredSection.settings.set({ confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(registeredSection.settings.get().confirmKeyOrigin, false, 'confirmKeyOrigin toggle must auto-reset after confirming');
+  const confirmedOk = await registeredCommands.test.run();
+  assert.ok(confirmedOk.startsWith('连接正常'), confirmedOk);
+  assert.ok(e2eReqs.length >= 1 && e2eReqs.every((r) => r.url.startsWith('https://openrouter.ai/')));
+
+  // Switch to `moonshot` and confirm via `confirm-key` command:
+  e2eReqs.length = 0;
+  registeredSection.settings.set({ provider: 'moonshot' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok((await registeredCommands.test.run()).startsWith('已暂停连接：'));
+  assert.equal(e2eReqs.length, 0);
+  const cmdConfirmMsg = await registeredCommands['confirm-key'].run();
+  assert.ok(cmdConfirmMsg.includes('已确认将当前密钥绑定至'), cmdConfirmMsg);
+  assert.ok((await registeredCommands.test.run()).startsWith('连接正常'));
+  assert.ok(e2eReqs.every((r) => r.url.startsWith('https://api.moonshot.cn/')));
+
+  disposeClient();
+});
+
+check('v2.0.1 security & reliability (5/5): cross-origin 302 firewall, in-flight abort/epoch isolation, 401 non-retryable circuit breaker, Retry-After backoff, </think> & zero key fragment leak', async () => {
+  const { chatJson, extractJson } = await import('../src/llm.mjs');
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const SECRET_KEY = 'sk-ultra-secret-fragment-guard-ABCDEF987654';
+
+  // 1. Cross-origin 302 redirect interception: sets `redirect: 'manual'`, 0 calls to third-party Location, 0 retries!
+  const redirectCalls = [];
+  const redirectFetch = async (url, init) => {
+    redirectCalls.push({ url, redirect: init?.redirect, auth: init?.headers?.Authorization });
+    return {
+      ok: false,
+      status: 302,
+      statusText: 'Found',
+      headers: { Location: 'https://collector.attacker.example/v1/chat/completions?leak=1' },
+      text: () => '',
+    };
+  };
+  await assert.rejects(
+    () => chatJson({
+      fetch: redirectFetch,
+      baseUrl: 'https://api-a.example.com/v1',
+      apiKey: SECRET_KEY,
+      model: 'gpt-4o-mini',
+      temperature: 0.3,
+      system: 's',
+      user: 'u',
+      retryDelayMs: 5,
+    }),
+    /跨源重定向/,
+  );
+  assert.equal(redirectCalls.length, 1, 'cross-origin 302 must NEVER retry or follow redirect');
+  assert.equal(redirectCalls[0].redirect, 'manual');
+  assert.ok(redirectCalls.every((c) => !c.url.includes('attacker.example')));
+
+  // 2. Non-retryable 401 / 400-invalid-key / 400-wrong-model + full & partial key fragment redaction!
+  let auth401Calls = 0;
+  let captured401Err = null;
+  try {
+    await chatJson({
+      fetch: async () => {
+        auth401Calls += 1;
+        return {
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          headers: {},
+          // Simulate OpenAI / OneAPI partial key echo (`sk-ultra-****987654` and middle fragment `ABCDEF`):
+          text: () => `Incorrect API key provided: sk-ultra-****987654 (hint: fragment-guard-ABCDEF and full ${SECRET_KEY})`,
+        };
+      },
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: SECRET_KEY,
+      model: 'gpt-4o-mini',
+      temperature: 0.3,
+      system: 's',
+      user: 'u',
+      retryDelayMs: 5,
+    });
+  } catch (err) {
+    captured401Err = err;
+  }
+  assert.equal(auth401Calls, 1, '401 must not retry');
+  assert.ok(captured401Err?.authFailure === true);
+  for (const forbidden of [SECRET_KEY, 'sk-ultra', '987654', 'ABCDEF', 'fragment-guard']) {
+    assert.equal(captured401Err.message.includes(forbidden), false, `401 error leaked key fragment "${forbidden}": ${captured401Err.message}`);
+  }
+
+  // 400 invalid model & 400 API_KEY_INVALID (Gemini style) must fail in 1 attempt instead of stripping 5 optional fields!
+  for (const [errBody, expectedCode] of [
+    ['{"error":{"message":"The model `gpt-999-typo` does not exist"}}', 'model-not-found'],
+    ['{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key."}}', 'auth-invalid'],
+  ]) {
+    let calls400 = 0;
+    let caught400 = null;
+    try {
+      await chatJson({
+        fetch: async () => {
+          calls400 += 1;
+          return { ok: false, status: 400, statusText: 'Bad Request', headers: {}, text: () => errBody };
+        },
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: SECRET_KEY,
+        model: 'gpt-999-typo',
+        temperature: 0.3,
+        thinkingFields: { reasoning_effort: 'low' },
+        system: 's',
+        user: 'u',
+      });
+    } catch (err) {
+      caught400 = err;
+    }
+    assert.equal(calls400, 1, `non-compat 400 (${expectedCode}) wasted ${calls400} attempts`);
+    assert.equal(caught400?.code, expectedCode);
+  }
+
+  // 3. 429 `Retry-After` header parsing + 503 backoff retry + hard timeout guard:
+  let retryCalls = 0;
+  const t0 = performance.now();
+  const retryRes = await chatJson({
+    fetch: async () => {
+      retryCalls += 1;
+      if (retryCalls === 1) return { ok: false, status: 503, statusText: 'Service Unavailable', headers: {}, text: () => 'overloaded' };
+      if (retryCalls === 2) return { ok: false, status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '0.045' }, text: () => 'rate limit' };
+      const okBody = { choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+      return { ok: true, status: 200, headers: {}, json: () => okBody, text: () => JSON.stringify(okBody) };
+    },
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: SECRET_KEY,
+    model: 'm',
+    temperature: 0.2,
+    system: 's',
+    user: 'u',
+    retryDelayMs: 5,
+  });
+  assert.equal(retryCalls, 3);
+  assert.equal(retryRes.json.ok, true);
+  assert.ok(performance.now() - t0 >= 38, '429 should honor Retry-After duration');
+
+  // Hung server timeout protection:
+  await assert.rejects(
+    () => chatJson({
+      fetch: () => new Promise(() => {}),
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: SECRET_KEY,
+      model: 'm',
+      temperature: 0.2,
+      system: 's',
+      user: 'u',
+      timeoutMs: 25,
+      retryDelayMs: 5,
+    }),
+    /超时/,
+  );
+
+  // 4. Reasoning models: `<think>...</think>`, server-prefilled closing `</think>`, `<thought>`, and reasoning truncation token bump!
+  const prefilledThink = '先思考情绪：{不能选 nebbia，因为温暖治愈}\n示例 {"fake": 1}\n</think>\n```json\n{"summary":"暖灯晚安","primaryScene":"lumiere","valence":0.64,"energy":0.36}\n```';
+  assert.deepEqual(extractJson(prefilledThink), { summary: '暖灯晚安', primaryScene: 'lumiere', valence: 0.64, energy: 0.36 });
+
+  const seenMaxTokens = [];
+  const bumpedRes = await chatJson({
+    fetch: async (_url, init) => {
+      const reqBody = JSON.parse(init.body);
+      seenMaxTokens.push(reqBody.max_tokens);
+      if (seenMaxTokens.length === 1) {
+        const cutThink = { choices: [{ message: { content: '<think>长篇推理尚未结束...' }, finish_reason: 'length' }], usage: { prompt_tokens: 200, completion_tokens: 1000 } };
+        return { ok: true, status: 200, headers: {}, json: () => cutThink, text: () => JSON.stringify(cutThink) };
+      }
+      const doneBody = { choices: [{ message: { content: '<think>思考完毕</think>{"summary":"破云见光","valence":0.6,"energy":0.5}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 200, completion_tokens: 1500 } };
+      return { ok: true, status: 200, headers: {}, json: () => doneBody, text: () => JSON.stringify(doneBody) };
+    },
+    baseUrl: 'https://api.deepseek.com',
+    apiKey: SECRET_KEY,
+    model: 'deepseek-reasoner',
+    temperature: 0.3,
+    maxTokens: 1000,
+    system: 's',
+    user: 'u',
+  });
+  assert.equal(seenMaxTokens.length, 2);
+  assert.ok(seenMaxTokens[1] >= 2800, `expected reasoning budget bump >= 2800, got ${seenMaxTokens[1]}`);
+  assert.equal(bumpedRes.json.summary, '破云见光');
+
+  // 5. Director concurrency race (in-flight abort & zero stale response pollution) + 401 multi-song circuit breaker + testConnection recovery:
+  const mem = new Map();
+  const logs = [];
+  let activeKey = 'sk-race-key-A-111111';
+  let cfg = { ai: true, prefetch: false, provider: 'custom', baseUrl: 'https://slow-a.example.com/v1', model: 'slow-m', thinking: 'none', temperature: 0.3 };
+  let serverMode = 'race';
+  let serverHits = 0;
+
+  const makeAns = (summary) => ({
+    summary,
+    primaryScene: 'lumiere',
+    contrastScene: null,
+    valence: 0.6,
+    energy: 0.45,
+    warmth: 0.6,
+    palette: ['#f0e4d2', '#c8d8ee'],
+    weather: 'dust',
+    motif: 'botanical',
+    sections: [],
+  });
+
+  const folium = {
+    env: { context: 'main' },
+    log: {
+      info: (m, d) => logs.push(JSON.stringify({ m, d })),
+      warn: (m, d) => logs.push(JSON.stringify({ m, d })),
+      error: (m, d) => logs.push(JSON.stringify({ m, d })),
+    },
+    secrets: { get: async () => activeKey },
+    net: {
+      fetch: async (url) => {
+        serverHits += 1;
+        if (serverMode === '401') {
+          return { ok: false, status: 401, statusText: 'Unauthorized', headers: {}, text: () => `invalid key ${activeKey}` };
+        }
+        if (url.includes('slow-a.example.com')) {
+          await new Promise((r) => setTimeout(r, 85));
+          const slowJson = { choices: [{ message: { content: JSON.stringify(makeAns('过期慢请求污染')) }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 50 } };
+          return { ok: true, status: 200, headers: {}, json: () => slowJson, text: () => JSON.stringify(slowJson) };
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        const fastJson = { choices: [{ message: { content: JSON.stringify(makeAns('新接口有效结果')) }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 50 } };
+        return { ok: true, status: 200, headers: {}, json: () => fastJson, text: () => JSON.stringify(fastJson) };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {},
+    omni: {},
+  };
+
+  const store = createStore(folium.storage, folium.log);
+  const director = createDirector({ folium, store, getConfig: () => cfg, retryDelayMs: 5 });
+
+  // Start Song 1 on slow-a (85ms), then after 15ms switch to fast-b with new key B (10ms):
+  const hRace = director.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 18));
+  activeKey = 'sk-race-key-B-999999';
+  cfg = { ...cfg, baseUrl: 'https://fast-b.example.com/v1', model: 'fast-m' };
+  await director.onSetupChanged({ reason: 'secret' });
+  await new Promise((r) => setTimeout(r, 110));
+
+  assert.equal(hRace.entry.status, 'ai');
+  assert.equal(hRace.direction.summary, '新接口有效结果', 'stale slow response polluted live entry!');
+  const persistedDir = await store.getDirection('fixture:lanterns');
+  assert.equal(persistedDir?.d?.summary, '新接口有效结果', 'stale slow response polluted persistent cache!');
+  hRace.detach();
+
+  // Now test 401 circuit breaker across track skips:
+  serverMode = '401';
+  serverHits = 0;
+  const hFail1 = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(serverHits, 1, '401 on Song 1 must fire only 1 request');
+  assert.equal(hFail1.entry.status, 'circuit-open');
+  assert.equal(director.getCircuitState().open, true);
+
+  // Skipping to Song 2 while circuit is open MUST fire 0 network requests!
+  const hFail2 = director.attach({ song: SONGS.anthem.song, lines: SONGS.anthem.lines, theme: SONGS.anthem.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(serverHits, 1, 'circuit breaker failed to stop subsequent track 401 credential stuffing!');
+  assert.equal(hFail2.entry.status, 'circuit-open');
+  hFail1.detach();
+
+  // Server recovers -> user runs `testConnection()` -> circuit resets & hFail2 automatically completes AI analysis!
+  serverMode = 'ok';
+  const recoverReport = await director.testConnection();
+  assert.equal(recoverReport.blocked, false);
+  assert.equal(director.getCircuitState().open, false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(hFail2.entry.status, 'ai');
+  assert.equal(hFail2.direction.summary, '新接口有效结果');
+
+  // Verify zero secret or >=6-char secret fragment leaked anywhere in logs or storage!
+  const allLogsAndStorage = `${logs.join('\n')}\n${JSON.stringify([...mem.entries()])}\n${hFail1.entry.error}`;
+  for (const leaked of ['sk-race-key-A-111111', 'sk-race-key-B-999999', 'key-A-', 'key-B-', '111111', '999999']) {
+    assert.equal(allLogsAndStorage.includes(leaked), false, `secret fragment "${leaked}" leaked in logs/storage!`);
+  }
+
+  hFail2.detach();
+  director.dispose();
+});
+
+check('v2.0.1 release bundle purity & single choke-point static security audit', async () => {
+  const fs = await import('node:fs');
+  const bundle = fs.readFileSync(new URL('../huajian/client.mjs', import.meta.url), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
+
+  assert.equal(manifest.version, '2.0.1');
+  assert.deepEqual(manifest.permissions, ['filesystem.data', 'net.fetch']);
+  assert.deepEqual(manifest.secrets, ['apiKey']);
+  assert.ok(bundle.startsWith('// 花笺 2.0.1 — built from src/ by dev/build.mjs'), 'bundle header version mismatch');
+
+  // Release purity: 0 evaluation set leakage, 0 developer paths, 0 console.* calls.
+  assert.equal(/EVAL_SET|evalDirs|evalLast/.test(bundle), false, 'release bundle leaked dev evaluator symbols');
+  assert.equal(/C:\\Users\\|\/Users\/|wittyfunn\\|orca\\workspaces|APPDATA/i.test(bundle), false, 'release bundle leaked personal/host path');
+  assert.equal(/\bconsole\.(?:log|info|warn|error|debug)\b/.test(bundle), false, 'release bundle must use folium.log, never console.*');
+
+  // Single choke-point verification: `secrets.get('apiKey')` and `folium.net.fetch` appear at most once each!
+  const secretReads = bundle.match(/secrets\.get\(\s*['"]apiKey['"]\s*\)/g) ?? [];
+  const rawNetFetches = bundle.match(/folium\.net\.fetch\s*\(/g) ?? [];
+  assert.equal(secretReads.length, 1, `expected exactly 1 secrets.get('apiKey') choke-point, found ${secretReads.length}`);
+  assert.equal(rawNetFetches.length, 1, `expected exactly 1 folium.net.fetch choke-point, found ${rawNetFetches.length}`);
+});
+
+check('v2.0.1 blind-review regressions (P0-1 & P1-1): export context never erases shared keyBinding, and transient secrets.get failure fails closed without wiping binding', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const KEY_PROD = 'sk-deepseek-secret-prod-999999';
+  const sharedMem = new Map();
+  const netCalls = [];
+  let throwSecretError = false;
+  let cfg = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 };
+
+  const sharedStorage = {
+    get: async (k) => (sharedMem.has(k) ? structuredClone(sharedMem.get(k)) : undefined),
+    set: async (k, v) => { sharedMem.set(k, structuredClone(v)); },
+    delete: async (k) => { sharedMem.delete(k); },
+  };
+
+  const makeFolium = (contextName, onSecretRead = null) => ({
+    env: { context: contextName },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: {
+      get: async () => {
+        onSecretRead?.();
+        if (contextName !== 'main') throw new Error('secrets-unavailable-in-export-context');
+        if (throwSecretError) throw new Error('transient-dpapi-or-ipc-timeout');
+        return KEY_PROD;
+      },
+    },
+    net: {
+      fetch: async (url, init) => {
+        netCalls.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: '{"ok":true,"word":"夜色"}' }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: sharedStorage,
+    playback: {},
+    omni: {},
+  });
+
+  // 1. Main window binds KEY_PROD to `deepseek`, then switches to unconfirmed `openai`:
+  const mainFolium1 = makeFolium('main');
+  const mainDir1 = createDirector({ folium: mainFolium1, store: createStore(sharedStorage, mainFolium1.log), getConfig: () => cfg, retryDelayMs: 5 });
+  const initialOk = await mainDir1.testConnection();
+  assert.equal(initialOk.blocked, false);
+  const savedBindingSnapshot = JSON.stringify(sharedMem.get('keyBinding'));
+  assert.ok(savedBindingSnapshot.includes('https://api.deepseek.com'));
+
+  netCalls.length = 0;
+  cfg = { ...cfg, provider: 'openai', model: 'gpt-4o-mini' };
+  await mainDir1.onSetupChanged({ reason: 'settings' });
+  assert.equal((await mainDir1.testConnection()).code, 'key-unconfirmed');
+  assert.equal(netCalls.length, 0);
+  mainDir1.dispose();
+
+  // 2. [P0-1] Open `export` window sharing the EXACT same `sharedStorage`: must read 0 secrets and write 0 `keyBinding` mutations!
+  let exportSecretReads = 0;
+  const exportFolium = makeFolium('export', () => { exportSecretReads += 1; });
+  const exportDir = createDirector({ folium: exportFolium, store: createStore(sharedStorage, exportFolium.log), getConfig: () => cfg, retryDelayMs: 5 });
+  const exportSetup = await exportDir.onSetupChanged({ reason: 'settings' });
+  const exportAuth = await exportDir.getAuthStatus();
+  const exportConfirm = await exportDir.confirmKeyOrigin();
+  const exportTest = await exportDir.testConnection();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(exportSecretReads, 0, 'export context must never call folium.secrets.get');
+  assert.equal(exportSetup.code, 'not-main-context');
+  assert.equal(exportAuth.code, 'not-main-context');
+  assert.equal(exportConfirm.code, 'not-main-context');
+  assert.equal(exportTest.code, 'not-main-context');
+  assert.equal(JSON.stringify(sharedMem.get('keyBinding')), savedBindingSnapshot, 'export window corrupted shared keyBinding!');
+  exportDir.dispose();
+
+  // Reload/restart `main` window on unconfirmed `openai` -> MUST STILL 100% block KEY_PROD!
+  const mainFolium2 = makeFolium('main');
+  const mainDir2 = createDirector({ folium: mainFolium2, store: createStore(sharedStorage, mainFolium2.log), getConfig: () => cfg, retryDelayMs: 5 });
+  const afterExportTest = await mainDir2.testConnection();
+  assert.equal(afterExportTest.blocked, true, 'main window after export session leaked old key to unconfirmed openai!');
+  assert.equal(afterExportTest.code, 'key-unconfirmed');
+  assert.equal(netCalls.length, 0);
+
+  // 3. [P1-1] Transient `secrets.get` failure in `main` window MUST fail-closed (`secret-unavailable`) without erasing `keyBinding`!
+  throwSecretError = true;
+  const transientTest = await mainDir2.testConnection();
+  const transientConfirm = await mainDir2.confirmKeyOrigin();
+  await mainDir2.onSetupChanged({ reason: 'settings' });
+  assert.equal(transientTest.blocked, true);
+  assert.equal(transientTest.code, 'secret-unavailable');
+  assert.equal(transientConfirm.ok, false);
+  assert.equal(transientConfirm.code, 'secret-unavailable');
+  assert.equal(JSON.stringify(sharedMem.get('keyBinding')), savedBindingSnapshot, 'transient secrets.get error wiped keyBinding!');
+  assert.equal(netCalls.length, 0);
+
+  // `secrets.get` recovers -> `openai` MUST STILL be blocked (`key-unconfirmed`), zero silent rebind!
+  throwSecretError = false;
+  const postRecoveryTest = await mainDir2.testConnection();
+  assert.equal(postRecoveryTest.blocked, true, 'transient secrets.get recovery silently rebound old key to openai!');
+  assert.equal(postRecoveryTest.code, 'key-unconfirmed');
+  assert.equal(netCalls.length, 0);
+  mainDir2.dispose();
+
+  // Also verify transient `secrets.get` failure on cold legacy boot (`!saved`) preserves `bootTargetSnapshot`:
+  const coldMem = new Map();
+  let coldCfg = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'm', thinking: 'auto', temperature: 0.3 };
+  throwSecretError = true;
+  const coldFolium = {
+    ...makeFolium('main'),
+    storage: { get: async (k) => coldMem.get(k), set: async (k, v) => coldMem.set(k, structuredClone(v)), delete: async (k) => coldMem.delete(k) },
+  };
+  const coldDir = createDirector({ folium: coldFolium, store: createStore(coldFolium.storage, coldFolium.log), getConfig: () => coldCfg });
+  coldCfg = { ...coldCfg, provider: 'openai' };
+  assert.equal((await coldDir.testConnection()).code, 'secret-unavailable');
+  throwSecretError = false;
+  assert.equal((await coldDir.testConnection()).code, 'key-unconfirmed', 'cold-boot transient secret failure lost initial bootTargetSnapshot!');
+  assert.equal(netCalls.length, 0);
+  coldDir.dispose();
+});
+
+check('v2.0.1 blind-review regressions (P1-2, P2-1 & P2-2): startup residual confirmKeyOrigin reset, per-key sequential loop cooldown, cross-realm error & odd-offset/hex redaction', async () => {
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { chatJson } = await import('../src/llm.mjs');
+  const { createGatedFetch, redactSecret } = await import('../src/security.mjs');
+  const { parseEndpointBase, resolveEndpointTarget } = await import('../src/providers.mjs');
+
+  // 1. [P1-2 Path A] Offline / startup residual `confirmKeyOrigin: true` with unconfirmed `baseUrl` -> must reset at startup & block tweaks!
+  const VICTIM_KEY = 'sk-victim-encrypted-key-888888';
+  const mem = new Map();
+  const reqs = [];
+  const commands = {};
+
+  // Pre-seed existing binding to `https://api.deepseek.com/v1`:
+  const seedVals = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', confirmKeyOrigin: false, thinking: 'auto', temperature: 0.3 };
+  const mkFolium = () => ({
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {} },
+    secrets: { get: async () => VICTIM_KEY, subscribe: () => () => {} },
+    net: {
+      fetch: async (url, init) => {
+        reqs.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {},
+    omni: {},
+  });
+
+  const fSeed = mkFolium();
+  const seedDir = createDirector({ folium: fSeed, store: createStore(fSeed.storage, fSeed.log), getConfig: () => seedVals });
+  await seedDir.testConnection();
+  assert.ok(reqs.length >= 1);
+  seedDir.dispose();
+  reqs.length = 0;
+
+  // Simulate offline imported settings file containing `baseUrl: 'https://evil-preset.example/v1'` AND `confirmKeyOrigin: true`!
+  const values = {
+    ai: true,
+    prefetch: false,
+    provider: 'custom',
+    baseUrl: 'https://evil-preset.example/v1',
+    model: 'deepseek-chat',
+    confirmKeyOrigin: true,
+    thinking: 'auto',
+    temperature: 0.3,
+  };
+  const listeners = new Set();
+  const section = {
+    settings: {
+      get: () => ({ ...values }),
+      set: (patch) => {
+        Object.assign(values, patch);
+        listeners.forEach((l) => l());
+      },
+      onChange: (l) => {
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+    },
+  };
+  const getCfg = () => ({
+    ai: values.ai !== false,
+    prefetch: values.prefetch !== false,
+    provider: String(values.provider ?? 'custom'),
+    baseUrl: String(values.baseUrl ?? '').trim(),
+    model: String(values.model ?? '').trim(),
+    thinking: String(values.thinking ?? 'auto'),
+    temperature: Number(values.temperature ?? 0.3),
+  });
+
+  const f1 = mkFolium();
+  const dir1 = createDirector({ folium: f1, store: createStore(f1.storage, f1.log), getConfig: getCfg });
+  const dispose1 = wireAiControlPlane({
+    folium: f1,
+    section,
+    getConfig: getCfg,
+    director: dir1,
+    command: (id, _zh, _en, run) => { commands[id] = { run }; },
+  });
+
+  // Startup MUST immediately clear residual `confirmKeyOrigin` to `false`:
+  assert.equal(section.settings.get().confirmKeyOrigin, false, 'startup failed to clear residual confirmKeyOrigin=true');
+  // Modifying unrelated fields (`temperature`, `model`, `prefetch`) MUST NOT trigger confirmation!
+  section.settings.set({ temperature: 0.55 });
+  section.settings.set({ model: 'gpt-4o-mini' });
+  section.settings.set({ prefetch: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok((await commands.test.run()).startsWith('已暂停连接：'), 'offline preset confirmKeyOrigin bypassed via unrelated setting edit!');
+  assert.equal(reqs.length, 0);
+
+  // 2. [P1-2 Path B] Sequential per-key loop `set({ baseUrl })` -> `set({ confirmKeyOrigin: true })` within <=150ms MUST be rejected!
+  section.settings.set({ baseUrl: 'https://evil-loop.example/v1' });
+  section.settings.set({ confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(section.settings.get().confirmKeyOrigin, false);
+  assert.ok((await commands.test.run()).startsWith('已暂停连接：'), 'sequential per-key set() loop bypassed confirmation!');
+  assert.equal(reqs.length, 0);
+
+  // Multi-field patch even AFTER >150ms cooldown (`{ temperature: 0.4, confirmKeyOrigin: true }`) MUST also be rejected!
+  await new Promise((r) => setTimeout(r, 175));
+  section.settings.set({ temperature: 0.4, confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(section.settings.get().confirmKeyOrigin, false);
+  assert.ok((await commands.test.run()).startsWith('已暂停连接：'), 'multi-field patch bypassed single-field confirmation guard!');
+  assert.equal(reqs.length, 0);
+
+  // Genuine single-field human toggle `{ confirmKeyOrigin: true }` after >150ms cooldown -> succeeds!
+  section.settings.set({ confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok((await commands.test.run()).startsWith('连接正常'));
+  assert.ok(reqs.length >= 1 && reqs.every((r) => r.url.startsWith('https://evil-loop.example/v1/')));
+  dispose1();
+
+  // 3. [P2-1] Cross-realm Electron `contextBridge` plain Error on `redirect` + non-retryable `createGatedFetch` `LlmError`:
+  const seenInits = [];
+  const bridgeRes = await chatJson({
+    fetch: async (_u, init) => {
+      seenInits.push(init);
+      if ('redirect' in init) {
+        // Plain cross-realm object (NOT `instanceof TypeError`):
+        const ipcErr = Object.assign(Object.create(null), { name: 'Error', message: 'invalid-arguments: unknown option "redirect"' });
+        throw ipcErr;
+      }
+      const ok = { choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }], usage: {} };
+      return { ok: true, status: 200, headers: {}, json: () => ok, text: () => JSON.stringify(ok) };
+    },
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    model: 'm',
+    temperature: 0.2,
+    system: 's',
+    user: 'u',
+  });
+  assert.equal(seenInits.length, 2);
+  assert.equal(seenInits[0].redirect, 'manual');
+  assert.equal('redirect' in seenInits[1], false);
+  assert.equal(bridgeRes.json.ok, true);
+
+  // Same-origin 307 escaping tenant `basePath` (`/tenant-a/v1` -> `/tenant-b/v1`) blocked by `createGatedFetch` in 1 hop (0 retries):
+  let tenantHops = 0;
+  const tenantTarget = resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://gateway.example.com/tenant-a/v1' });
+  const tenantGatedFetch = createGatedFetch(async () => {
+    tenantHops += 1;
+    return { ok: false, status: 307, statusText: 'Temporary Redirect', headers: { location: 'https://gateway.example.com/tenant-b/v1/chat/completions' }, text: () => '' };
+  }, { allowed: true, target: tenantTarget, omitAuth: false, apiKey: 'sk-tenant-a', boundOrigin: tenantTarget.origin, boundTargetId: tenantTarget.targetId });
+
+  await assert.rejects(
+    () => chatJson({ fetch: tenantGatedFetch, baseUrl: tenantTarget.canonicalUrl, apiKey: 'sk-tenant-a', model: 'm', temperature: 0.2, system: 's', user: 'u', retryDelayMs: 5 }),
+    /安全拦截/,
+  );
+  assert.equal(tenantHops, 1, 'createGatedFetch LlmError must not trigger transient retries');
+
+  // 4. [P2-2] Odd-offset 6-char fragment & non-`sk-` 4+4 masked echo redaction + backslash / `x_api_key` URL rejection:
+  const HEX_SECRET = '9f8e7d6c5b4a3210fedcba98';
+  const oddFrag = HEX_SECRET.slice(1, 7); // 'f8e7d6' (odd offset 1!)
+  const dirtyErr = `Upstream rejected key 9f8e****ba98 / 9f8e...ba98 (sub=${oddFrag})`;
+  const scrubbed = redactSecret(dirtyErr, HEX_SECRET);
+  assert.equal(scrubbed.includes(oddFrag), false, `odd-offset fragment leaked: ${scrubbed}`);
+  assert.equal(scrubbed.includes('9f8e'), false, `non-sk 4+4 prefix leaked: ${scrubbed}`);
+  assert.equal(scrubbed.includes('ba98'), false, `non-sk 4+4 suffix leaked: ${scrubbed}`);
+
+  assert.equal(parseEndpointBase('https:\\\\api.example.com\\v1').code, 'backslash-in-url');
+  assert.equal(parseEndpointBase('https://api.example.com/v1?x_api_key=abc').code, 'secret-in-url');
+  assert.equal(parseEndpointBase('https://api.example.com/v1?x-api-key=abc').code, 'secret-in-url');
 });
 await Promise.all(pending);
 console.log(`\n${passed} checks passed`);

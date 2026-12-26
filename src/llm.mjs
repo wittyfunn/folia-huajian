@@ -1,18 +1,81 @@
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), hardened for official & third-party relay endpoints:
-// string-aware balanced-brace JSON extraction, unclosed `<think>` & `//` comment
-// stripping, Partial JSON Salvage on length truncation, and short backoff retries
-// for transient 429 / 5xx / network hiccups.
+// timeout capped), hardened for official, local & third-party relay endpoints:
+// - Strict omission of `Authorization` when `omitAuth` / passwordless local;
+// - `redirect: 'manual'` + cross-origin 301/302/303/307/308 interception (zero credential leak);
+// - Hard JS timeout + `AbortSignal` cancellation without passing uncloneable objects over IPC;
+// - Strict separation of non-retryable (401/402/403/404/invalid-param 400) vs transient (429 Retry-After / 5xx);
+// - `<think>...</think>`, server-prefilled `</think>`, `<thought>`, comments & Partial JSON Salvage;
+// - Full + partial fragment secret redaction on every diagnostic path.
 
-import { endpointUrl } from './providers.mjs';
+import { endpointUrl, parseEndpointBase, prefersMaxCompletionTokens } from './providers.mjs';
+import { redactSecret } from './security.mjs';
 
-const TIMEOUT_MS = 45000;
+const DEFAULT_TIMEOUT_MS = 40000;
+const LIST_MODELS_TIMEOUT_MS = 15000;
 const MAX_TOKENS = 1400;
-const MAX_ATTEMPTS = 6;
+const MAX_COMPAT_STEPS = 5;
 const MAX_TRANSIENT_RETRIES = 2;
+const MAX_RETRY_AFTER_MS = 12000;
+const MAX_SAME_ORIGIN_REDIRECTS = 2;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const createLlmError = (message, meta = {}) => {
+  const error = new Error(message);
+  error.name = 'LlmError';
+  error.code = meta.code ?? 'llm-error';
+  error.status = meta.status ?? null;
+  error.retryable = Boolean(meta.retryable);
+  error.authFailure = Boolean(meta.authFailure);
+  error.quotaFailure = Boolean(meta.quotaFailure);
+  return error;
+};
+
+export const createAbortError = (reason = '请求已取消') => {
+  const error = new Error(reason);
+  error.name = 'AbortError';
+  error.code = 'aborted';
+  return error;
+};
+
+export const isAbortError = (error) => Boolean(
+  error?.name === 'AbortError' || error?.code === 'aborted',
+);
+
+const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    reject(createAbortError());
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(createAbortError());
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, Math.max(0, ms));
+  timer?.unref?.();
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
+const readHeader = (headers, targetName) => {
+  if (!headers) return '';
+  const wanted = targetName.toLowerCase();
+  if (typeof headers.get === 'function') return String(headers.get(targetName) ?? headers.get(wanted) ?? '').trim();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === wanted && v !== undefined && v !== null) return String(v).trim();
+  }
+  return '';
+};
+
+export const parseRetryAfterMs = (headers, now = Date.now()) => {
+  const raw = readHeader(headers, 'retry-after');
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Math.max(0, Math.round(Number(raw) * 1000));
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - now);
+  return null;
+};
 
 /* String-aware cleaner: strips `//` and `/* ... * /` comments and structural trailing commas outside strings. */
 const cleanJsonSyntax = (text) => {
@@ -76,23 +139,31 @@ const cleanJsonSyntax = (text) => {
   return finalOut;
 };
 
-/* Strips `<think>...</think>`, unclosed leading `<think>` preambles, and Markdown code fences. */
+/* Strips `<think>...</think>`, `<thought>...</thought>`, server-prefilled stray `</think>`, unclosed `<think>`, and Markdown fences. */
 const stripReasoningAndFences = (raw) => {
   let text = String(raw ?? '').trim();
   let hadWrapper = false;
-  if (/<think>/i.test(text)) {
+  if (/<\/?(?:think|thought)>/i.test(text)) {
     hadWrapper = true;
-    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-    // Handle unclosed leading `<think>` reasoning block followed by the JSON object.
-    if (/^<think>/i.test(text)) {
+    text = text.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+    // Handle server-prefilled reasoning templates that omit opening `<think>` and emit `...reasoning...</think>{...}`.
+    const closeMatch = /<\/(?:think|thought)>/gi;
+    let match;
+    let lastCloseEnd = -1;
+    while ((match = closeMatch.exec(text)) !== null) {
+      lastCloseEnd = match.index + match[0].length;
+    }
+    if (lastCloseEnd !== -1) text = text.slice(lastCloseEnd).trim();
+    // Handle unclosed leading `<think>` / `<thought>` reasoning block followed by the JSON object.
+    if (/^<(?:think|thought)>/i.test(text)) {
       const jsonKeyMatch = /\{\s*"(?:summary|primaryScene|valence|ok)"/.exec(text);
       if (jsonKeyMatch) text = text.slice(jsonKeyMatch.index).trim();
-      else text = text.replace(/^<think>/i, '').trim();
+      else text = text.replace(/^<(?:think|thought)>/i, '').trim();
     }
   }
   if (text.startsWith('```')) {
     hadWrapper = true;
-    text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
+    text = text.replace(/^```[a-zA-Z0-9_-]*\s*/, '').replace(/\s*```[\s\S]*$/, '').trim();
   } else {
     const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
     if (fenced && fenced[1].includes('{')) {
@@ -210,6 +281,7 @@ export const salvagePartialJson = (raw) => {
 
 export const inspectExtractJson = (raw, { allowPartial = false } = {}) => {
   const { text, hadWrapper } = stripReasoningAndFences(raw);
+  if (!text) throw new SyntaxError('empty content after stripping reasoning');
   const candidates = scanBalancedCandidates(text);
   let lastError = null;
   for (const { slice, complete, hadNoise } of candidates) {
@@ -258,27 +330,92 @@ export const usageOf = (usage) => ({
   reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
 });
 
-const redact = (text, apiKey) => String(text)
-  .split(apiKey || '\u0000').join('[已隐藏]')
-  .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1[已隐藏]')
-  .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
+/**
+ * Builds clean HTTP headers. When `omitAuth` is true or `apiKey` is empty,
+ * `Authorization` is strictly absent (`'Authorization' in headers === false`).
+ */
+export const headersFor = (apiKey, omitAuth = false) => {
+  const headers = { 'Content-Type': 'application/json' };
+  const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!omitAuth && trimmed) headers.Authorization = `Bearer ${trimmed}`;
+  return headers;
+};
 
-/* What a status means to someone who just pasted a key in. */
-const explainStatus = (status) => ({
-  401: '密钥无效或已过期',
-  402: '账户余额不足',
-  403: '没有权限使用这个模型或接口',
-  404: '地址或模型名不对（用“测试连接”看看可用的模型）',
-  429: '请求太频繁或额度用完了',
-}[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
+const isHardQuotaError = (errorText) => /insufficient_quota|quota[_\s-]*exceeded|余额不足|欠费|账户余额|billing|arrears|credit\s*balance/i.test(errorText);
+const isAuthErrorBody = (errorText) => /api[_ -]?key.*(?:invalid|not\s+valid|expired|incorrect|unauthorized)|invalid[_ -]?api[_ -]?key|authentication\s+fails|密钥无效|令牌无效|无效的令牌/i.test(errorText);
+const isModelErrorBody = (errorText) => /model[_\s-]*(?:not[_\s-]*found|not[_\s-]*exist|invalid|unsupported)|does\s+not\s+exist.*model|model.*does\s+not\s+exist|无此模型|模型不存在/i.test(errorText);
 
-const headersFor = (apiKey) => ({
-  'Content-Type': 'application/json',
-  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-});
+const diagnoseHttpFailure = (status, errorText, model = '') => {
+  if (status === 401 || isAuthErrorBody(errorText)) {
+    return {
+      code: 'auth-invalid',
+      authFailure: true,
+      quotaFailure: false,
+      hint: 'API 密钥无效或已过期，请核对设置中的密钥',
+    };
+  }
+  if (status === 402 || isHardQuotaError(errorText)) {
+    return {
+      code: 'quota-exhausted',
+      authFailure: false,
+      quotaFailure: true,
+      hint: '账户余额不足或套餐额度已用尽，请前往服务商后台检查额度',
+    };
+  }
+  if (status === 403) {
+    return {
+      code: 'auth-forbidden',
+      authFailure: true,
+      quotaFailure: false,
+      hint: 'API 密钥没有权限访问该接口或模型（请检查模型权限或地区限制）',
+    };
+  }
+  if (isModelErrorBody(errorText)) {
+    return {
+      code: 'model-not-found',
+      authFailure: false,
+      quotaFailure: false,
+      hint: `模型名称${model ? `「${model}」` : ''}不存在或未开放（可运行“花笺：测试 AI 连接”查看可用模型）`,
+    };
+  }
+  if (status === 404) {
+    return {
+      code: 'endpoint-not-found',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '接口路径或模型名不存在（请检查接口地址是否填错，或运行“测试连接”核对可用模型）',
+    };
+  }
+  if (status === 429) {
+    return {
+      code: 'rate-limited',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '请求过于频繁触发限流，请稍后再试',
+    };
+  }
+  if (status === 400 || status === 422) {
+    return {
+      code: 'bad-request',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '请求参数不被该接口或模型接受，请检查模型名或关闭“思考”方式',
+    };
+  }
+  if (status >= 500) {
+    return {
+      code: 'server-error',
+      authFailure: false,
+      quotaFailure: false,
+      hint: '服务商或中转站内部繁忙出错，请稍后再试',
+    };
+  }
+  return { code: `http-${status}`, authFailure: false, quotaFailure: false, hint: '' };
+};
 
 /** The request body for this attempt, from the compat record. */
 const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens = MAX_TOKENS }, compat) => {
+  const defaultMaxField = prefersMaxCompletionTokens(model) ? 'max_completion_tokens' : 'max_tokens';
   const body = {
     model,
     messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
@@ -287,29 +424,196 @@ const bodyFor = ({ model, temperature, thinkingFields, system, user, maxTokens =
     response_format: { type: 'json_object' },
     ...thinkingFields,
   };
-  body[compat.maxTokensField ?? 'max_tokens'] = maxTokens;
+  body[compat.maxTokensField ?? defaultMaxField] = maxTokens;
   if (compat.reasoningEffort && 'reasoning_effort' in body) body.reasoning_effort = compat.reasoningEffort;
   for (const field of compat.drop ?? []) delete body[field];
   return body;
 };
 
-/* Reads a 400/422 body for the field it complains about and returns the next
- * compat record, or null when there is nothing left to try. */
-const nextCompat = (compat, body, errorText) => {
+/* Reads a 400/422 body ONLY when it complains about an unsupported optional field.
+ * Never retries invalid-key, quota, or model-not-found 400 responses! */
+const nextCompat = (compat, body, errorText, model) => {
+  if (isAuthErrorBody(errorText) || isHardQuotaError(errorText) || isModelErrorBody(errorText)) {
+    return null;
+  }
   const text = errorText.toLowerCase();
-  if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
+  const defaultMaxField = prefersMaxCompletionTokens(model) ? 'max_completion_tokens' : 'max_tokens';
+  const currentMaxField = compat.maxTokensField ?? defaultMaxField;
+  if (currentMaxField === 'max_tokens' && (text.includes('max_tokens') || text.includes('max_completion_tokens'))) {
     return { ...compat, maxTokensField: 'max_completion_tokens' };
   }
-  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort')) {
+  if (currentMaxField === 'max_completion_tokens' && text.includes('max_completion_tokens') && !compat.triedMaxSwap) {
+    return { ...compat, maxTokensField: 'max_tokens', triedMaxSwap: true };
+  }
+  if (body.reasoning_effort === 'none' && text.includes('reasoning_effort') && /value|enum|allowed|invalid|none/i.test(text) && !/unrecognized|unknown|extra_forbidden|not\s+supported/i.test(text)) {
     return { ...compat, reasoningEffort: 'low' };
   }
+  if ('response_format' in body && (text.includes('response_format') || text.includes('json_object'))) {
+    return { ...compat, drop: [...new Set([...(compat.drop ?? []), 'response_format'])] };
+  }
   const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
-  const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
-  if (!field) return null;
-  return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
+  if (named) {
+    return { ...compat, drop: [...new Set([...(compat.drop ?? []), named])] };
+  }
+  const genericUnknownParam = /unknown\s+field|unrecognized\s+request\s+argument|extra_forbidden|additional\s+properties|unsupported\s+parameter|unexpected\s+field/i.test(text);
+  if (genericUnknownParam) {
+    const fallbackField = OPTIONAL_FIELDS.find((name) => name in body);
+    if (fallbackField) return { ...compat, drop: [...new Set([...(compat.drop ?? []), fallbackField])] };
+  }
+  return null;
 };
 
-const isHardQuota429 = (errorText) => /insufficient_quota|余额不足|欠费|billing/i.test(errorText);
+/* Races a single network call against a hard JS timer AND an AbortSignal, plus `redirect: 'manual'` cross-origin firewall. */
+const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey }) => {
+  if (signal?.aborted) throw createAbortError();
+  const originParsed = new URL(url);
+  let currentUrl = url;
+
+  for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop += 1) {
+    if (signal?.aborted) throw createAbortError();
+    const callFetch = async () => {
+      const reqInit = { ...init, timeoutMs, redirect: 'manual' };
+      try {
+        return await fetch(currentUrl, reqInit);
+      } catch (err) {
+        if (/invalid-arguments[\s\S]*redirect/i.test(String(err?.message ?? err))) {
+          const { redirect: _omitted, ...fallbackInit } = reqInit;
+          return fetch(currentUrl, fallbackInit);
+        }
+        throw err;
+      }
+    };
+
+    const response = await new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(createAbortError());
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.('abort', onAbort);
+        reject(createLlmError(`接口请求超时（超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未响应）`, {
+          code: 'timeout',
+          retryable: true,
+        }));
+      }, timeoutMs);
+      timer?.unref?.();
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+
+      callFetch().then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener?.('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener?.('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+
+    // Secondary defense: if an underlying fetch implementation followed a redirect silently, verify final `response.url` origin.
+    if (response?.url) {
+      let finalParsed = null;
+      try {
+        finalParsed = new URL(response.url, currentUrl);
+      } catch {
+        finalParsed = null;
+      }
+      if (finalParsed && finalParsed.origin !== originParsed.origin) {
+        throw createLlmError(
+          `接口触发跨源重定向（${originParsed.origin} → ${finalParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+          { code: 'cross-origin-redirect', status: response.status || 302, retryable: false },
+        );
+      }
+    }
+
+    const isRedirectStatus = response?.type === 'opaqueredirect' || (response?.status >= 300 && response?.status < 400);
+    if (!isRedirectStatus) return response;
+
+    const location = readHeader(response?.headers, 'location');
+    if (!location) {
+      throw createLlmError(
+        `接口返回重定向状态（${response?.status || 302}）但未提供安全目标地址，为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+        { code: 'redirect-blocked', status: response?.status || 302, retryable: false },
+      );
+    }
+    let nextParsed;
+    try {
+      nextParsed = new URL(location, currentUrl);
+    } catch {
+      throw createLlmError(
+        `接口重定向目标地址无效（${redactSecret(location, apiKey).slice(0, 80)}），请在设置中直接填写最终接口地址`,
+        { code: 'redirect-blocked', status: response.status, retryable: false },
+      );
+    }
+    if (nextParsed.origin !== originParsed.origin || nextParsed.username || nextParsed.password) {
+      throw createLlmError(
+        `接口触发跨源重定向（${originParsed.origin} → ${nextParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
+        { code: 'cross-origin-redirect', status: response.status, retryable: false },
+      );
+    }
+    const method = String(init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && (response.status === 301 || response.status === 302 || response.status === 303)) {
+      throw createLlmError(
+        `接口地址返回 ${response.status} 重定向（目标路径 ${nextParsed.pathname}），POST 请求会被降级：请在设置中将接口地址更新为最终地址`,
+        { code: 'redirect-post-downgrade', status: response.status, retryable: false },
+      );
+    }
+    if (hop >= MAX_SAME_ORIGIN_REDIRECTS) {
+      throw createLlmError('接口同源重定向次数过多，请检查接口地址配置', { code: 'redirect-loop', status: response.status, retryable: false });
+    }
+    currentUrl = nextParsed.toString();
+  }
+  throw createLlmError('接口重定向异常，请直接填写最终接口地址', { code: 'redirect-loop', retryable: false });
+};
+
+const resolveValidatedEndpoint = (baseUrl, endpoint) => {
+  const parsed = parseEndpointBase(baseUrl);
+  if (!parsed.ok) {
+    throw createLlmError(parsed.error, { code: parsed.code, retryable: false });
+  }
+  const url = endpointUrl(baseUrl, endpoint);
+  if (!url) {
+    throw createLlmError('还没有选择服务商或填写接口地址', { code: 'no-endpoint', retryable: false });
+  }
+  return { url, parsed };
+};
+
+const parseResponseJson = (response, apiKey) => {
+  try {
+    const data = response.json();
+    if (!data || typeof data !== 'object') throw new Error('non-object json');
+    return data;
+  } catch {
+    let rawPreview = '';
+    try {
+      rawPreview = redactSecret(response.text?.() ?? '', apiKey).trim();
+    } catch {
+      rawPreview = '';
+    }
+    if (/^<!doctype\s+html|^<html/i.test(rawPreview)) {
+      throw createLlmError('接口返回的是网页（HTML）而非 JSON：可能误填了聊天网页地址，请填写 API 接口地址（通常以 /v1 结尾）', {
+        code: 'non-json-html',
+        retryable: false,
+      });
+    }
+    throw createLlmError('接口返回的不是合法 JSON（接口地址可能填错了）', {
+      code: 'non-json-response',
+      retryable: false,
+    });
+  }
+};
 
 /**
  * @returns {Promise<{ json, usage, ms, thought: boolean, directJson: boolean, salvaged: boolean, compat }>}
@@ -318,6 +622,7 @@ export const chatJson = async ({
   fetch,
   baseUrl,
   apiKey,
+  omitAuth = false,
   model,
   temperature,
   thinkingFields = {},
@@ -326,53 +631,99 @@ export const chatJson = async ({
   maxTokens,
   compat: start = {},
   retryDelayMs = 350,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal = null,
 }) => {
-  const url = endpointUrl(baseUrl, 'chat/completions');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  if (!model) throw new Error('还没有填写模型名');
+  const { url, parsed: endpointInfo } = resolveValidatedEndpoint(baseUrl, 'chat/completions');
+  const trimmedModel = String(model ?? '').trim();
+  if (!trimmedModel) throw createLlmError('还没有填写模型名', { code: 'no-model', retryable: false });
+
   let compat = { drop: [], ...start };
+  let effectiveMaxTokens = maxTokens ?? MAX_TOKENS;
+  let bumpedReasoningBudget = false;
   let transientRetries = 0;
   const started = performance.now();
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS + MAX_TRANSIENT_RETRIES; attempt += 1) {
-    const body = bodyFor({ model, temperature, thinkingFields, system, user, maxTokens }, compat);
+  for (let attempt = 0; attempt < MAX_COMPAT_STEPS + MAX_TRANSIENT_RETRIES + 2; attempt += 1) {
+    if (signal?.aborted) throw createAbortError();
+    const body = bodyFor({ model: trimmedModel, temperature, thinkingFields, system, user, maxTokens: effectiveMaxTokens }, compat);
     let response;
     try {
-      response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
+      response = await executeGuardedFetch({
+        fetch,
+        url,
+        init: { method: 'POST', headers: headersFor(apiKey, omitAuth), body: JSON.stringify(body) },
+        timeoutMs,
+        signal,
+        apiKey,
+      });
     } catch (error) {
+      if (isAbortError(error)) throw error;
+      if (error?.name === 'LlmError' && !error.retryable) throw error;
       if (transientRetries < MAX_TRANSIENT_RETRIES) {
         transientRetries += 1;
-        await sleep(retryDelayMs * transientRetries);
+        await abortableSleep(retryDelayMs * (2 ** (transientRetries - 1)), signal);
         continue;
       }
-      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
+      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://，若服务使用 http:// 请显式写出）' : '';
+      const cleanMsg = redactSecret(error?.message ?? error, apiKey);
+      if (error?.code === 'timeout') {
+        throw createLlmError(`${cleanMsg}：服务商或中转站响应过慢，请稍后再试`, { code: 'timeout', retryable: false });
+      }
+      throw createLlmError(`无法连接接口（${endpointInfo.origin}）：${cleanMsg}${schemeHint}`, {
+        code: 'network-unreachable',
+        retryable: false,
+      });
     }
 
     if (response.ok) {
-      let data;
-      try {
-        data = response.json();
-      } catch {
-        throw new Error('接口返回的不是 JSON（地址可能填错了）');
-      }
+      const data = parseResponseJson(response, apiKey);
       const choice = data?.choices?.[0];
       const text = contentOf(choice?.message);
       const usage = usageOf(data?.usage);
       const isTruncated = choice?.finish_reason === 'length';
-      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0 || /<think>/i.test(text));
-      if (!text) {
-        throw new Error(isTruncated
-          ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
-          : '接口返回了空内容');
+      const thought = Boolean(
+        choice?.message?.reasoning_content
+        || choice?.message?.reasoning
+        || usage.reasoning > 0
+        || /<\/?(?:think|thought)>/i.test(text),
+      );
+
+      const strippedCheck = stripReasoningAndFences(text).text;
+      if (!text || !strippedCheck) {
+        if (isTruncated && thought && !bumpedReasoningBudget && effectiveMaxTokens < 3600) {
+          bumpedReasoningBudget = true;
+          effectiveMaxTokens = Math.min(4096, Math.max(2800, effectiveMaxTokens * 2));
+          continue;
+        }
+        throw createLlmError(
+          isTruncated || thought
+            ? '回答被长度上限截断：该模型在思考阶段耗尽了输出长度，请在设置中切换关闭“思考”的方式或更换非推理模型'
+            : '接口返回了空内容',
+          { code: isTruncated ? 'truncated' : 'empty-response', retryable: false },
+        );
       }
+
       let parsed;
       try {
         parsed = inspectExtractJson(text, { allowPartial: isTruncated });
       } catch {
         if (isTruncated) {
-          throw new Error(`回答被长度上限截断（${usage.output || '?'} token）：请在设置里确认已关闭“思考”，或换个模型`);
+          if (thought && !bumpedReasoningBudget && effectiveMaxTokens < 3600) {
+            bumpedReasoningBudget = true;
+            effectiveMaxTokens = Math.min(4096, Math.max(2800, effectiveMaxTokens * 2));
+            continue;
+          }
+          throw createLlmError(
+            `回答被长度上限截断（${usage.output || '?'} token）：请在设置中确认已关闭“思考”，或更换非推理模型`,
+            { code: 'truncated', retryable: false },
+          );
         }
-        throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
+        const safePreview = redactSecret(strippedCheck.slice(0, 120), apiKey);
+        throw createLlmError(`模型没有按要求返回合法 JSON：${safePreview}`, {
+          code: 'invalid-model-json',
+          retryable: false,
+        });
       }
       return {
         json: parsed.json,
@@ -387,41 +738,85 @@ export const chatJson = async ({
 
     const errorText = (() => {
       try {
-        return redact(response.text(), apiKey);
+        return redactSecret(response.text?.() ?? '', apiKey);
       } catch {
         return '';
       }
     })();
 
-    const isTransientHttp = (response.status === 429 && !isHardQuota429(errorText))
-      || (response.status >= 500 && response.status <= 599);
-    if (isTransientHttp && transientRetries < MAX_TRANSIENT_RETRIES) {
+    const isTransientServer = response.status === 408 || (response.status >= 500 && response.status <= 504);
+    const isTransient429 = response.status === 429 && !isHardQuotaError(errorText);
+    if ((isTransientServer || isTransient429) && transientRetries < MAX_TRANSIENT_RETRIES) {
+      const retryAfterMs = isTransient429 ? parseRetryAfterMs(response.headers) : null;
+      if (retryAfterMs !== null && retryAfterMs > MAX_RETRY_AFTER_MS) {
+        throw createLlmError(
+          `接口返回 429（触发限流，服务商要求等待 ${Math.ceil(retryAfterMs / 1000)} 秒后再试）：${errorText.slice(0, 180) || '请求过于频繁'}`,
+          { code: 'rate-limited', status: 429, retryable: false },
+        );
+      }
       transientRetries += 1;
-      await sleep(retryDelayMs * transientRetries * (response.status === 429 ? 1.5 : 1));
+      const fallbackDelay = Math.round(retryDelayMs * (2 ** (transientRetries - 1)) * (isTransient429 ? 1.5 : 1));
+      const waitMs = retryAfterMs !== null ? Math.max(retryDelayMs, retryAfterMs) : fallbackDelay;
+      await abortableSleep(waitMs, signal);
       continue;
     }
 
-    const retryable = response.status === 400 || response.status === 422;
-    const next = retryable ? nextCompat(compat, body, errorText) : null;
+    const canTryCompat = response.status === 400 || response.status === 422;
+    const next = canTryCompat ? nextCompat(compat, body, errorText, trimmedModel) : null;
     if (!next) {
-      const hint = explainStatus(response.status);
-      throw new Error(`接口返回 ${response.status}${hint ? `（${hint}）` : ''}：${errorText.slice(0, 240) || response.statusText}`);
+      const diag = diagnoseHttpFailure(response.status, errorText, trimmedModel);
+      const detail = errorText.slice(0, 220) || redactSecret(response.statusText ?? '', apiKey);
+      throw createLlmError(
+        `接口返回 ${response.status}${diag.hint ? `（${diag.hint}）` : ''}${detail ? `：${detail}` : ''}`,
+        {
+          code: diag.code,
+          status: response.status,
+          retryable: false,
+          authFailure: diag.authFailure,
+          quotaFailure: diag.quotaFailure,
+        },
+      );
     }
     compat = next;
   }
-  throw new Error('接口一直拒绝请求，换个模型试试');
+  throw createLlmError('接口连续拒绝请求参数，请更换兼容 OpenAI 协议的模型再试', { code: 'compat-exhausted', retryable: false });
 };
 
 /** GET /models, as most OpenAI-compatible servers offer it. */
-export const listModels = async ({ fetch, baseUrl, apiKey }) => {
-  const url = endpointUrl(baseUrl, 'models');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
-  if (!response.ok) {
-    const hint = explainStatus(response.status);
-    throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
+export const listModels = async ({ fetch, baseUrl, apiKey, omitAuth = false, timeoutMs = LIST_MODELS_TIMEOUT_MS, signal = null }) => {
+  const { url, parsed: endpointInfo } = resolveValidatedEndpoint(baseUrl, 'models');
+  let response;
+  try {
+    response = await executeGuardedFetch({
+      fetch,
+      url,
+      init: { method: 'GET', headers: headersFor(apiKey, omitAuth) },
+      timeoutMs,
+      signal,
+      apiKey,
+    });
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (error?.name === 'LlmError') throw error;
+    throw createLlmError(`无法连接接口（${endpointInfo.origin}）：${redactSecret(error?.message ?? error, apiKey)}`, {
+      code: 'network-unreachable',
+      retryable: false,
+    });
   }
-  const data = response.json();
+  if (!response.ok) {
+    let errorText = '';
+    try {
+      errorText = redactSecret(response.text?.() ?? '', apiKey);
+    } catch {
+      errorText = '';
+    }
+    const diag = diagnoseHttpFailure(response.status, errorText);
+    throw createLlmError(
+      `获取模型列表失败 ${response.status}${diag.hint ? `（${diag.hint}）` : ''}`,
+      { code: diag.code, status: response.status, retryable: false, authFailure: diag.authFailure, quotaFailure: diag.quotaFailure },
+    );
+  }
+  const data = parseResponseJson(response, apiKey);
   const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
   return list.map((item) => (typeof item === 'string' ? item : item?.id ?? item?.name)).filter(Boolean).sort();
 };
@@ -429,17 +824,54 @@ export const listModels = async ({ fetch, baseUrl, apiKey }) => {
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
 /** "测试连接": the model list (when offered), one tiny JSON call, and structured diagnostics. */
-export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
+export const testConnection = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  omitAuth = false,
+  model,
+  thinkingFields,
+  compat,
+  timeoutMs,
+  signal = null,
+}) => {
   const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null, diagnostics: null };
   try {
-    report.models = await listModels({ fetch, baseUrl, apiKey });
-    report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
+    report.models = await listModels({
+      fetch,
+      baseUrl,
+      apiKey,
+      omitAuth,
+      timeoutMs: timeoutMs ? Math.min(timeoutMs, LIST_MODELS_TIMEOUT_MS) : LIST_MODELS_TIMEOUT_MS,
+      signal,
+    });
+    report.modelListed = report.models.length === 0 || !model ? null : report.models.includes(model);
   } catch (error) {
-    report.modelsError = String(error?.message ?? error);
+    if (isAbortError(error)) throw error;
+    report.modelsError = redactSecret(error?.message ?? error, apiKey);
+    // Do not send a second request with an invalid key or cross-origin redirect if /models already caught it!
+    if (error?.authFailure || error?.quotaFailure || error?.code === 'cross-origin-redirect') {
+      if (model) report.chatError = report.modelsError;
+      return report;
+    }
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', maxTokens: 120, compat });
+      report.chat = await chatJson({
+        fetch,
+        baseUrl,
+        apiKey,
+        omitAuth,
+        model,
+        temperature: 0.2,
+        thinkingFields,
+        system: PING_SYSTEM,
+        user: '测试',
+        maxTokens: 160,
+        compat,
+        timeoutMs,
+        signal,
+      });
       report.diagnostics = {
         latencyMs: report.chat.ms,
         thought: report.chat.thought,
@@ -448,7 +880,8 @@ export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFi
         jsonHint: report.chat.directJson ? 'JSON 一次直通' : '含包裹文本，已由平衡栈清洗提取',
       };
     } catch (error) {
-      report.chatError = String(error?.message ?? error);
+      if (isAbortError(error)) throw error;
+      report.chatError = redactSecret(error?.message ?? error, apiKey);
     }
   }
   return report;
