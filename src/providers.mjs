@@ -71,16 +71,43 @@ const cleanRawUrlInput = (raw) => String(raw ?? '')
   .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
   .trim();
 
-const isLoopbackHostname = (hostname) => {
-  const host = String(hostname ?? '').toLowerCase().replace(/\.$/, '');
+export const INSECURE_HTTP_ERROR = '远程接口必须使用 https:// 加密连接；仅本机回环地址（localhost、127.0.0.1、[::1]）允许使用 http://';
+
+export const isLoopbackHostname = (hostname) => {
+  const host = String(hostname ?? '').trim().toLowerCase();
   if (!host) return false;
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host === '[::1]' || host === '::1' || host === '0.0.0.0') return true;
+  if (host === 'localhost') return true;
+  if (/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/.test(host)) return true;
+  if (host === '[::1]' || host === '::1') return true;
   if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
   return false;
 };
 
-const looksLikeBareLocalHost = (raw) => /^(?:localhost|[a-z0-9-]+\.localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(raw);
+/** Verifies a URL string uses `https:` or standard un-obfuscated loopback `http:` without embedded credentials. */
+export const isSecureTransportUrl = (rawUrl) => {
+  const str = String(rawUrl ?? '').trim();
+  if (!str || /\s/.test(str) || str.includes('\\')) return false;
+  let parsed;
+  try {
+    parsed = new URL(str);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password || !parsed.hostname) return false;
+  const authorityPart = (str.split('://')[1] ?? '').split(/[/?#]/)[0];
+  if (authorityPart.includes('@')) return false;
+  if (parsed.protocol === 'http:') {
+    const rawHost = authorityPart.startsWith('[')
+      ? authorityPart.slice(0, authorityPart.indexOf(']') + 1)
+      : authorityPart.replace(/:\d+$/, '');
+    if (/^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawHost)) return false;
+    if (!isLoopbackHostname(parsed.hostname)) return false;
+  }
+  return true;
+};
+
+const looksLikeBareLocalHost = (raw) => /^(?:localhost|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw);
 
 /**
  * Parses and normalizes a raw base URL string into canonical `{ origin, basePath, canonicalUrl, isLocal }`,
@@ -144,6 +171,12 @@ export const parseEndpointBase = (rawBase) => {
   if (!parsed.hostname) {
     return { ok: false, code: 'invalid-url', error: '接口地址缺少有效域名或主机名' };
   }
+  const rawAuthorityHost = (candidate.split('://')[1] ?? '').split(/[/?#]/)[0].replace(/:\d+$/, '');
+  const nonStandardIpv4Loopback = /^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawAuthorityHost);
+  const isLocal = !nonStandardIpv4Loopback && isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol === 'http:' && !isLocal) {
+    return { ok: false, code: 'insecure-http', error: INSECURE_HTTP_ERROR };
+  }
   if (parsed.search && /(?:^|[?&])(?:x[_-]?api[_-]?key|api[_-]?key|key|token|secret|access[_-]?token|auth)=/i.test(parsed.search)) {
     return { ok: false, code: 'secret-in-url', error: '请勿将密钥直接拼在接口地址 URL 参数中，请填入下方“API 密钥”加密框' };
   }
@@ -156,7 +189,6 @@ export const parseEndpointBase = (rawBase) => {
 
   const origin = parsed.origin;
   const canonicalUrl = `${origin}${basePath}`;
-  const isLocal = isLoopbackHostname(parsed.hostname);
   const querySuffix = `${parsed.search || ''}`;
 
   return {
@@ -180,8 +212,11 @@ export const resolveEndpointTarget = ({ provider = 'custom', baseUrl = '' } = {}
   const effectiveRaw = customUrl || preset?.url || '';
   const parsed = parseEndpointBase(effectiveRaw);
   if (!parsed.ok) return parsed;
-  const presetNoAuth = Boolean(!customUrl && preset?.local);
-  const isLocal = Boolean(parsed.isLocal || presetNoAuth);
+  if (parsed.protocol === 'http:' && !parsed.isLocal) {
+    return { ok: false, code: 'insecure-http', error: INSECURE_HTTP_ERROR };
+  }
+  const presetNoAuth = Boolean(!customUrl && preset?.local && parsed.isLocal);
+  const isLocal = Boolean(parsed.isLocal);
   const presetTitle = !customUrl && preset && provider !== 'custom' ? preset.label.replace(/（.*?）/g, '').trim() : '';
   const label = presetTitle ? `${presetTitle} (${parsed.origin})` : parsed.canonicalUrl;
   return {

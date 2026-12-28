@@ -30,7 +30,7 @@ export const STATUS_TEXT = {
   cached: 'AI 导演（记忆）',
   error: 'AI 出错，用本地导演',
   'no-key': '没填密钥，用本地导演',
-  'key-unconfirmed': '接口已变更，待确认密钥，暂用本地导演',
+  'key-unconfirmed': '密钥待确认绑定，暂用本地导演',
   'circuit-open': 'AI 鉴权暂停，暂用本地导演',
   off: '本地导演',
 };
@@ -171,7 +171,7 @@ export const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, t
     resolveTarget: resolveEndpointTarget,
     isMainContext,
   });
-  if (isMainContext()) keyGate.boot(getConfig()).catch(() => {});
+  if (isMainContext()) keyGate.boot().catch(() => {});
 
   const loadCompat = async () => {
     compat ??= (await store.get('compat')) ?? {};
@@ -482,7 +482,7 @@ export const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, t
       const targetId = session.target?.targetId ?? '';
       if (targetId && lastLoggedUnconfirmedTarget !== targetId) {
         lastLoggedUnconfirmedTarget = targetId;
-        log.info('接口来源已变更，等待用户确认密钥绑定，暂用本地导演', { target: session.target?.label });
+        log.info('密钥尚未绑定至当前接口来源，等待用户确认或重输密钥，暂用本地导演', { target: session.target?.label });
       }
       setStatus(entry, 'key-unconfirmed', session.message);
       return;
@@ -907,7 +907,9 @@ export const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, t
       }
       lastSetupSig = nextSig;
 
-      const decision = await keyGate.authorize(config);
+      const decision = reason === 'secret'
+        ? await keyGate.bindSavedSecret(config)
+        : await keyGate.authorize(config, { clearSessionAwaiting: reason === 'untrusted-settings' });
       if (disposed || myEpoch !== setupEpoch) return decision;
 
       if (!config.ai) {
@@ -989,14 +991,14 @@ export const wireAiControlPlane = ({ folium, section, getConfig, director, comma
     const wasConfirmTrue = prevSnapshot.confirmKeyOrigin === true;
     const isConfirmTrue = rawValues.confirmKeyOrigin === true;
     const allKeys = new Set([...Object.keys(prevSnapshot), ...Object.keys(rawValues)]);
-    let otherFieldChanged = false;
+    let changedOtherCount = 0;
     for (const k of allKeys) {
       if (k === 'confirmKeyOrigin') continue;
       if (rawValues[k] !== prevSnapshot[k]) {
-        otherFieldChanged = true;
-        break;
+        changedOtherCount += 1;
       }
     }
+    const otherFieldChanged = changedOtherCount > 0;
 
     if (isConfirmTrue) {
       resettingConfirmToggle = true;
@@ -1012,7 +1014,7 @@ export const wireAiControlPlane = ({ folium, section, getConfig, director, comma
 
       // Reject batch config imports, startup residual toggles, or sequential per-key writes within 150ms of a target change.
       if (!validHumanConfirm) {
-        director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+        director.onSetupChanged({ reason: 'untrusted-settings' }).then((decision) => {
           if (decision?.code === 'key-unconfirmed') {
             folium.ui?.toast?.('检测到接口来源或多项配置连续变更，已忽略自动确认；请核对接口地址后再次点击“确认将当前密钥用于新接口”', { type: 'info', durationMs: 5200 });
           }
@@ -1026,7 +1028,8 @@ export const wireAiControlPlane = ({ folium, section, getConfig, director, comma
     }
 
     prevValues = { ...rawValues, confirmKeyOrigin: false };
-    director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+    const changeReason = changedOtherCount > 1 ? 'untrusted-settings' : 'settings';
+    director.onSetupChanged({ reason: changeReason }).then((decision) => {
       if (targetChanged && cfg.ai && decision?.code === 'key-unconfirmed') {
         folium.ui?.toast?.(decision.message, { type: 'info', durationMs: 5200 });
       }

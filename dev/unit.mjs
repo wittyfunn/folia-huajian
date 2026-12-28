@@ -595,6 +595,7 @@ check('director: describe and reanalyze work from settings page before stage mou
   };
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: () => ({ ai: true, prefetch: false, provider: 'commandcode', baseUrl: '', model: 'deepseek/deepseek-v4.1-flash-fast', thinking: 'auto', temperature: 0.3 }) });
+  await director.confirmKeyOrigin();
   const desc = await director.describe();
   assert.ok(desc.includes('雨夜思念') && desc.includes('星月'), desc);
   const msg = await director.reanalyze();
@@ -606,7 +607,7 @@ check('folium 2.2 & folia 0.8.4: manifest upgraded to folium 2 without <0.8.0 ex
   const fs = await import('node:fs');
   const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
   assert.equal(manifest.folium, 2);
-  assert.equal(manifest.version, '2.0.1');
+  assert.equal(manifest.version, '2.0.2');
   assert.deepEqual(manifest.permissions, ['filesystem.data', 'net.fetch']);
   assert.ok(!manifest.folia.includes('<0.8.0') && manifest.folia.includes('0.8.0'), manifest.folia);
   assert.deepEqual(manifest.secrets, ['apiKey']);
@@ -3185,6 +3186,7 @@ check('curationLock 3-stage anti-bounce & audio-before-AI race fix: 0 primarySce
   };
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: () => ({ ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 }) });
+  await director.confirmKeyOrigin();
   const handle = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: SONGS.ballad.duration, live: true });
   await new Promise((r) => setTimeout(r, 90));
   assert.ok(capturedUserPrompt.includes('72 BPM') && capturedUserPrompt.includes('A 小调'), `First AI prompt missed stored audio BPM/key: ${capturedUserPrompt}`);
@@ -3623,7 +3625,8 @@ check('v2.0.1 security #476 (1/5): switching Provider A -> Provider B blocks old
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
 
-  // Step 1: Provider A (`deepseek`) works and stores ONLY salted HMAC key binding (zero plaintext, zero bare SHA-256).
+  // Step 1: Explicitly confirm Provider A (`deepseek`) and verify ONLY salted HMAC key binding is stored (zero plaintext, zero bare SHA-256).
+  await director.confirmKeyOrigin();
   const h1 = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
   await new Promise((r) => setTimeout(r, 45));
   assert.equal(h1.entry.status, 'ai');
@@ -3688,9 +3691,10 @@ check('v2.0.1 security #476 (2/5): custom baseUrl canonicalization & URL/port/sc
   assert.equal(tBare.targetId, tBase.targetId);
   assert.equal(tFull.targetId, tBase.targetId);
 
-  // Distinct port, scheme downgrade, or path prefix MUST produce distinct targetIds.
+  // Distinct port or path prefix MUST produce distinct targetIds; non-loopback `http://` downgrade is rejected outright!
   assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com:8443/v1' }).targetId, tBase.targetId);
-  assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://api-a.example.com/v1' }).targetId, tBase.targetId);
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://api-a.example.com/v1' }).ok, false);
+  assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://api-a.example.com/v1' }).code, 'insecure-http');
   assert.notEqual(resolveEndpointTarget({ provider: 'custom', baseUrl: 'https://api-a.example.com/v2' }).targetId, tBase.targetId);
 
   // Hostile URL inputs (userinfo spoofing, query api_key, bad protocol, spaces) must be rejected cleanly.
@@ -3727,6 +3731,7 @@ check('v2.0.1 security #476 (2/5): custom baseUrl canonicalization & URL/port/sc
   };
 
   const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
+  await director.confirmKeyOrigin();
 
   // Equivalent canonical URL change (`:443` + uppercase + trailing slash) stays bound and works:
   cfg = { ...cfg, baseUrl: 'https://API-A.EXAMPLE.COM:443/v1/' };
@@ -3734,16 +3739,21 @@ check('v2.0.1 security #476 (2/5): custom baseUrl canonicalization & URL/port/sc
   assert.equal(okTest.blocked, false);
   assert.ok(requests.length >= 1 && requests.every((r) => r.url.startsWith('https://api-a.example.com/v1/')));
 
-  // Mutating custom URL to `https://api-b.example.com/v1` (and `:8443`, `http://` downgrade) blocks ALL paths:
-  for (const mutatedUrl of ['https://api-b.example.com/v1', 'https://api-a.example.com:8443/v1', 'http://api-a.example.com/v1']) {
+  // Mutating custom URL to `https://api-b.example.com/v1`, `:8443`, or `http://` downgrade blocks ALL paths:
+  for (const [mutatedUrl, expectedStatus, expectedCode] of [
+    ['https://api-b.example.com/v1', 'key-unconfirmed', 'key-unconfirmed'],
+    ['https://api-a.example.com:8443/v1', 'key-unconfirmed', 'key-unconfirmed'],
+    ['http://api-a.example.com/v1', 'error', 'insecure-http'],
+  ]) {
     requests.length = 0;
     cfg = { ...cfg, baseUrl: mutatedUrl };
     await director.onSetupChanged({ reason: 'settings' });
     const h = director.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 180, live: true });
     await new Promise((r) => setTimeout(r, 50));
-    assert.equal(h.entry.status, 'key-unconfirmed', `failed to block mutated URL ${mutatedUrl}`);
+    assert.equal(h.entry.status, expectedStatus, `failed to block mutated URL ${mutatedUrl}`);
     const rep = await director.testConnection();
     assert.equal(rep.blocked, true);
+    assert.equal(rep.code, expectedCode);
     assert.equal(requests.length, 0, `leaked request to ${mutatedUrl}`);
     h.detach();
   }
@@ -3788,6 +3798,7 @@ check('v2.0.1 security #476 (3/5): switching to local passwordless services omit
   const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 15 });
 
   // Bind KEY_A to Provider A (`deepseek`) first.
+  await director.confirmKeyOrigin();
   const initRep = await director.testConnection();
   assert.equal(initRep.blocked, false);
   assert.ok(requests.some((r) => r.headers.Authorization === `Bearer ${KEY_A}`));
@@ -3874,7 +3885,13 @@ check('v2.0.1 security #476 (4/5): legacy v2.0.0 migration, new-key auto-bind, e
   };
 
   const legacyDir = createDirector({ folium: legacyFolium, store: createStore(legacyFolium.storage, legacyFolium.log), getConfig: () => legacyCfg, retryDelayMs: 5 });
-  // Existing provider (`dashscope`) works seamlessly:
+  // Without an existing `keyBinding`, startup marks the pre-existing key as `key-unconfirmed` (zero silent auto-bind):
+  const unconfirmedBoot = await legacyDir.testConnection();
+  assert.equal(unconfirmedBoot.blocked, true);
+  assert.equal(unconfirmedBoot.code, 'key-unconfirmed');
+  assert.equal(legacyReqs.length, 0);
+  // After explicit user confirmation, `dashscope` works seamlessly:
+  await legacyDir.confirmKeyOrigin();
   const okLegacy = await legacyDir.testConnection();
   assert.equal(okLegacy.blocked, false);
   assert.ok(legacyReqs.length >= 1 && legacyReqs.every((r) => r.url.includes('dashscope.aliyuncs.com')));
@@ -3993,6 +4010,7 @@ check('v2.0.1 security #476 (4/5): legacy v2.0.0 migration, new-key auto-bind, e
     command: (id, _zh, _en, run) => { registeredCommands[id] = { id, run }; },
   });
   await new Promise((r) => setTimeout(r, 25));
+  await registeredCommands['confirm-key'].run();
 
   // Switch to `openai` without changing key -> blocked:
   registeredSection.settings.set({ provider: 'openai' });
@@ -4257,6 +4275,7 @@ check('v2.0.1 security & reliability (5/5): cross-origin 302 firewall, in-flight
 
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({ folium, store, getConfig: () => cfg, retryDelayMs: 5 });
+  await director.confirmKeyOrigin();
 
   // Start Song 1 on slow-a (85ms), then after 15ms switch to fast-b with new key B (10ms):
   const hRace = director.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 180, live: true });
@@ -4312,10 +4331,10 @@ check('v2.0.1 release bundle purity & single choke-point static security audit',
   const bundle = fs.readFileSync(new URL('../huajian/client.mjs', import.meta.url), 'utf8');
   const manifest = JSON.parse(fs.readFileSync(new URL('../huajian/mod.json', import.meta.url), 'utf8'));
 
-  assert.equal(manifest.version, '2.0.1');
+  assert.equal(manifest.version, '2.0.2');
   assert.deepEqual(manifest.permissions, ['filesystem.data', 'net.fetch']);
   assert.deepEqual(manifest.secrets, ['apiKey']);
-  assert.ok(bundle.startsWith('// 花笺 2.0.1 — built from src/ by dev/build.mjs'), 'bundle header version mismatch');
+  assert.ok(bundle.startsWith('// 花笺 2.0.2 — built from src/ by dev/build.mjs'), 'bundle header version mismatch');
 
   // Release purity: 0 evaluation set leakage, 0 developer paths, 0 console.* calls.
   assert.equal(/EVAL_SET|evalDirs|evalLast/.test(bundle), false, 'release bundle leaked dev evaluator symbols');
@@ -4371,6 +4390,7 @@ check('v2.0.1 blind-review regressions (P0-1 & P1-1): export context never erase
   // 1. Main window binds KEY_PROD to `deepseek`, then switches to unconfirmed `openai`:
   const mainFolium1 = makeFolium('main');
   const mainDir1 = createDirector({ folium: mainFolium1, store: createStore(sharedStorage, mainFolium1.log), getConfig: () => cfg, retryDelayMs: 5 });
+  await mainDir1.confirmKeyOrigin();
   const initialOk = await mainDir1.testConnection();
   assert.equal(initialOk.blocked, false);
   const savedBindingSnapshot = JSON.stringify(sharedMem.get('keyBinding'));
@@ -4480,6 +4500,7 @@ check('v2.0.1 blind-review regressions (P1-2, P2-1 & P2-2): startup residual con
 
   const fSeed = mkFolium();
   const seedDir = createDirector({ folium: fSeed, store: createStore(fSeed.storage, fSeed.log), getConfig: () => seedVals });
+  await seedDir.confirmKeyOrigin();
   await seedDir.testConnection();
   assert.ok(reqs.length >= 1);
   seedDir.dispose();
@@ -4614,6 +4635,663 @@ check('v2.0.1 blind-review regressions (P1-2, P2-1 & P2-2): startup residual con
   assert.equal(parseEndpointBase('https:\\\\api.example.com\\v1').code, 'backslash-in-url');
   assert.equal(parseEndpointBase('https://api.example.com/v1?x_api_key=abc').code, 'secret-in-url');
   assert.equal(parseEndpointBase('https://api.example.com/v1?x-api-key=abc').code, 'secret-in-url');
+});
+
+check('v2.0.2 security #476 round-2 (1/4): dual-layer non-loopback HTTP rejection across parser, gate, llm & wire firewall (0 outbound requests)', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { endpointUrl, isLocalUrl, isLoopbackHostname, parseEndpointBase, resolveEndpointTarget } = await import('../src/providers.mjs');
+  const { createGatedFetch } = await import('../src/security.mjs');
+  const { chatJson, headersFor, listModels, testConnection: rawTestConnection } = await import('../src/llm.mjs');
+
+  const PLACEHOLDER_KEY = 'sk-placeholder-v202-http-guard-001122';
+
+  const nonLoopbackHttpUrls = [
+    'http://api.example.com/v1',
+    'http://api.openai.com/v1/chat/completions',
+    'HTTP://relay.provider-b.org:8080/v1',
+    'http://192.168.1.50:11434/v1',
+    'http://10.0.0.8:8000/v1',
+    'http://172.16.0.12:8000/v1',
+    'http://169.254.169.254/v1',
+    'http://localhost.evil.com/v1',
+    'http://sub.localhost.evil.com:11434/v1',
+    'http://evil-localhost:11434/v1',
+    'http://localhost.:11434/v1',
+    'http://0.0.0.0:11434/v1',
+    'http://0.0.0.0/v1',
+    'http://[::]:11434/v1',
+    'http://[2001:db8::1]:8080/v1',
+    'http://[fe80::1]:8080/v1',
+    'http://[::ffff:192.168.1.1]:8080/v1',
+    'http://[::ffff:127.0.0.1]:11434/v1',
+    'http://2130706433:11434/v1',
+    'http://0x7f000001:11434/v1',
+    'http://127.1:11434/v1',
+  ];
+
+  const userInfoHttpUrls = [
+    'http://localhost@evil.com/v1',
+    'http://127.0.0.1:11434@evil.com/v1',
+  ];
+
+  assert.equal(isLoopbackHostname('0.0.0.0'), false, '0.0.0.0 must not be treated as loopback');
+  assert.equal(isLoopbackHostname('localhost.evil.com'), false);
+  assert.equal(isLoopbackHostname('[::ffff:7f00:1]'), false, 'IPv4-mapped IPv6 must not bypass loopback check');
+  assert.equal(isLoopbackHostname('[::]'), false);
+
+  // Layer 1: Parser & target resolution strictly reject every non-loopback HTTP candidate with clear Chinese guidance.
+  for (const badUrl of nonLoopbackHttpUrls) {
+    const parsed = parseEndpointBase(badUrl);
+    assert.equal(parsed.ok, false, `parseEndpointBase failed to reject ${badUrl}`);
+    assert.equal(parsed.code, 'insecure-http', `expected insecure-http for ${badUrl}, got ${parsed.code}`);
+    assert.ok(parsed.error.includes('https://') && parsed.error.includes('本机回环'), `unclear message for ${badUrl}: ${parsed.error}`);
+    const resolved = resolveEndpointTarget({ provider: 'custom', baseUrl: badUrl });
+    assert.equal(resolved.ok, false, `resolveEndpointTarget failed to reject ${badUrl}`);
+    assert.equal(resolved.code, 'insecure-http');
+    assert.equal(endpointUrl(badUrl, 'chat/completions'), null, `endpointUrl must return null for ${badUrl}`);
+    assert.equal(isLocalUrl(badUrl), false, `isLocalUrl must return false for ${badUrl}`);
+  }
+  for (const spoofUrl of userInfoHttpUrls) {
+    const parsed = parseEndpointBase(spoofUrl);
+    assert.equal(parsed.ok, false, `parseEndpointBase failed to reject userinfo spoof ${spoofUrl}`);
+    assert.equal(parsed.code, 'userinfo-in-url');
+    assert.equal(endpointUrl(spoofUrl, 'chat/completions'), null);
+  }
+
+  // Full pipeline check: auto-analysis, prefetch, manual reanalyze, testConnection & confirmKeyOrigin emit 0 requests!
+  let netHits = 0;
+  let lyricsHits = 0;
+  const mem = new Map();
+  let cfg = { ai: true, prefetch: true, provider: 'custom', baseUrl: 'http://api.example.com/v1', model: 'gpt-4o-mini', thinking: 'none', temperature: 0.3 };
+  const nextSong = { id: 'http-next', title: '下一首', artist: '歌手', source: 'online', ref: 'ref-http-next' };
+
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => PLACEHOLDER_KEY },
+    net: {
+      fetch: async () => {
+        netHits += 1;
+        throw new Error('non-loopback HTTP MUST NEVER reach folium.net.fetch');
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.ballad.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextSong }] : [{ index: 0, song: SONGS.ballad.song }] }),
+    },
+    omni: {
+      getLyrics: async () => {
+        lyricsHits += 1;
+        return { lines: SONGS.anthem.lines, isPureMusic: false };
+      },
+    },
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 12 });
+
+  for (const [idx, badUrl] of [
+    'http://api.example.com/v1',
+    'http://192.168.1.50:11434/v1',
+    'http://10.0.0.8:8000/v1',
+    'http://localhost.evil.com/v1',
+    'http://localhost@evil.com/v1',
+    'http://0.0.0.0:11434/v1',
+    'http://[::ffff:127.0.0.1]:11434/v1',
+  ].entries()) {
+    cfg = { ...cfg, baseUrl: badUrl };
+    await director.onSetupChanged({ reason: 'settings' });
+
+    const confirmRes = await director.confirmKeyOrigin();
+    assert.equal(confirmRes.ok, false, `confirmKeyOrigin must refuse ${badUrl}`);
+
+    const songObj = { ...SONGS.ballad.song, id: `bad-http-${idx}` };
+    const h = director.attach({ song: songObj, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(h.entry.status, 'error', `auto-analysis must reject ${badUrl}`);
+    assert.equal(h.direction.src, 'local');
+
+    const reMsg = await director.reanalyze();
+    assert.ok(reMsg.includes('https://') || reMsg.includes('不支持内嵌账号密码'), `unexpected reanalyze error for ${badUrl}: ${reMsg}`);
+
+    const testRep = await director.testConnection();
+    assert.equal(testRep.blocked, true, `testConnection must block ${badUrl}`);
+
+    await assert.rejects(() => director.requestDirection({ analysis: h.analysis, song: songObj, theme: null, duration: 180 }));
+    h.detach();
+  }
+  assert.equal(netHits, 0, `leaked ${netHits} outbound fetch calls on non-loopback HTTP`);
+  assert.equal(lyricsHits, 0, `prefetch fetched lyrics ${lyricsHits} times on non-loopback HTTP`);
+  director.dispose();
+
+  // Layer 2: Pre-send wire firewall & LLM request builders independently block non-loopback HTTP even if parser were bypassed!
+  let rawWireCalls = 0;
+  const forgedDecision = {
+    allowed: true,
+    code: 'bound-match',
+    apiKey: PLACEHOLDER_KEY,
+    omitAuth: false,
+    boundOrigin: 'http://192.168.1.50:11434',
+    boundTargetId: 'http://192.168.1.50:11434/v1',
+    target: {
+      ok: true,
+      origin: 'http://192.168.1.50:11434',
+      hostname: '192.168.1.50',
+      protocol: 'http:',
+      basePath: '/v1',
+      canonicalUrl: 'http://192.168.1.50:11434/v1',
+      targetId: 'http://192.168.1.50:11434/v1',
+      isLocal: false,
+    },
+  };
+  const gatedWire = createGatedFetch(async () => {
+    rawWireCalls += 1;
+    throw new Error('rawFetch must never execute');
+  }, forgedDecision);
+
+  await assert.rejects(
+    () => gatedWire('http://192.168.1.50:11434/v1/chat/completions', { method: 'POST', headers: { Authorization: `Bearer ${PLACEHOLDER_KEY}` } }),
+    (err) => err?.code === 'insecure-http',
+  );
+  assert.equal(rawWireCalls, 0);
+
+  assert.throws(
+    () => headersFor(PLACEHOLDER_KEY, false, 'http://api.example.com/v1/chat/completions'),
+    (err) => err?.code === 'insecure-http',
+  );
+  assert.throws(
+    () => headersFor(PLACEHOLDER_KEY, false, 'http://2130706433:11434/v1/chat/completions'),
+    (err) => err?.code === 'insecure-http',
+  );
+
+  // Even a valid loopback target decision in createGatedFetch rejects an obfuscated decimal-IP requestUrl!
+  const loopTarget = resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' });
+  const loopWire = createGatedFetch(async () => {
+    rawWireCalls += 1;
+    throw new Error('rawFetch must never execute');
+  }, { allowed: true, code: 'local-no-auth', apiKey: null, omitAuth: true, target: loopTarget, boundOrigin: null, boundTargetId: null });
+  await assert.rejects(
+    () => loopWire('http://2130706433:11434/v1/chat/completions', { method: 'POST' }),
+    (err) => err?.code === 'insecure-http',
+  );
+  assert.equal(rawWireCalls, 0);
+
+  await assert.rejects(
+    () => chatJson({ fetch: async () => { rawWireCalls += 1; throw new Error('never'); }, baseUrl: 'http://10.0.0.8:8000/v1', apiKey: PLACEHOLDER_KEY, model: 'm', temperature: 0.2, system: 's', user: 'u' }),
+    (err) => err?.code === 'insecure-http',
+  );
+  await assert.rejects(
+    () => listModels({ fetch: async () => { rawWireCalls += 1; throw new Error('never'); }, baseUrl: 'http://0.0.0.0:11434/v1', apiKey: PLACEHOLDER_KEY }),
+    (err) => err?.code === 'insecure-http',
+  );
+  const directTestRep = await rawTestConnection({
+    fetch: async () => { rawWireCalls += 1; throw new Error('never'); },
+    baseUrl: 'http://localhost.evil.com/v1',
+    apiKey: PLACEHOLDER_KEY,
+    model: 'm',
+  });
+  assert.ok(directTestRep.modelsError?.includes('https://') && directTestRep.chatError?.includes('https://'));
+  assert.equal(rawWireCalls, 0);
+
+  // HTTPS -> HTTP downgrade redirect is also caught before following!
+  let downgradeHops = 0;
+  await assert.rejects(
+    () => chatJson({
+      fetch: async () => {
+        downgradeHops += 1;
+        return { ok: false, status: 307, statusText: 'Temporary Redirect', headers: { location: 'http://api.example.com/v1/chat/completions' }, text: () => '' };
+      },
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: PLACEHOLDER_KEY,
+      model: 'm',
+      temperature: 0.2,
+      system: 's',
+      user: 'u',
+      retryDelayMs: 5,
+    }),
+    (err) => err?.code === 'insecure-http',
+  );
+  assert.equal(downgradeHops, 1, 'HTTPS -> HTTP redirect must be rejected immediately without following');
+});
+
+check('v2.0.2 security #476 round-2 (2/4): loopback HTTP passwordless services stay functional without auth headers while preserving pending-key isolation', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const PENDING_OLD_KEY = 'sk-placeholder-unconfirmed-remote-202';
+  const captured = [];
+  const mem = new Map();
+  let cfg = { ai: true, prefetch: true, provider: 'custom', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b', thinking: 'none', temperature: 0.3 };
+  const nextTrack = { id: 'loop-next', title: '回环预取', artist: '歌手', source: 'online', ref: 'ref-loop-next' };
+  const ans = { summary: '回环免密正常', primaryScene: 'lumiere', contrastScene: null, valence: 0.56, energy: 0.4, warmth: 0.58, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => PENDING_OLD_KEY },
+    net: {
+      fetch: async (url, init) => {
+        captured.push({ url, headers: { ...(init?.headers ?? {}) }, raw: JSON.stringify({ url, init }) });
+        if (url.endsWith('/models')) {
+          const m = { data: [{ id: 'qwen2.5:7b' }] };
+          return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(m), json: () => m };
+        }
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 90, completion_tokens: 45 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.ballad.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextTrack }] : [{ index: 0, song: SONGS.ballad.song }] }),
+    },
+    omni: { getLyrics: async () => ({ lines: SONGS.lanterns.lines, isPureMusic: false }) },
+  };
+
+  // Start WITHOUT `keyBinding` while an old remote key exists in `secrets`:
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 12 });
+
+  for (const [idx, baseUrl] of [
+    'http://127.0.0.1:11434/v1',
+    'http://localhost:1234/v1',
+    'http://[::1]:11434/v1',
+    'http://127.0.0.2:11434/v1',
+    'http://local-llm.localhost:8080/v1',
+  ].entries()) {
+    captured.length = 0;
+    await mem.delete('dir:online:loop-next');
+    cfg = { ...cfg, provider: 'custom', baseUrl };
+    await director.onSetupChanged({ reason: 'settings' });
+
+    const rep = await director.testConnection();
+    assert.equal(rep.blocked, false, `loopback ${baseUrl} must work passwordlessly`);
+    assert.equal(rep.authMode, 'local-no-auth');
+
+    const songObj = { ...SONGS.ballad.song, id: `loop-track-${idx}` };
+    const h = director.attach({ song: songObj, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(h.entry.status, 'ai');
+    assert.ok(captured.length >= 3, `expected test + auto + prefetch on ${baseUrl}, got ${captured.length}`);
+    for (const req of captured) {
+      for (const k of Object.keys(req.headers)) {
+        assert.notEqual(k.toLowerCase(), 'authorization', `leaked Authorization header to ${req.url}`);
+        assert.notEqual(k.toLowerCase(), 'x-api-key', `leaked x-api-key header to ${req.url}`);
+        assert.notEqual(k.toLowerCase(), 'api-key', `leaked api-key header to ${req.url}`);
+      }
+      assert.equal(req.raw.includes(PENDING_OLD_KEY), false);
+    }
+    h.detach();
+  }
+
+  // Switching from loopback to remote Provider B (`openai`) MUST STILL keep `PENDING_OLD_KEY` quarantined as `key-unconfirmed`!
+  captured.length = 0;
+  cfg = { ...cfg, provider: 'openai', baseUrl: '' };
+  await director.onSetupChanged({ reason: 'settings' });
+  const remoteRep = await director.testConnection();
+  assert.equal(remoteRep.blocked, true);
+  assert.equal(remoteRep.code, 'key-unconfirmed');
+  assert.equal(captured.length, 0);
+  director.dispose();
+});
+
+check('v2.0.2 security #476 round-2 (3/4): legacy upgrade without keyBinding (Provider A -> B with leftover Key A) pauses all requests until confirmed or re-entered', async () => {
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  // Scenario: User in legacy version switched settings from Provider A -> Provider B (`openai`), keeping Provider A's placeholder key,
+  // then upgraded to v2.0.2 (`storage` has NO `keyBinding`).
+  let currentSecret = 'sk-placeholder-provider-A-leftover-303';
+  const secretListeners = new Set();
+  const outboundToB = [];
+  let prefetchLyricsCalls = 0;
+  const mem = new Map();
+  const commands = {};
+  const nextSong = { id: 'upg-next', title: '升级预取曲', artist: '歌手', source: 'online', ref: 'ref-upg-next' };
+
+  const sectionValues = {
+    ai: true,
+    prefetch: true,
+    provider: 'openai',
+    baseUrl: '',
+    model: 'gpt-4o-mini',
+    confirmKeyOrigin: false,
+    thinking: 'auto',
+    temperature: 0.3,
+  };
+  const sectionListeners = new Set();
+  const section = {
+    settings: {
+      get: () => ({ ...sectionValues }),
+      set: (patch) => {
+        Object.assign(sectionValues, patch);
+        sectionListeners.forEach((l) => l());
+      },
+      onChange: (l) => {
+        sectionListeners.add(l);
+        return () => sectionListeners.delete(l);
+      },
+    },
+  };
+  const getCfg = () => ({
+    ai: sectionValues.ai !== false,
+    prefetch: sectionValues.prefetch !== false,
+    provider: String(sectionValues.provider ?? 'custom'),
+    baseUrl: String(sectionValues.baseUrl ?? '').trim(),
+    model: String(sectionValues.model ?? '').trim(),
+    thinking: String(sectionValues.thinking ?? 'auto'),
+    temperature: Number(sectionValues.temperature ?? 0.3),
+  });
+
+  const ans = { summary: '确认后放行', primaryScene: 'lumiere', contrastScene: null, valence: 0.55, energy: 0.44, warmth: 0.56, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {} },
+    secrets: {
+      get: async () => currentSecret,
+      subscribe: (fn) => {
+        secretListeners.add(fn);
+        return () => secretListeners.delete(fn);
+      },
+    },
+    net: {
+      fetch: async (url, init) => {
+        outboundToB.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: 30 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.ballad.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextSong }] : [{ index: 0, song: SONGS.ballad.song }] }),
+    },
+    omni: {
+      getLyrics: async () => {
+        prefetchLyricsCalls += 1;
+        return { lines: SONGS.anthem.lines, isPureMusic: false };
+      },
+    },
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: getCfg, retryDelayMs: 5, prefetchDelayMs: 12 });
+  const dispose = wireAiControlPlane({
+    folium,
+    section,
+    getConfig: getCfg,
+    director,
+    command: (id, _zh, _en, run) => { commands[id] = { run }; },
+  });
+
+  // 1. Cold startup with missing `keyBinding` MUST mark existing key as `key-unconfirmed` (never bind Provider B `openai`):
+  const authStatus = await director.getAuthStatus();
+  assert.equal(authStatus.allowed, false);
+  assert.equal(authStatus.code, 'key-unconfirmed');
+  const persistedBinding = mem.get('keyBinding');
+  assert.equal(persistedBinding?.origin, null, 'legacy upgrade without keyBinding must not auto-bind remote origin');
+  assert.notEqual(persistedBinding?.targetId, 'https://api.openai.com/v1');
+
+  // 2. Auto-analysis + Prefetch + Manual Reanalyze + Test Connection + requestDirection MUST send 0 requests to Provider B:
+  const hLive = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(hLive.entry.status, 'key-unconfirmed');
+  assert.equal(hLive.direction.src, 'local');
+
+  const reMsg = await director.reanalyze();
+  assert.ok(reMsg.includes('确认将当前密钥用于新接口'), reMsg);
+
+  const testRep = await director.testConnection();
+  assert.equal(testRep.blocked, true);
+  assert.equal(testRep.code, 'key-unconfirmed');
+
+  await assert.rejects(() => director.requestDirection({ analysis: hLive.analysis, song: SONGS.ballad.song, theme: null, duration: 180 }), /确认将当前密钥用于新接口/);
+
+  // 3. Chained setting mutations (`temperature`, `model`, `thinking`, switching to Provider C, batch import) MUST NOT re-enqueue & leak key!
+  section.settings.set({ temperature: 0.45 });
+  section.settings.set({ model: 'gpt-4.1-mini' });
+  section.settings.set({ provider: 'openrouter', confirmKeyOrigin: true }); // Batch import bypass attempt
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(section.settings.get().confirmKeyOrigin, false);
+  assert.equal(hLive.entry.status, 'key-unconfirmed');
+  assert.equal(outboundToB.length, 0, `leaked ${outboundToB.length} requests before confirmation!`);
+  assert.equal(prefetchLyricsCalls, 0);
+
+  // 4. Recovery Path A: Explicit single-field confirmation toggle after >150ms cooldown binds & resumes AI analysis + prefetch:
+  await new Promise((r) => setTimeout(r, 175));
+  section.settings.set({ confirmKeyOrigin: true });
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(section.settings.get().confirmKeyOrigin, false);
+  assert.equal(hLive.entry.status, 'ai');
+  assert.ok(outboundToB.length >= 1 && outboundToB.every((r) => r.url.startsWith('https://openrouter.ai/') && r.auth === `Bearer ${currentSecret}`));
+  hLive.detach();
+  dispose();
+
+  // 5. Recovery Path B: Second upgraded user without `keyBinding` re-enters / replaces key in settings (`secrets.subscribe`) -> binds & works!
+  const mem2 = new Map();
+  const reqs2 = [];
+  let secret2 = 'sk-placeholder-provider-A-old-303B';
+  const secSubs2 = new Set();
+  const cfg2 = { ai: true, prefetch: false, provider: 'openai', baseUrl: '', model: 'gpt-4o-mini', thinking: 'auto', temperature: 0.3 };
+  const folium2 = {
+    ...folium,
+    secrets: {
+      get: async () => secret2,
+      subscribe: (fn) => {
+        secSubs2.add(fn);
+        return () => secSubs2.delete(fn);
+      },
+    },
+    net: {
+      fetch: async (url, init) => {
+        reqs2.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem2.get(k), set: async (k, v) => mem2.set(k, structuredClone(v)), delete: async (k) => mem2.delete(k) },
+  };
+  const dir2 = createDirector({ folium: folium2, store: createStore(folium2.storage, folium2.log), getConfig: () => cfg2, retryDelayMs: 5 });
+  const sec2 = { settings: { get: () => ({ ...cfg2, confirmKeyOrigin: false }), set() {}, onChange: () => () => {} } };
+  const dispose2 = wireAiControlPlane({ folium: folium2, section: sec2, getConfig: () => cfg2, director: dir2, command() {} });
+
+  assert.equal((await dir2.testConnection()).code, 'key-unconfirmed');
+  assert.equal(reqs2.length, 0);
+
+  secret2 = 'sk-placeholder-provider-B-fresh-303B';
+  secSubs2.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 25));
+
+  const afterNewKey = await dir2.testConnection();
+  assert.equal(afterNewKey.blocked, false);
+  assert.ok(reqs2.length >= 1 && reqs2.every((r) => r.url.startsWith('https://api.openai.com/') && r.auth === `Bearer ${secret2}`));
+  dispose2();
+});
+
+check('v2.0.2 security #476 round-2 (4/4): startup keyBinding fingerprint mismatch quarantine & deadlock-free fresh key onboarding', async () => {
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+  const { fingerprintApiKey } = await import('../src/security.mjs');
+
+  // Part 1: Existing `keyBinding` in storage bound to `https://api.openai.com/v1` for `KEY_1`,
+  //         but at startup `secrets.get('apiKey')` returns a DIFFERENT `KEY_2` (fingerprint mismatch)!
+  const SALT = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const KEY_1 = 'sk-placeholder-original-bound-key-404A';
+  const KEY_2 = 'sk-placeholder-mismatched-boot-key-404B';
+
+  const mem = new Map([
+    ['keyBinding', {
+      v: 1,
+      salt: SALT,
+      keyFp: fingerprintApiKey(SALT, KEY_1),
+      targetId: 'https://api.openai.com/v1',
+      origin: 'https://api.openai.com',
+      label: 'OpenAI (https://api.openai.com)',
+      localAuth: false,
+      awaitingTarget: false,
+      updatedAt: Date.now() - 60000,
+    }],
+  ]);
+
+  let currentSecret = KEY_2;
+  const reqs = [];
+  let prefetchHits = 0;
+  let cfg = { ai: true, prefetch: true, provider: 'openai', baseUrl: '', model: 'gpt-4o-mini', thinking: 'auto', temperature: 0.3 };
+  const nextSong = { id: 'mis-next', title: '指纹不匹配预取', artist: '歌手', source: 'online', ref: 'ref-mis-next' };
+  const ans = { summary: '指纹确认通过', primaryScene: 'lumiere', contrastScene: null, valence: 0.58, energy: 0.42, warmth: 0.55, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => currentSecret },
+    net: {
+      fetch: async (url, init) => {
+        reqs.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 25 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.lanterns.song }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset } = {}) => ({ kind: 'queue', currentIndex: 0, length: 2, items: offset === 1 ? [{ index: 1, song: nextSong }] : [{ index: 0, song: SONGS.lanterns.song }] }),
+    },
+    omni: {
+      getLyrics: async () => {
+        prefetchHits += 1;
+        return { lines: SONGS.ballad.lines, isPureMusic: false };
+      },
+    },
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: () => cfg, retryDelayMs: 5, prefetchDelayMs: 12 });
+
+  // Startup mismatch MUST invalidate old `openai` binding and pause ALL outbound requests (even though `cfg.provider` is still `openai`!):
+  const hMis = director.attach({ song: SONGS.lanterns.song, lines: SONGS.lanterns.lines, theme: SONGS.lanterns.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(hMis.entry.status, 'key-unconfirmed', `expected key-unconfirmed on fingerprint mismatch, got ${hMis.entry.status}`);
+  assert.equal(mem.get('keyBinding')?.origin, null, 'mismatched key at boot must clear previous bound origin');
+
+  // Unrelated setting tweaks must NOT trigger silent rebind or re-enqueue outbound calls:
+  cfg = { ...cfg, temperature: 0.4, model: 'gpt-4.1-nano' };
+  await director.onSetupChanged({ reason: 'settings' });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal((await director.testConnection()).code, 'key-unconfirmed');
+  assert.ok((await director.reanalyze()).includes('确认将当前密钥用于新接口'));
+  assert.equal(reqs.length, 0, 'startup fingerprint mismatch leaked outbound request before confirmation!');
+  assert.equal(prefetchHits, 0);
+
+  // Explicit confirmation binds `KEY_2` to `openai` and resumes live track analysis:
+  const confirmRes = await director.confirmKeyOrigin();
+  assert.equal(confirmRes.ok, true);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(hMis.entry.status, 'ai');
+  assert.ok(reqs.length >= 1 && reqs.every((r) => r.url.startsWith('https://api.openai.com/') && r.auth === `Bearer ${KEY_2}`));
+  hMis.detach();
+  director.dispose();
+
+  // Part 2: Fresh install onboarding (empty storage, empty initial key) -> zero deadlock whether user picks provider before OR after saving new key!
+  for (const keyFirst of [false, true]) {
+    const freshMem = new Map();
+    const freshReqs = [];
+    let freshKey = '';
+    const freshSubs = new Set();
+    const freshValues = {
+      ai: true,
+      prefetch: false,
+      provider: keyFirst ? 'custom' : 'deepseek',
+      baseUrl: '',
+      model: 'deepseek-chat',
+      confirmKeyOrigin: false,
+      thinking: 'auto',
+      temperature: 0.3,
+    };
+    const freshListeners = new Set();
+    const freshSection = {
+      settings: {
+        get: () => ({ ...freshValues }),
+        set: (patch) => {
+          Object.assign(freshValues, patch);
+          freshListeners.forEach((l) => l());
+        },
+        onChange: (l) => {
+          freshListeners.add(l);
+          return () => freshListeners.delete(l);
+        },
+      },
+    };
+    const getFreshCfg = () => ({
+      ai: freshValues.ai !== false,
+      prefetch: false,
+      provider: String(freshValues.provider ?? 'custom'),
+      baseUrl: String(freshValues.baseUrl ?? '').trim(),
+      model: String(freshValues.model ?? '').trim(),
+      thinking: 'auto',
+      temperature: 0.3,
+    });
+    const freshFolium = {
+      ...folium,
+      secrets: {
+        get: async () => freshKey,
+        subscribe: (fn) => {
+          freshSubs.add(fn);
+          return () => freshSubs.delete(fn);
+        },
+      },
+      net: {
+        fetch: async (url, init) => {
+          freshReqs.push({ url, auth: init?.headers?.Authorization ?? null });
+          const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: {} };
+          return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+        },
+      },
+      storage: { get: async (k) => freshMem.get(k), set: async (k, v) => freshMem.set(k, structuredClone(v)), delete: async (k) => freshMem.delete(k) },
+    };
+    const freshDir = createDirector({ folium: freshFolium, store: createStore(freshFolium.storage, freshFolium.log), getConfig: getFreshCfg, retryDelayMs: 5 });
+    const disposeFresh = wireAiControlPlane({ folium: freshFolium, section: freshSection, getConfig: getFreshCfg, director: freshDir, command() {} });
+    await new Promise((r) => setTimeout(r, 15));
+
+    freshKey = keyFirst ? 'sk-placeholder-fresh-keyfirst-555' : 'sk-placeholder-fresh-providerfirst-555';
+    freshSubs.forEach((fn) => fn('apiKey'));
+    await new Promise((r) => setTimeout(r, 20));
+    if (keyFirst) {
+      assert.equal(freshMem.get('keyBinding')?.awaitingTarget, false, 'awaitingTarget must never persist to disk');
+      freshSection.settings.set({ provider: 'deepseek' });
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const rep = await freshDir.testConnection();
+    assert.equal(rep.blocked, false, `fresh onboarding (keyFirst=${keyFirst}) deadlocked!`);
+    assert.ok(freshReqs.length >= 1 && freshReqs.every((r) => r.url.startsWith('https://api.deepseek.com/') && r.auth === `Bearer ${freshKey}`));
+    disposeFresh();
+  }
+
+  // Part 3: Corrupted / tampered `keyBinding` (e.g. legacy non-loopback `http:` origin or mismatched `targetId` vs `origin`)
+  //         OR multi-field batch import right after key-first save -> MUST quarantine as `key-unconfirmed` (0 outbound calls)!
+  for (const corruptedBinding of [
+    { v: 1, salt: SALT, keyFp: fingerprintApiKey(SALT, KEY_2), targetId: 'http://api.openai.com/v1', origin: 'http://api.openai.com', label: 'bad-http' },
+    { v: 1, salt: SALT, keyFp: fingerprintApiKey(SALT, KEY_2), targetId: 'https://evil.example/v1', origin: 'https://api.openai.com', label: 'inconsistent' },
+    { v: 99, salt: 'bad-salt', keyFp: fingerprintApiKey(SALT, KEY_2), targetId: 'https://api.openai.com/v1', origin: 'https://api.openai.com' },
+  ]) {
+    const badMem = new Map([['keyBinding', corruptedBinding]]);
+    let badHits = 0;
+    const badFolium = {
+      ...folium,
+      net: { fetch: async () => { badHits += 1; throw new Error('must not fetch'); } },
+      storage: { get: async (k) => badMem.get(k), set: async (k, v) => badMem.set(k, structuredClone(v)), delete: async (k) => badMem.delete(k) },
+    };
+    const badDir = createDirector({ folium: badFolium, store: createStore(badFolium.storage, badFolium.log), getConfig: () => ({ ai: true, prefetch: false, provider: 'openai', baseUrl: '', model: 'm', thinking: 'auto', temperature: 0.3 }) });
+    const badRep = await badDir.testConnection();
+    assert.equal(badRep.blocked, true);
+    assert.equal(badRep.code, 'key-unconfirmed');
+    assert.equal(badHits, 0);
+    badDir.dispose();
+  }
 });
 await Promise.all(pending);
 console.log(`\n${passed} checks passed`);

@@ -32,7 +32,7 @@ const SECTION_SETTINGS = [
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
     description: T('由 Folia 加密保存，并与当前接口来源安全绑定。本机免密服务（Ollama、LM Studio、localhost）可不填且不会附带旧密钥', 'Stored encrypted by Folia and bound to the confirmed endpoint origin') },
   { key: 'confirmKeyOrigin', type: 'boolean', group: T('接口', 'API'), label: T('确认将当前密钥用于新接口', 'Confirm using current key for new endpoint'),
-    description: T('切换服务商或修改接口地址后，会自动暂停携带旧密钥的请求以防泄露；请直接更换新密钥，或确认旧密钥可用于新接口时点此开关完成绑定（确认后自动复位）', 'Requests pause when provider/URL changes; replace the key or toggle this once to bind the current key to the new endpoint'), defaultValue: false },
+    description: T('升级首次校验、切换服务商或修改接口地址后，会自动暂停携带未确认密钥的请求以防泄露；请重新输入新密钥，或确认当前密钥可用于该接口时点此开关完成绑定（确认后自动复位）', 'Requests pause until the saved key is confirmed for the current endpoint; replace the key or toggle this once to bind it'), defaultValue: false },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('这个任务用不上思考，开着会慢很多、贵很多。“自动”按服务商选择关闭方式', 'Not needed here; "auto" picks the switch'), defaultValue: 'auto', options: [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },

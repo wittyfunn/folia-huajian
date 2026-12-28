@@ -7,7 +7,7 @@
 // - `<think>...</think>`, server-prefilled `</think>`, `<thought>`, comments & Partial JSON Salvage;
 // - Full + partial fragment secret redaction on every diagnostic path.
 
-import { endpointUrl, parseEndpointBase, prefersMaxCompletionTokens } from './providers.mjs';
+import { INSECURE_HTTP_ERROR, endpointUrl, isLoopbackHostname, isSecureTransportUrl, parseEndpointBase, prefersMaxCompletionTokens } from './providers.mjs';
 import { redactSecret } from './security.mjs';
 
 const DEFAULT_TIMEOUT_MS = 40000;
@@ -330,11 +330,33 @@ export const usageOf = (usage) => ({
   reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
 });
 
+const assertSecureRequestUrl = (rawUrl) => {
+  const rawStr = String(rawUrl ?? '');
+  let parsed;
+  try {
+    parsed = new URL(rawStr);
+  } catch {
+    throw createLlmError('接口地址格式无效，请填写如 https://api.example.com/v1 的完整地址', { code: 'invalid-url', retryable: false });
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw createLlmError('接口地址仅支持 https:// 或本机 http:// 协议', { code: 'invalid-protocol', retryable: false });
+  }
+  if (parsed.username || parsed.password || !parsed.hostname) {
+    throw createLlmError('接口地址不支持内嵌账号密码或缺少有效主机名', { code: 'userinfo-in-url', retryable: false });
+  }
+  if (parsed.protocol === 'http:' && (!isLoopbackHostname(parsed.hostname) || !isSecureTransportUrl(rawStr))) {
+    throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', retryable: false });
+  }
+  return parsed;
+};
+
 /**
  * Builds clean HTTP headers. When `omitAuth` is true or `apiKey` is empty,
  * `Authorization` is strictly absent (`'Authorization' in headers === false`).
+ * Rejects non-loopback `http:` target URLs before attaching credentials.
  */
-export const headersFor = (apiKey, omitAuth = false) => {
+export const headersFor = (apiKey, omitAuth = false, targetUrl = '') => {
+  if (targetUrl) assertSecureRequestUrl(targetUrl);
   const headers = { 'Content-Type': 'application/json' };
   const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!omitAuth && trimmed) headers.Authorization = `Bearer ${trimmed}`;
@@ -466,19 +488,21 @@ const nextCompat = (compat, body, errorText, model) => {
 /* Races a single network call against a hard JS timer AND an AbortSignal, plus `redirect: 'manual'` cross-origin firewall. */
 const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey }) => {
   if (signal?.aborted) throw createAbortError();
-  const originParsed = new URL(url);
-  let currentUrl = url;
+  const originParsed = assertSecureRequestUrl(url);
+  let currentUrl = originParsed.toString();
 
   for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop += 1) {
     if (signal?.aborted) throw createAbortError();
+    const hopParsed = assertSecureRequestUrl(currentUrl);
+    const wireUrl = hopParsed.toString();
     const callFetch = async () => {
       const reqInit = { ...init, timeoutMs, redirect: 'manual' };
       try {
-        return await fetch(currentUrl, reqInit);
+        return await fetch(wireUrl, reqInit);
       } catch (err) {
         if (/invalid-arguments[\s\S]*redirect/i.test(String(err?.message ?? err))) {
           const { redirect: _omitted, ...fallbackInit } = reqInit;
-          return fetch(currentUrl, fallbackInit);
+          return fetch(wireUrl, fallbackInit);
         }
         throw err;
       }
@@ -530,6 +554,9 @@ const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey
       } catch {
         finalParsed = null;
       }
+      if (finalParsed && finalParsed.protocol === 'http:' && !isLoopbackHostname(finalParsed.hostname)) {
+        throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', status: response.status || 302, retryable: false });
+      }
       if (finalParsed && finalParsed.origin !== originParsed.origin) {
         throw createLlmError(
           `接口触发跨源重定向（${originParsed.origin} → ${finalParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
@@ -556,6 +583,9 @@ const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey
         `接口重定向目标地址无效（${redactSecret(location, apiKey).slice(0, 80)}），请在设置中直接填写最终接口地址`,
         { code: 'redirect-blocked', status: response.status, retryable: false },
       );
+    }
+    if (nextParsed.protocol === 'http:' && !isLoopbackHostname(nextParsed.hostname)) {
+      throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', status: response.status, retryable: false });
     }
     if (nextParsed.origin !== originParsed.origin || nextParsed.username || nextParsed.password) {
       throw createLlmError(
@@ -587,6 +617,7 @@ const resolveValidatedEndpoint = (baseUrl, endpoint) => {
   if (!url) {
     throw createLlmError('还没有选择服务商或填写接口地址', { code: 'no-endpoint', retryable: false });
   }
+  assertSecureRequestUrl(url);
   return { url, parsed };
 };
 
@@ -652,7 +683,7 @@ export const chatJson = async ({
       response = await executeGuardedFetch({
         fetch,
         url,
-        init: { method: 'POST', headers: headersFor(apiKey, omitAuth), body: JSON.stringify(body) },
+        init: { method: 'POST', headers: headersFor(apiKey, omitAuth, url), body: JSON.stringify(body) },
         timeoutMs,
         signal,
         apiKey,
@@ -665,7 +696,7 @@ export const chatJson = async ({
         await abortableSleep(retryDelayMs * (2 ** (transientRetries - 1)), signal);
         continue;
       }
-      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://，若服务使用 http:// 请显式写出）' : '';
+      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://；远程接口仅支持 https://，仅本机回环支持 http://）' : '';
       const cleanMsg = redactSecret(error?.message ?? error, apiKey);
       if (error?.code === 'timeout') {
         throw createLlmError(`${cleanMsg}：服务商或中转站响应过慢，请稍后再试`, { code: 'timeout', retryable: false });
@@ -790,7 +821,7 @@ export const listModels = async ({ fetch, baseUrl, apiKey, omitAuth = false, tim
     response = await executeGuardedFetch({
       fetch,
       url,
-      init: { method: 'GET', headers: headersFor(apiKey, omitAuth) },
+      init: { method: 'GET', headers: headersFor(apiKey, omitAuth, url) },
       timeoutMs,
       signal,
       apiKey,
@@ -850,7 +881,16 @@ export const testConnection = async ({
     if (isAbortError(error)) throw error;
     report.modelsError = redactSecret(error?.message ?? error, apiKey);
     // Do not send a second request with an invalid key or cross-origin redirect if /models already caught it!
-    if (error?.authFailure || error?.quotaFailure || error?.code === 'cross-origin-redirect') {
+    if (
+      error?.authFailure
+      || error?.quotaFailure
+      || error?.code === 'cross-origin-redirect'
+      || error?.code === 'insecure-http'
+      || error?.code === 'invalid-protocol'
+      || error?.code === 'invalid-url'
+      || error?.code === 'userinfo-in-url'
+      || error?.code === 'secret-in-url'
+    ) {
       if (model) report.chatError = report.modelsError;
       return report;
     }

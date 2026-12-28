@@ -1,4 +1,4 @@
-// 花笺 2.0.1 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺 2.0.2 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 import * as PIXI from './vendor/pixi.min.mjs';
 
@@ -2550,16 +2550,43 @@ const cleanRawUrlInput = (raw) => String(raw ?? '')
   .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
   .trim();
 
+const INSECURE_HTTP_ERROR = '远程接口必须使用 https:// 加密连接；仅本机回环地址（localhost、127.0.0.1、[::1]）允许使用 http://';
+
 const isLoopbackHostname = (hostname) => {
-  const host = String(hostname ?? '').toLowerCase().replace(/\.$/, '');
+  const host = String(hostname ?? '').trim().toLowerCase();
   if (!host) return false;
-  if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  if (host === '[::1]' || host === '::1' || host === '0.0.0.0') return true;
+  if (host === 'localhost') return true;
+  if (/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/.test(host)) return true;
+  if (host === '[::1]' || host === '::1') return true;
   if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
   return false;
 };
 
-const looksLikeBareLocalHost = (raw) => /^(?:localhost|[a-z0-9-]+\.localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(raw);
+/** Verifies a URL string uses `https:` or standard un-obfuscated loopback `http:` without embedded credentials. */
+const isSecureTransportUrl = (rawUrl) => {
+  const str = String(rawUrl ?? '').trim();
+  if (!str || /\s/.test(str) || str.includes('\\')) return false;
+  let parsed;
+  try {
+    parsed = new URL(str);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password || !parsed.hostname) return false;
+  const authorityPart = (str.split('://')[1] ?? '').split(/[/?#]/)[0];
+  if (authorityPart.includes('@')) return false;
+  if (parsed.protocol === 'http:') {
+    const rawHost = authorityPart.startsWith('[')
+      ? authorityPart.slice(0, authorityPart.indexOf(']') + 1)
+      : authorityPart.replace(/:\d+$/, '');
+    if (/^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawHost)) return false;
+    if (!isLoopbackHostname(parsed.hostname)) return false;
+  }
+  return true;
+};
+
+const looksLikeBareLocalHost = (raw) => /^(?:localhost|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw);
 
 /**
  * Parses and normalizes a raw base URL string into canonical `{ origin, basePath, canonicalUrl, isLocal }`,
@@ -2623,6 +2650,12 @@ const parseEndpointBase = (rawBase) => {
   if (!parsed.hostname) {
     return { ok: false, code: 'invalid-url', error: '接口地址缺少有效域名或主机名' };
   }
+  const rawAuthorityHost = (candidate.split('://')[1] ?? '').split(/[/?#]/)[0].replace(/:\d+$/, '');
+  const nonStandardIpv4Loopback = /^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawAuthorityHost);
+  const isLocal = !nonStandardIpv4Loopback && isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol === 'http:' && !isLocal) {
+    return { ok: false, code: 'insecure-http', error: INSECURE_HTTP_ERROR };
+  }
   if (parsed.search && /(?:^|[?&])(?:x[_-]?api[_-]?key|api[_-]?key|key|token|secret|access[_-]?token|auth)=/i.test(parsed.search)) {
     return { ok: false, code: 'secret-in-url', error: '请勿将密钥直接拼在接口地址 URL 参数中，请填入下方“API 密钥”加密框' };
   }
@@ -2635,7 +2668,6 @@ const parseEndpointBase = (rawBase) => {
 
   const origin = parsed.origin;
   const canonicalUrl = `${origin}${basePath}`;
-  const isLocal = isLoopbackHostname(parsed.hostname);
   const querySuffix = `${parsed.search || ''}`;
 
   return {
@@ -2659,8 +2691,11 @@ const resolveEndpointTarget = ({ provider = 'custom', baseUrl = '' } = {}) => {
   const effectiveRaw = customUrl || preset?.url || '';
   const parsed = parseEndpointBase(effectiveRaw);
   if (!parsed.ok) return parsed;
-  const presetNoAuth = Boolean(!customUrl && preset?.local);
-  const isLocal = Boolean(parsed.isLocal || presetNoAuth);
+  if (parsed.protocol === 'http:' && !parsed.isLocal) {
+    return { ok: false, code: 'insecure-http', error: INSECURE_HTTP_ERROR };
+  }
+  const presetNoAuth = Boolean(!customUrl && preset?.local && parsed.isLocal);
+  const isLocal = Boolean(parsed.isLocal);
   const presetTitle = !customUrl && preset && provider !== 'custom' ? preset.label.replace(/（.*?）/g, '').trim() : '';
   const label = presetTitle ? `${presetTitle} (${parsed.origin})` : parsed.canonicalUrl;
   return {
@@ -2691,7 +2726,7 @@ const endpointUrl = (base, endpoint) => {
   if (!parsed.ok) return null;
   return `${parsed.canonicalUrl}/${String(endpoint).replace(/^\/+/, '')}${parsed.querySuffix}`;
 };
-return { PROVIDERS, THINKING_OFF, prefersMaxCompletionTokens, thinkingMethodFor, baseUrlFor, parseEndpointBase, resolveEndpointTarget, isLocalUrl, endpointUrl };
+return { PROVIDERS, THINKING_OFF, prefersMaxCompletionTokens, thinkingMethodFor, baseUrlFor, INSECURE_HTTP_ERROR, isLoopbackHostname, isSecureTransportUrl, parseEndpointBase, resolveEndpointTarget, isLocalUrl, endpointUrl };
 })();
 
 // ---- src/security.mjs
@@ -2700,8 +2735,11 @@ const __security = (() => {
 // wire-boundary origin/header firewall for OpenAI-compatible AI requests.
 // Zero plaintext or unsalted key hashes ever touch storage, logs, errors, or HUD.
 
+const { INSECURE_HTTP_ERROR, isLoopbackHostname, isSecureTransportUrl } = __providers;
+
 const BINDING_STORAGE_KEY = 'keyBinding';
 const BINDING_VERSION = 1;
+const UNCONFIRMED_KEY_TARGET = '__unconfirmed_key__';
 const LEGACY_UNCONFIRMED_TARGET = '__legacy_unconfirmed__';
 
 const SHA256_H0 = new Uint32Array([
@@ -2880,9 +2918,28 @@ const redactSecret = (text, apiKey = '') => {
 
 const isValidSalt = (salt) => typeof salt === 'string' && /^[0-9a-f]{32,128}$/i.test(salt);
 
-const formatUnconfirmedMessage = (target, previousLabel) => {
+const isUnconfirmedMarker = (targetId) => !targetId || targetId === UNCONFIRMED_KEY_TARGET || targetId === LEGACY_UNCONFIRMED_TARGET;
+
+const isAllowedTransportUrl = (input) => isSecureTransportUrl(input instanceof URL ? input.toString() : input);
+
+const hasValidBoundOrigin = (saved) => {
+  if (!saved || typeof saved.targetId !== 'string' || isUnconfirmedMarker(saved.targetId) || typeof saved.origin !== 'string') {
+    return false;
+  }
+  if (!isAllowedTransportUrl(saved.origin) || !isAllowedTransportUrl(saved.targetId)) return false;
+  try {
+    return new URL(saved.targetId).origin === saved.origin;
+  } catch {
+    return false;
+  }
+};
+
+const formatUnconfirmedMessage = (target, previousLabel, isUnverifiedKey = false) => {
   const nextName = target?.label || target?.origin || '新接口';
-  const prevName = previousLabel && previousLabel !== LEGACY_UNCONFIRMED_TARGET ? `（原绑定于「${previousLabel}」）` : '';
+  if (isUnverifiedKey) {
+    return `检测到已有 API 密钥尚未确认来源（当前接口「${nextName}」）：为防止旧密钥误发至新服务商，已暂停携带密钥请求。请重新输入新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
+  }
+  const prevName = previousLabel && !isUnconfirmedMarker(previousLabel) ? `（原绑定于「${previousLabel}」）` : '';
   return `接口来源已变更为「${nextName}」${prevName}：为防止旧 API 密钥泄露，已暂停携带旧密钥请求。请更换新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
 };
 
@@ -2893,6 +2950,9 @@ const formatUnconfirmedMessage = (target, previousLabel) => {
  */
 const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext = () => true }) => {
   let state = null;
+  let bootSecretVerified = false;
+  let initialBootSecretPromise = null;
+  let sessionAwaitingTargetFp = null;
   let lockChain = Promise.resolve();
 
   const withLock = (fn) => {
@@ -2912,7 +2972,7 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
       origin: state.origin,
       label: state.label,
       localAuth: Boolean(state.localAuth),
-      awaitingTarget: Boolean(state.awaitingTarget),
+      awaitingTarget: false,
       updatedAt: state.updatedAt,
     });
   };
@@ -2927,88 +2987,93 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
     }
   };
 
-  const ensureBootedLocked = async (bootTarget) => {
-    if (!isMainContext() || state) return;
-    const saved = await store.get(BINDING_STORAGE_KEY);
-    const secretRes = await readCurrentSecret();
-    const salt = isValidSalt(saved?.salt) ? saved.salt : generateSaltHex(32);
+  const ensureBootedLocked = async () => {
+    if (!isMainContext() || bootSecretVerified) return;
+    const secretPromise = initialBootSecretPromise ?? readCurrentSecret();
+    initialBootSecretPromise = null;
+    const [saved, secretRes] = await Promise.all([
+      store.get(BINDING_STORAGE_KEY),
+      secretPromise,
+    ]);
+    const validSaved = Boolean(saved && typeof saved === 'object' && saved.v === BINDING_VERSION && isValidSalt(saved.salt));
+    const salt = validSaved ? saved.salt : generateSaltHex(32);
 
-    if (saved && typeof saved === 'object' && saved.v === BINDING_VERSION && isValidSalt(saved.salt)) {
+    if (validSaved && !state) {
+      const validOrigin = hasValidBoundOrigin(saved);
       state = {
         v: BINDING_VERSION,
         salt,
         keyFp: typeof saved.keyFp === 'string' ? saved.keyFp : null,
-        targetId: typeof saved.targetId === 'string' ? saved.targetId : null,
-        origin: typeof saved.origin === 'string' ? saved.origin : null,
-        label: typeof saved.label === 'string' ? saved.label : null,
-        localAuth: Boolean(saved.localAuth),
-        awaitingTarget: Boolean(saved.awaitingTarget),
+        targetId: validOrigin ? saved.targetId : (saved.keyFp ? UNCONFIRMED_KEY_TARGET : null),
+        origin: validOrigin ? saved.origin : null,
+        label: validOrigin && typeof saved.label === 'string' ? saved.label : null,
+        localAuth: Boolean(validOrigin && saved.localAuth),
+        awaitingTarget: false,
         updatedAt: Number(saved.updatedAt) || Date.now(),
       };
-      // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp`!
-      if (!secretRes.ok) return;
-      const currentFp = fingerprintApiKey(salt, secretRes.value);
-      if (!currentFp && state.keyFp !== null) {
-        await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
-      } else if (currentFp && currentFp !== state.keyFp) {
-        if (bootTarget.ok && !bootTarget.isLocal) {
-          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: bootTarget.targetId, origin: bootTarget.origin, label: bootTarget.label, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
-        } else {
-          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: !bootTarget.ok && bootTarget.code === 'no-endpoint', updatedAt: Date.now() });
-        }
+    }
+
+    // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp` or marking boot verified!
+    if (!secretRes.ok) return;
+
+    const currentFp = fingerprintApiKey(salt, secretRes.value);
+    bootSecretVerified = true;
+    sessionAwaitingTargetFp = null;
+
+    if (!currentFp) {
+      if (!validSaved || state?.keyFp !== null || state?.targetId !== null) {
+        await persist({
+          v: BINDING_VERSION,
+          salt,
+          keyFp: null,
+          targetId: null,
+          origin: null,
+          label: null,
+          localAuth: false,
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
       }
       return;
     }
 
-    // If `secrets.get` failed transiently before first baseline creation, defer boot initialization rather than writing null `keyFp`.
-    if (!secretRes.ok) return;
-    const currentFp = fingerprintApiKey(salt, secretRes.value);
-
-    // Legacy v2.0.0 smooth upgrade or fresh install:
-    if (!currentFp) {
-      await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+    // Preserve existing binding ONLY when `saved` is valid, its bound origin is a safe transport URL, AND its salted HMAC matches `currentFp`.
+    if (validSaved && state?.keyFp === currentFp && hasValidBoundOrigin(saved)) {
       return;
     }
 
-    if (bootTarget.ok && !bootTarget.isLocal) {
-      await persist({
-        v: BINDING_VERSION,
-        salt,
-        keyFp: currentFp,
-        targetId: bootTarget.targetId,
-        origin: bootTarget.origin,
-        label: bootTarget.label,
-        localAuth: false,
-        awaitingTarget: false,
-        updatedAt: Date.now(),
-      });
-    } else {
-      await persist({
-        v: BINDING_VERSION,
-        salt,
-        keyFp: currentFp,
-        targetId: LEGACY_UNCONFIRMED_TARGET,
-        origin: null,
-        label: '原已保存接口',
-        localAuth: false,
-        awaitingTarget: false,
-        updatedAt: Date.now(),
-      });
-    }
+    // Upgrade without `keyBinding`, malformed `keyBinding`, or startup key fingerprint mismatch:
+    // Mark pre-existing key of unproven origin as pending confirmation (`UNCONFIRMED_KEY_TARGET`) and pause keyed requests.
+    await persist({
+      v: BINDING_VERSION,
+      salt,
+      keyFp: currentFp,
+      targetId: UNCONFIRMED_KEY_TARGET,
+      origin: null,
+      label: null,
+      localAuth: false,
+      awaitingTarget: false,
+      updatedAt: Date.now(),
+    });
   };
 
-  /* Synchronizes secret changes (new key or cleared key) without ever weakening an existing key's origin lock. */
-  const syncLocked = async (config, bootTargetFallback) => {
+  /* Read-side synchronization: NEVER silently auto-binds an existing or mismatched key to a remote endpoint. */
+  const syncLocked = async (config, { clearSessionAwaiting = false } = {}) => {
     const target = resolveTarget(config);
-    await ensureBootedLocked(bootTargetFallback ?? target);
+    await ensureBootedLocked();
+    if (clearSessionAwaiting) sessionAwaitingTargetFp = null;
+    if (!bootSecretVerified || !state) {
+      return { target, rawKey: '', currentFp: null, secretUnavailable: true };
+    }
     const secretRes = await readCurrentSecret();
-    if (!secretRes.ok || !state) {
+    if (!secretRes.ok) {
       return { target, rawKey: '', currentFp: null, secretUnavailable: true };
     }
     const rawKey = secretRes.value;
     const currentFp = fingerprintApiKey(state.salt, rawKey);
 
     if (!currentFp) {
+      sessionAwaitingTargetFp = null;
       if (state.keyFp !== null || state.targetId !== null) {
         await persist({ v: BINDING_VERSION, salt: state.salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
       }
@@ -3016,37 +3081,32 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
     }
 
     if (currentFp !== state.keyFp) {
-      // User entered a brand-new API key (fingerprint changed): bind to current remote endpoint, or stay passwordless on local.
-      if (target.ok && !target.isLocal) {
-        await persist({
-          v: BINDING_VERSION,
-          salt: state.salt,
-          keyFp: currentFp,
-          targetId: target.targetId,
-          origin: target.origin,
-          label: target.label,
-          localAuth: false,
-          awaitingTarget: false,
-          updatedAt: Date.now(),
-        });
-      } else {
-        await persist({
-          v: BINDING_VERSION,
-          salt: state.salt,
-          keyFp: currentFp,
-          targetId: null,
-          origin: null,
-          label: null,
-          localAuth: false,
-          awaitingTarget: !target.ok && target.code === 'no-endpoint',
-          updatedAt: Date.now(),
-        });
-      }
+      // Secret changed outside an explicit user save event: quarantine as pending confirmation rather than silently binding!
+      sessionAwaitingTargetFp = null;
+      await persist({
+        v: BINDING_VERSION,
+        salt: state.salt,
+        keyFp: currentFp,
+        targetId: UNCONFIRMED_KEY_TARGET,
+        origin: null,
+        label: null,
+        localAuth: false,
+        awaitingTarget: false,
+        updatedAt: Date.now(),
+      });
       return { target, rawKey, currentFp, secretUnavailable: false };
     }
 
-    // Same API key as before: ONLY auto-bind if this brand-new key was typed while URL was still empty in this session.
-    if (state.awaitingTarget && state.targetId === null && target.ok && !target.isLocal) {
+    // Complete one-time binding ONLY if the user explicitly saved a new key while URL was empty earlier in this active session.
+    if (
+      sessionAwaitingTargetFp
+      && sessionAwaitingTargetFp === currentFp
+      && state.targetId === null
+      && target.ok
+      && !target.isLocal
+      && isAllowedTransportUrl(target.origin)
+    ) {
+      sessionAwaitingTargetFp = null;
       await persist({
         v: BINDING_VERSION,
         salt: state.salt,
@@ -3066,7 +3126,10 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
     if (!target.ok) {
       return { allowed: false, code: target.code, apiKey: null, omitAuth: true, target, message: target.error };
     }
-    if (secretUnavailable || !state) {
+    if (!isAllowedTransportUrl(target.origin)) {
+      return { allowed: false, code: 'insecure-http', apiKey: null, omitAuth: true, target, message: INSECURE_HTTP_ERROR };
+    }
+    if (secretUnavailable || !state || !bootSecretVerified) {
       return {
         allowed: false,
         code: 'secret-unavailable',
@@ -3081,6 +3144,7 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
         currentFp
         && state.localAuth
         && state.keyFp === currentFp
+        && !isUnconfirmedMarker(state.targetId)
         && state.targetId === target.targetId
         && state.origin === target.origin,
       );
@@ -3105,7 +3169,12 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
         message: '尚未填写 API 密钥（本机免密服务请选择 Ollama / LM Studio 或填写 localhost 地址）',
       };
     }
-    if (state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+    if (
+      state.keyFp === currentFp
+      && !isUnconfirmedMarker(state.targetId)
+      && state.targetId === target.targetId
+      && state.origin === target.origin
+    ) {
       return {
         allowed: true,
         code: 'bound-match',
@@ -3117,30 +3186,30 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
         message: '',
       };
     }
+    const unverifiedOrigin = isUnconfirmedMarker(state.targetId) || !state.origin;
     return {
       allowed: false,
       code: 'key-unconfirmed',
       apiKey: null,
       omitAuth: true,
       target,
+      unverifiedOrigin,
       previousOrigin: state.origin,
       previousLabel: state.label,
-      message: formatUnconfirmedMessage(target, state.label || state.origin),
+      message: formatUnconfirmedMessage(target, state.label || state.origin, unverifiedOrigin),
     };
   };
 
-  let bootTargetSnapshot = null;
-
   return {
-    /** Captures initial startup endpoint synchronously before any `settings.onChange` can mutate it. */
-    boot(initialConfig) {
-      bootTargetSnapshot = resolveTarget(initialConfig);
+    /** Captures initial startup secret snapshot immediately before any user settings events fire. */
+    boot() {
       if (!isMainContext()) return Promise.resolve();
-      return withLock(() => ensureBootedLocked(bootTargetSnapshot));
+      initialBootSecretPromise ??= readCurrentSecret();
+      return withLock(() => ensureBootedLocked());
     },
 
     /** Authorizes an outbound AI operation for `config`; returns `{ allowed, code, apiKey, omitAuth, target, message }`. */
-    authorize(config) {
+    authorize(config, options = {}) {
       if (!isMainContext()) {
         const target = resolveTarget(config);
         return Promise.resolve({
@@ -3152,7 +3221,92 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
           message: '导出或预览窗口不发起在线 AI 请求',
         });
       }
-      return withLock(async () => evaluateDecision(await syncLocked(config, bootTargetSnapshot)));
+      return withLock(async () => evaluateDecision(await syncLocked(config, options)));
+    },
+
+    /** Explicit user-initiated secret save/clear event from `folium.secrets.subscribe`: binds newly saved key to active remote HTTPS target. */
+    bindSavedSecret(config) {
+      if (!isMainContext()) {
+        const target = resolveTarget(config);
+        return Promise.resolve({
+          allowed: false,
+          code: 'not-main-context',
+          apiKey: null,
+          omitAuth: true,
+          target,
+          message: '导出或预览窗口不发起在线 AI 请求',
+        });
+      }
+      return withLock(async () => {
+        const target = resolveTarget(config);
+        await ensureBootedLocked();
+        if (!bootSecretVerified || !state) {
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
+        }
+        const secretRes = await readCurrentSecret();
+        if (!secretRes.ok) {
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
+        }
+        const rawKey = secretRes.value;
+        const currentFp = fingerprintApiKey(state.salt, rawKey);
+        if (!currentFp) {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: null,
+            targetId: null,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: false });
+        }
+
+        if (target.ok && !target.isLocal && isAllowedTransportUrl(target.origin)) {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: target.targetId,
+            origin: target.origin,
+            label: target.label,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        } else if (!target.ok && target.code === 'no-endpoint') {
+          sessionAwaitingTargetFp = currentFp;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: null,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        } else {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: UNCONFIRMED_KEY_TARGET,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        }
+        return evaluateDecision({ target, rawKey, currentFp, secretUnavailable: false });
+      });
     },
 
     /** Explicit user-initiated confirmation: binds the current API key's salted HMAC to the active endpoint target. */
@@ -3167,12 +3321,15 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
       }
       return withLock(async () => {
         const target = resolveTarget(config);
-        await ensureBootedLocked(bootTargetSnapshot ?? target);
+        await ensureBootedLocked();
         if (!target.ok) {
           return { ok: false, code: target.code, target, message: target.error };
         }
+        if (!isAllowedTransportUrl(target.origin)) {
+          return { ok: false, code: 'insecure-http', target, message: INSECURE_HTTP_ERROR };
+        }
         const secretRes = await readCurrentSecret();
-        if (!secretRes.ok || !state) {
+        if (!secretRes.ok || !state || !bootSecretVerified) {
           return { ok: false, code: 'secret-unavailable', target, message: '暂时无法读取加密密钥库，请稍后重试' };
         }
         const currentFp = fingerprintApiKey(state.salt, secretRes.value);
@@ -3182,9 +3339,16 @@ const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext =
           }
           return { ok: false, code: 'no-key', target, message: '当前尚未填写 API 密钥，请先在设置中填写 API 密钥' };
         }
-        if (!target.isLocal && state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+        if (
+          !target.isLocal
+          && state.keyFp === currentFp
+          && !isUnconfirmedMarker(state.targetId)
+          && state.targetId === target.targetId
+          && state.origin === target.origin
+        ) {
           return { ok: true, code: 'already-bound', target, message: `当前密钥已绑定至「${target.label}」，无需重复确认` };
         }
+        sessionAwaitingTargetFp = null;
         await persist({
           v: BINDING_VERSION,
           salt: state.salt,
@@ -3228,16 +3392,25 @@ const createGatedFetch = (rawFetch, decision) => {
     };
   }
   const { target, omitAuth, apiKey, boundOrigin, boundTargetId } = decision;
+  if (!isAllowedTransportUrl(target.origin)) {
+    return async () => {
+      throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
+    };
+  }
 
   return async (requestUrl, init = {}) => {
+    const rawUrlStr = String(requestUrl ?? '');
     let parsed;
     try {
-      parsed = new URL(String(requestUrl));
+      parsed = new URL(rawUrlStr);
     } catch {
       throw createFirewallError('请求地址格式无效', 'invalid-url');
     }
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || !parsed.hostname) {
       throw createFirewallError('请求协议或内嵌凭据不合法', 'invalid-protocol');
+    }
+    if (parsed.protocol === 'http:' && (!isLoopbackHostname(parsed.hostname) || !isSecureTransportUrl(rawUrlStr))) {
+      throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
     }
     if (parsed.origin !== target.origin || !(parsed.pathname === target.basePath || parsed.pathname.startsWith(`${target.basePath}/`))) {
       throw createFirewallError(`安全拦截：请求目标（${parsed.origin}${parsed.pathname}）与已授权接口来源（${target.canonicalUrl}）不一致`, 'origin-mismatch');
@@ -3255,6 +3428,9 @@ const createGatedFetch = (rawFetch, decision) => {
       return lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key';
     });
     if (hasAuthHeader) {
+      if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+        throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
+      }
       if (omitAuth || !apiKey || boundOrigin !== parsed.origin || boundTargetId !== target.targetId) {
         throw createFirewallError('安全拦截：禁止向未绑定来源附带授权请求头', 'auth-header-blocked');
       }
@@ -3278,7 +3454,7 @@ const __llm = (() => {
 // - `<think>...</think>`, server-prefilled `</think>`, `<thought>`, comments & Partial JSON Salvage;
 // - Full + partial fragment secret redaction on every diagnostic path.
 
-const { endpointUrl, parseEndpointBase, prefersMaxCompletionTokens } = __providers;
+const { INSECURE_HTTP_ERROR, endpointUrl, isLoopbackHostname, isSecureTransportUrl, parseEndpointBase, prefersMaxCompletionTokens } = __providers;
 const { redactSecret } = __security;
 
 const DEFAULT_TIMEOUT_MS = 40000;
@@ -3601,11 +3777,33 @@ const usageOf = (usage) => ({
   reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
 });
 
+const assertSecureRequestUrl = (rawUrl) => {
+  const rawStr = String(rawUrl ?? '');
+  let parsed;
+  try {
+    parsed = new URL(rawStr);
+  } catch {
+    throw createLlmError('接口地址格式无效，请填写如 https://api.example.com/v1 的完整地址', { code: 'invalid-url', retryable: false });
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw createLlmError('接口地址仅支持 https:// 或本机 http:// 协议', { code: 'invalid-protocol', retryable: false });
+  }
+  if (parsed.username || parsed.password || !parsed.hostname) {
+    throw createLlmError('接口地址不支持内嵌账号密码或缺少有效主机名', { code: 'userinfo-in-url', retryable: false });
+  }
+  if (parsed.protocol === 'http:' && (!isLoopbackHostname(parsed.hostname) || !isSecureTransportUrl(rawStr))) {
+    throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', retryable: false });
+  }
+  return parsed;
+};
+
 /**
  * Builds clean HTTP headers. When `omitAuth` is true or `apiKey` is empty,
  * `Authorization` is strictly absent (`'Authorization' in headers === false`).
+ * Rejects non-loopback `http:` target URLs before attaching credentials.
  */
-const headersFor = (apiKey, omitAuth = false) => {
+const headersFor = (apiKey, omitAuth = false, targetUrl = '') => {
+  if (targetUrl) assertSecureRequestUrl(targetUrl);
   const headers = { 'Content-Type': 'application/json' };
   const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!omitAuth && trimmed) headers.Authorization = `Bearer ${trimmed}`;
@@ -3737,19 +3935,21 @@ const nextCompat = (compat, body, errorText, model) => {
 /* Races a single network call against a hard JS timer AND an AbortSignal, plus `redirect: 'manual'` cross-origin firewall. */
 const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey }) => {
   if (signal?.aborted) throw createAbortError();
-  const originParsed = new URL(url);
-  let currentUrl = url;
+  const originParsed = assertSecureRequestUrl(url);
+  let currentUrl = originParsed.toString();
 
   for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop += 1) {
     if (signal?.aborted) throw createAbortError();
+    const hopParsed = assertSecureRequestUrl(currentUrl);
+    const wireUrl = hopParsed.toString();
     const callFetch = async () => {
       const reqInit = { ...init, timeoutMs, redirect: 'manual' };
       try {
-        return await fetch(currentUrl, reqInit);
+        return await fetch(wireUrl, reqInit);
       } catch (err) {
         if (/invalid-arguments[\s\S]*redirect/i.test(String(err?.message ?? err))) {
           const { redirect: _omitted, ...fallbackInit } = reqInit;
-          return fetch(currentUrl, fallbackInit);
+          return fetch(wireUrl, fallbackInit);
         }
         throw err;
       }
@@ -3801,6 +4001,9 @@ const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey
       } catch {
         finalParsed = null;
       }
+      if (finalParsed && finalParsed.protocol === 'http:' && !isLoopbackHostname(finalParsed.hostname)) {
+        throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', status: response.status || 302, retryable: false });
+      }
       if (finalParsed && finalParsed.origin !== originParsed.origin) {
         throw createLlmError(
           `接口触发跨源重定向（${originParsed.origin} → ${finalParsed.origin}），为防止 API 密钥泄露已拦截请求，请在设置中直接填写最终接口地址`,
@@ -3827,6 +4030,9 @@ const executeGuardedFetch = async ({ fetch, url, init, timeoutMs, signal, apiKey
         `接口重定向目标地址无效（${redactSecret(location, apiKey).slice(0, 80)}），请在设置中直接填写最终接口地址`,
         { code: 'redirect-blocked', status: response.status, retryable: false },
       );
+    }
+    if (nextParsed.protocol === 'http:' && !isLoopbackHostname(nextParsed.hostname)) {
+      throw createLlmError(INSECURE_HTTP_ERROR, { code: 'insecure-http', status: response.status, retryable: false });
     }
     if (nextParsed.origin !== originParsed.origin || nextParsed.username || nextParsed.password) {
       throw createLlmError(
@@ -3858,6 +4064,7 @@ const resolveValidatedEndpoint = (baseUrl, endpoint) => {
   if (!url) {
     throw createLlmError('还没有选择服务商或填写接口地址', { code: 'no-endpoint', retryable: false });
   }
+  assertSecureRequestUrl(url);
   return { url, parsed };
 };
 
@@ -3923,7 +4130,7 @@ const chatJson = async ({
       response = await executeGuardedFetch({
         fetch,
         url,
-        init: { method: 'POST', headers: headersFor(apiKey, omitAuth), body: JSON.stringify(body) },
+        init: { method: 'POST', headers: headersFor(apiKey, omitAuth, url), body: JSON.stringify(body) },
         timeoutMs,
         signal,
         apiKey,
@@ -3936,7 +4143,7 @@ const chatJson = async ({
         await abortableSleep(retryDelayMs * (2 ** (transientRetries - 1)), signal);
         continue;
       }
-      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://，若服务使用 http:// 请显式写出）' : '';
+      const schemeHint = endpointInfo.assumedScheme === 'https' ? '（已自动补全 https://；远程接口仅支持 https://，仅本机回环支持 http://）' : '';
       const cleanMsg = redactSecret(error?.message ?? error, apiKey);
       if (error?.code === 'timeout') {
         throw createLlmError(`${cleanMsg}：服务商或中转站响应过慢，请稍后再试`, { code: 'timeout', retryable: false });
@@ -4061,7 +4268,7 @@ const listModels = async ({ fetch, baseUrl, apiKey, omitAuth = false, timeoutMs 
     response = await executeGuardedFetch({
       fetch,
       url,
-      init: { method: 'GET', headers: headersFor(apiKey, omitAuth) },
+      init: { method: 'GET', headers: headersFor(apiKey, omitAuth, url) },
       timeoutMs,
       signal,
       apiKey,
@@ -4121,7 +4328,16 @@ const testConnection = async ({
     if (isAbortError(error)) throw error;
     report.modelsError = redactSecret(error?.message ?? error, apiKey);
     // Do not send a second request with an invalid key or cross-origin redirect if /models already caught it!
-    if (error?.authFailure || error?.quotaFailure || error?.code === 'cross-origin-redirect') {
+    if (
+      error?.authFailure
+      || error?.quotaFailure
+      || error?.code === 'cross-origin-redirect'
+      || error?.code === 'insecure-http'
+      || error?.code === 'invalid-protocol'
+      || error?.code === 'invalid-url'
+      || error?.code === 'userinfo-in-url'
+      || error?.code === 'secret-in-url'
+    ) {
       if (model) report.chatError = report.modelsError;
       return report;
     }
@@ -4252,7 +4468,7 @@ const STATUS_TEXT = {
   cached: 'AI 导演（记忆）',
   error: 'AI 出错，用本地导演',
   'no-key': '没填密钥，用本地导演',
-  'key-unconfirmed': '接口已变更，待确认密钥，暂用本地导演',
+  'key-unconfirmed': '密钥待确认绑定，暂用本地导演',
   'circuit-open': 'AI 鉴权暂停，暂用本地导演',
   off: '本地导演',
 };
@@ -4393,7 +4609,7 @@ const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, timeoutM
     resolveTarget: resolveEndpointTarget,
     isMainContext,
   });
-  if (isMainContext()) keyGate.boot(getConfig()).catch(() => {});
+  if (isMainContext()) keyGate.boot().catch(() => {});
 
   const loadCompat = async () => {
     compat ??= (await store.get('compat')) ?? {};
@@ -4704,7 +4920,7 @@ const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, timeoutM
       const targetId = session.target?.targetId ?? '';
       if (targetId && lastLoggedUnconfirmedTarget !== targetId) {
         lastLoggedUnconfirmedTarget = targetId;
-        log.info('接口来源已变更，等待用户确认密钥绑定，暂用本地导演', { target: session.target?.label });
+        log.info('密钥尚未绑定至当前接口来源，等待用户确认或重输密钥，暂用本地导演', { target: session.target?.label });
       }
       setStatus(entry, 'key-unconfirmed', session.message);
       return;
@@ -5129,7 +5345,9 @@ const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, timeoutM
       }
       lastSetupSig = nextSig;
 
-      const decision = await keyGate.authorize(config);
+      const decision = reason === 'secret'
+        ? await keyGate.bindSavedSecret(config)
+        : await keyGate.authorize(config, { clearSessionAwaiting: reason === 'untrusted-settings' });
       if (disposed || myEpoch !== setupEpoch) return decision;
 
       if (!config.ai) {
@@ -5211,14 +5429,14 @@ const wireAiControlPlane = ({ folium, section, getConfig, director, command }) =
     const wasConfirmTrue = prevSnapshot.confirmKeyOrigin === true;
     const isConfirmTrue = rawValues.confirmKeyOrigin === true;
     const allKeys = new Set([...Object.keys(prevSnapshot), ...Object.keys(rawValues)]);
-    let otherFieldChanged = false;
+    let changedOtherCount = 0;
     for (const k of allKeys) {
       if (k === 'confirmKeyOrigin') continue;
       if (rawValues[k] !== prevSnapshot[k]) {
-        otherFieldChanged = true;
-        break;
+        changedOtherCount += 1;
       }
     }
+    const otherFieldChanged = changedOtherCount > 0;
 
     if (isConfirmTrue) {
       resettingConfirmToggle = true;
@@ -5234,7 +5452,7 @@ const wireAiControlPlane = ({ folium, section, getConfig, director, command }) =
 
       // Reject batch config imports, startup residual toggles, or sequential per-key writes within 150ms of a target change.
       if (!validHumanConfirm) {
-        director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+        director.onSetupChanged({ reason: 'untrusted-settings' }).then((decision) => {
           if (decision?.code === 'key-unconfirmed') {
             folium.ui?.toast?.('检测到接口来源或多项配置连续变更，已忽略自动确认；请核对接口地址后再次点击“确认将当前密钥用于新接口”', { type: 'info', durationMs: 5200 });
           }
@@ -5248,7 +5466,8 @@ const wireAiControlPlane = ({ folium, section, getConfig, director, command }) =
     }
 
     prevValues = { ...rawValues, confirmKeyOrigin: false };
-    director.onSetupChanged({ reason: 'settings' }).then((decision) => {
+    const changeReason = changedOtherCount > 1 ? 'untrusted-settings' : 'settings';
+    director.onSetupChanged({ reason: changeReason }).then((decision) => {
       if (targetChanged && cfg.ai && decision?.code === 'key-unconfirmed') {
         folium.ui?.toast?.(decision.message, { type: 'info', durationMs: 5200 });
       }
@@ -16446,7 +16665,7 @@ const SECTION_SETTINGS = [
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
     description: T('由 Folia 加密保存，并与当前接口来源安全绑定。本机免密服务（Ollama、LM Studio、localhost）可不填且不会附带旧密钥', 'Stored encrypted by Folia and bound to the confirmed endpoint origin') },
   { key: 'confirmKeyOrigin', type: 'boolean', group: T('接口', 'API'), label: T('确认将当前密钥用于新接口', 'Confirm using current key for new endpoint'),
-    description: T('切换服务商或修改接口地址后，会自动暂停携带旧密钥的请求以防泄露；请直接更换新密钥，或确认旧密钥可用于新接口时点此开关完成绑定（确认后自动复位）', 'Requests pause when provider/URL changes; replace the key or toggle this once to bind the current key to the new endpoint'), defaultValue: false },
+    description: T('升级首次校验、切换服务商或修改接口地址后，会自动暂停携带未确认密钥的请求以防泄露；请重新输入新密钥，或确认当前密钥可用于该接口时点此开关完成绑定（确认后自动复位）', 'Requests pause until the saved key is confirmed for the current endpoint; replace the key or toggle this once to bind it'), defaultValue: false },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('这个任务用不上思考，开着会慢很多、贵很多。“自动”按服务商选择关闭方式', 'Not needed here; "auto" picks the switch'), defaultValue: 'auto', options: [
       { value: 'auto', label: T('自动（推荐）', 'Auto (recommended)') },

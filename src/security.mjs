@@ -2,8 +2,11 @@
 // wire-boundary origin/header firewall for OpenAI-compatible AI requests.
 // Zero plaintext or unsalted key hashes ever touch storage, logs, errors, or HUD.
 
+import { INSECURE_HTTP_ERROR, isLoopbackHostname, isSecureTransportUrl } from './providers.mjs';
+
 const BINDING_STORAGE_KEY = 'keyBinding';
 const BINDING_VERSION = 1;
+const UNCONFIRMED_KEY_TARGET = '__unconfirmed_key__';
 const LEGACY_UNCONFIRMED_TARGET = '__legacy_unconfirmed__';
 
 const SHA256_H0 = new Uint32Array([
@@ -182,9 +185,28 @@ export const redactSecret = (text, apiKey = '') => {
 
 const isValidSalt = (salt) => typeof salt === 'string' && /^[0-9a-f]{32,128}$/i.test(salt);
 
-const formatUnconfirmedMessage = (target, previousLabel) => {
+const isUnconfirmedMarker = (targetId) => !targetId || targetId === UNCONFIRMED_KEY_TARGET || targetId === LEGACY_UNCONFIRMED_TARGET;
+
+const isAllowedTransportUrl = (input) => isSecureTransportUrl(input instanceof URL ? input.toString() : input);
+
+const hasValidBoundOrigin = (saved) => {
+  if (!saved || typeof saved.targetId !== 'string' || isUnconfirmedMarker(saved.targetId) || typeof saved.origin !== 'string') {
+    return false;
+  }
+  if (!isAllowedTransportUrl(saved.origin) || !isAllowedTransportUrl(saved.targetId)) return false;
+  try {
+    return new URL(saved.targetId).origin === saved.origin;
+  } catch {
+    return false;
+  }
+};
+
+const formatUnconfirmedMessage = (target, previousLabel, isUnverifiedKey = false) => {
   const nextName = target?.label || target?.origin || '新接口';
-  const prevName = previousLabel && previousLabel !== LEGACY_UNCONFIRMED_TARGET ? `（原绑定于「${previousLabel}」）` : '';
+  if (isUnverifiedKey) {
+    return `检测到已有 API 密钥尚未确认来源（当前接口「${nextName}」）：为防止旧密钥误发至新服务商，已暂停携带密钥请求。请重新输入新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
+  }
+  const prevName = previousLabel && !isUnconfirmedMarker(previousLabel) ? `（原绑定于「${previousLabel}」）` : '';
   return `接口来源已变更为「${nextName}」${prevName}：为防止旧 API 密钥泄露，已暂停携带旧密钥请求。请更换新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
 };
 
@@ -195,6 +217,9 @@ const formatUnconfirmedMessage = (target, previousLabel) => {
  */
 export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext = () => true }) => {
   let state = null;
+  let bootSecretVerified = false;
+  let initialBootSecretPromise = null;
+  let sessionAwaitingTargetFp = null;
   let lockChain = Promise.resolve();
 
   const withLock = (fn) => {
@@ -214,7 +239,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       origin: state.origin,
       label: state.label,
       localAuth: Boolean(state.localAuth),
-      awaitingTarget: Boolean(state.awaitingTarget),
+      awaitingTarget: false,
       updatedAt: state.updatedAt,
     });
   };
@@ -229,88 +254,93 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
     }
   };
 
-  const ensureBootedLocked = async (bootTarget) => {
-    if (!isMainContext() || state) return;
-    const saved = await store.get(BINDING_STORAGE_KEY);
-    const secretRes = await readCurrentSecret();
-    const salt = isValidSalt(saved?.salt) ? saved.salt : generateSaltHex(32);
+  const ensureBootedLocked = async () => {
+    if (!isMainContext() || bootSecretVerified) return;
+    const secretPromise = initialBootSecretPromise ?? readCurrentSecret();
+    initialBootSecretPromise = null;
+    const [saved, secretRes] = await Promise.all([
+      store.get(BINDING_STORAGE_KEY),
+      secretPromise,
+    ]);
+    const validSaved = Boolean(saved && typeof saved === 'object' && saved.v === BINDING_VERSION && isValidSalt(saved.salt));
+    const salt = validSaved ? saved.salt : generateSaltHex(32);
 
-    if (saved && typeof saved === 'object' && saved.v === BINDING_VERSION && isValidSalt(saved.salt)) {
+    if (validSaved && !state) {
+      const validOrigin = hasValidBoundOrigin(saved);
       state = {
         v: BINDING_VERSION,
         salt,
         keyFp: typeof saved.keyFp === 'string' ? saved.keyFp : null,
-        targetId: typeof saved.targetId === 'string' ? saved.targetId : null,
-        origin: typeof saved.origin === 'string' ? saved.origin : null,
-        label: typeof saved.label === 'string' ? saved.label : null,
-        localAuth: Boolean(saved.localAuth),
-        awaitingTarget: Boolean(saved.awaitingTarget),
+        targetId: validOrigin ? saved.targetId : (saved.keyFp ? UNCONFIRMED_KEY_TARGET : null),
+        origin: validOrigin ? saved.origin : null,
+        label: validOrigin && typeof saved.label === 'string' ? saved.label : null,
+        localAuth: Boolean(validOrigin && saved.localAuth),
+        awaitingTarget: false,
         updatedAt: Number(saved.updatedAt) || Date.now(),
       };
-      // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp`!
-      if (!secretRes.ok) return;
-      const currentFp = fingerprintApiKey(salt, secretRes.value);
-      if (!currentFp && state.keyFp !== null) {
-        await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
-      } else if (currentFp && currentFp !== state.keyFp) {
-        if (bootTarget.ok && !bootTarget.isLocal) {
-          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: bootTarget.targetId, origin: bootTarget.origin, label: bootTarget.label, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
-        } else {
-          await persist({ v: BINDING_VERSION, salt, keyFp: currentFp, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: !bootTarget.ok && bootTarget.code === 'no-endpoint', updatedAt: Date.now() });
-        }
+    }
+
+    // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp` or marking boot verified!
+    if (!secretRes.ok) return;
+
+    const currentFp = fingerprintApiKey(salt, secretRes.value);
+    bootSecretVerified = true;
+    sessionAwaitingTargetFp = null;
+
+    if (!currentFp) {
+      if (!validSaved || state?.keyFp !== null || state?.targetId !== null) {
+        await persist({
+          v: BINDING_VERSION,
+          salt,
+          keyFp: null,
+          targetId: null,
+          origin: null,
+          label: null,
+          localAuth: false,
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
       }
       return;
     }
 
-    // If `secrets.get` failed transiently before first baseline creation, defer boot initialization rather than writing null `keyFp`.
-    if (!secretRes.ok) return;
-    const currentFp = fingerprintApiKey(salt, secretRes.value);
-
-    // Legacy v2.0.0 smooth upgrade or fresh install:
-    if (!currentFp) {
-      await persist({ v: BINDING_VERSION, salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+    // Preserve existing binding ONLY when `saved` is valid, its bound origin is a safe transport URL, AND its salted HMAC matches `currentFp`.
+    if (validSaved && state?.keyFp === currentFp && hasValidBoundOrigin(saved)) {
       return;
     }
 
-    if (bootTarget.ok && !bootTarget.isLocal) {
-      await persist({
-        v: BINDING_VERSION,
-        salt,
-        keyFp: currentFp,
-        targetId: bootTarget.targetId,
-        origin: bootTarget.origin,
-        label: bootTarget.label,
-        localAuth: false,
-        awaitingTarget: false,
-        updatedAt: Date.now(),
-      });
-    } else {
-      await persist({
-        v: BINDING_VERSION,
-        salt,
-        keyFp: currentFp,
-        targetId: LEGACY_UNCONFIRMED_TARGET,
-        origin: null,
-        label: '原已保存接口',
-        localAuth: false,
-        awaitingTarget: false,
-        updatedAt: Date.now(),
-      });
-    }
+    // Upgrade without `keyBinding`, malformed `keyBinding`, or startup key fingerprint mismatch:
+    // Mark pre-existing key of unproven origin as pending confirmation (`UNCONFIRMED_KEY_TARGET`) and pause keyed requests.
+    await persist({
+      v: BINDING_VERSION,
+      salt,
+      keyFp: currentFp,
+      targetId: UNCONFIRMED_KEY_TARGET,
+      origin: null,
+      label: null,
+      localAuth: false,
+      awaitingTarget: false,
+      updatedAt: Date.now(),
+    });
   };
 
-  /* Synchronizes secret changes (new key or cleared key) without ever weakening an existing key's origin lock. */
-  const syncLocked = async (config, bootTargetFallback) => {
+  /* Read-side synchronization: NEVER silently auto-binds an existing or mismatched key to a remote endpoint. */
+  const syncLocked = async (config, { clearSessionAwaiting = false } = {}) => {
     const target = resolveTarget(config);
-    await ensureBootedLocked(bootTargetFallback ?? target);
+    await ensureBootedLocked();
+    if (clearSessionAwaiting) sessionAwaitingTargetFp = null;
+    if (!bootSecretVerified || !state) {
+      return { target, rawKey: '', currentFp: null, secretUnavailable: true };
+    }
     const secretRes = await readCurrentSecret();
-    if (!secretRes.ok || !state) {
+    if (!secretRes.ok) {
       return { target, rawKey: '', currentFp: null, secretUnavailable: true };
     }
     const rawKey = secretRes.value;
     const currentFp = fingerprintApiKey(state.salt, rawKey);
 
     if (!currentFp) {
+      sessionAwaitingTargetFp = null;
       if (state.keyFp !== null || state.targetId !== null) {
         await persist({ v: BINDING_VERSION, salt: state.salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
       }
@@ -318,37 +348,32 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
     }
 
     if (currentFp !== state.keyFp) {
-      // User entered a brand-new API key (fingerprint changed): bind to current remote endpoint, or stay passwordless on local.
-      if (target.ok && !target.isLocal) {
-        await persist({
-          v: BINDING_VERSION,
-          salt: state.salt,
-          keyFp: currentFp,
-          targetId: target.targetId,
-          origin: target.origin,
-          label: target.label,
-          localAuth: false,
-          awaitingTarget: false,
-          updatedAt: Date.now(),
-        });
-      } else {
-        await persist({
-          v: BINDING_VERSION,
-          salt: state.salt,
-          keyFp: currentFp,
-          targetId: null,
-          origin: null,
-          label: null,
-          localAuth: false,
-          awaitingTarget: !target.ok && target.code === 'no-endpoint',
-          updatedAt: Date.now(),
-        });
-      }
+      // Secret changed outside an explicit user save event: quarantine as pending confirmation rather than silently binding!
+      sessionAwaitingTargetFp = null;
+      await persist({
+        v: BINDING_VERSION,
+        salt: state.salt,
+        keyFp: currentFp,
+        targetId: UNCONFIRMED_KEY_TARGET,
+        origin: null,
+        label: null,
+        localAuth: false,
+        awaitingTarget: false,
+        updatedAt: Date.now(),
+      });
       return { target, rawKey, currentFp, secretUnavailable: false };
     }
 
-    // Same API key as before: ONLY auto-bind if this brand-new key was typed while URL was still empty in this session.
-    if (state.awaitingTarget && state.targetId === null && target.ok && !target.isLocal) {
+    // Complete one-time binding ONLY if the user explicitly saved a new key while URL was empty earlier in this active session.
+    if (
+      sessionAwaitingTargetFp
+      && sessionAwaitingTargetFp === currentFp
+      && state.targetId === null
+      && target.ok
+      && !target.isLocal
+      && isAllowedTransportUrl(target.origin)
+    ) {
+      sessionAwaitingTargetFp = null;
       await persist({
         v: BINDING_VERSION,
         salt: state.salt,
@@ -368,7 +393,10 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
     if (!target.ok) {
       return { allowed: false, code: target.code, apiKey: null, omitAuth: true, target, message: target.error };
     }
-    if (secretUnavailable || !state) {
+    if (!isAllowedTransportUrl(target.origin)) {
+      return { allowed: false, code: 'insecure-http', apiKey: null, omitAuth: true, target, message: INSECURE_HTTP_ERROR };
+    }
+    if (secretUnavailable || !state || !bootSecretVerified) {
       return {
         allowed: false,
         code: 'secret-unavailable',
@@ -383,6 +411,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         currentFp
         && state.localAuth
         && state.keyFp === currentFp
+        && !isUnconfirmedMarker(state.targetId)
         && state.targetId === target.targetId
         && state.origin === target.origin,
       );
@@ -407,7 +436,12 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         message: '尚未填写 API 密钥（本机免密服务请选择 Ollama / LM Studio 或填写 localhost 地址）',
       };
     }
-    if (state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+    if (
+      state.keyFp === currentFp
+      && !isUnconfirmedMarker(state.targetId)
+      && state.targetId === target.targetId
+      && state.origin === target.origin
+    ) {
       return {
         allowed: true,
         code: 'bound-match',
@@ -419,30 +453,30 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         message: '',
       };
     }
+    const unverifiedOrigin = isUnconfirmedMarker(state.targetId) || !state.origin;
     return {
       allowed: false,
       code: 'key-unconfirmed',
       apiKey: null,
       omitAuth: true,
       target,
+      unverifiedOrigin,
       previousOrigin: state.origin,
       previousLabel: state.label,
-      message: formatUnconfirmedMessage(target, state.label || state.origin),
+      message: formatUnconfirmedMessage(target, state.label || state.origin, unverifiedOrigin),
     };
   };
 
-  let bootTargetSnapshot = null;
-
   return {
-    /** Captures initial startup endpoint synchronously before any `settings.onChange` can mutate it. */
-    boot(initialConfig) {
-      bootTargetSnapshot = resolveTarget(initialConfig);
+    /** Captures initial startup secret snapshot immediately before any user settings events fire. */
+    boot() {
       if (!isMainContext()) return Promise.resolve();
-      return withLock(() => ensureBootedLocked(bootTargetSnapshot));
+      initialBootSecretPromise ??= readCurrentSecret();
+      return withLock(() => ensureBootedLocked());
     },
 
     /** Authorizes an outbound AI operation for `config`; returns `{ allowed, code, apiKey, omitAuth, target, message }`. */
-    authorize(config) {
+    authorize(config, options = {}) {
       if (!isMainContext()) {
         const target = resolveTarget(config);
         return Promise.resolve({
@@ -454,7 +488,92 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
           message: '导出或预览窗口不发起在线 AI 请求',
         });
       }
-      return withLock(async () => evaluateDecision(await syncLocked(config, bootTargetSnapshot)));
+      return withLock(async () => evaluateDecision(await syncLocked(config, options)));
+    },
+
+    /** Explicit user-initiated secret save/clear event from `folium.secrets.subscribe`: binds newly saved key to active remote HTTPS target. */
+    bindSavedSecret(config) {
+      if (!isMainContext()) {
+        const target = resolveTarget(config);
+        return Promise.resolve({
+          allowed: false,
+          code: 'not-main-context',
+          apiKey: null,
+          omitAuth: true,
+          target,
+          message: '导出或预览窗口不发起在线 AI 请求',
+        });
+      }
+      return withLock(async () => {
+        const target = resolveTarget(config);
+        await ensureBootedLocked();
+        if (!bootSecretVerified || !state) {
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
+        }
+        const secretRes = await readCurrentSecret();
+        if (!secretRes.ok) {
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
+        }
+        const rawKey = secretRes.value;
+        const currentFp = fingerprintApiKey(state.salt, rawKey);
+        if (!currentFp) {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: null,
+            targetId: null,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+          return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: false });
+        }
+
+        if (target.ok && !target.isLocal && isAllowedTransportUrl(target.origin)) {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: target.targetId,
+            origin: target.origin,
+            label: target.label,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        } else if (!target.ok && target.code === 'no-endpoint') {
+          sessionAwaitingTargetFp = currentFp;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: null,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        } else {
+          sessionAwaitingTargetFp = null;
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: UNCONFIRMED_KEY_TARGET,
+            origin: null,
+            label: null,
+            localAuth: false,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        }
+        return evaluateDecision({ target, rawKey, currentFp, secretUnavailable: false });
+      });
     },
 
     /** Explicit user-initiated confirmation: binds the current API key's salted HMAC to the active endpoint target. */
@@ -469,12 +588,15 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       }
       return withLock(async () => {
         const target = resolveTarget(config);
-        await ensureBootedLocked(bootTargetSnapshot ?? target);
+        await ensureBootedLocked();
         if (!target.ok) {
           return { ok: false, code: target.code, target, message: target.error };
         }
+        if (!isAllowedTransportUrl(target.origin)) {
+          return { ok: false, code: 'insecure-http', target, message: INSECURE_HTTP_ERROR };
+        }
         const secretRes = await readCurrentSecret();
-        if (!secretRes.ok || !state) {
+        if (!secretRes.ok || !state || !bootSecretVerified) {
           return { ok: false, code: 'secret-unavailable', target, message: '暂时无法读取加密密钥库，请稍后重试' };
         }
         const currentFp = fingerprintApiKey(state.salt, secretRes.value);
@@ -484,9 +606,16 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
           }
           return { ok: false, code: 'no-key', target, message: '当前尚未填写 API 密钥，请先在设置中填写 API 密钥' };
         }
-        if (!target.isLocal && state.keyFp === currentFp && state.targetId === target.targetId && state.origin === target.origin) {
+        if (
+          !target.isLocal
+          && state.keyFp === currentFp
+          && !isUnconfirmedMarker(state.targetId)
+          && state.targetId === target.targetId
+          && state.origin === target.origin
+        ) {
           return { ok: true, code: 'already-bound', target, message: `当前密钥已绑定至「${target.label}」，无需重复确认` };
         }
+        sessionAwaitingTargetFp = null;
         await persist({
           v: BINDING_VERSION,
           salt: state.salt,
@@ -530,16 +659,25 @@ export const createGatedFetch = (rawFetch, decision) => {
     };
   }
   const { target, omitAuth, apiKey, boundOrigin, boundTargetId } = decision;
+  if (!isAllowedTransportUrl(target.origin)) {
+    return async () => {
+      throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
+    };
+  }
 
   return async (requestUrl, init = {}) => {
+    const rawUrlStr = String(requestUrl ?? '');
     let parsed;
     try {
-      parsed = new URL(String(requestUrl));
+      parsed = new URL(rawUrlStr);
     } catch {
       throw createFirewallError('请求地址格式无效', 'invalid-url');
     }
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || !parsed.hostname) {
       throw createFirewallError('请求协议或内嵌凭据不合法', 'invalid-protocol');
+    }
+    if (parsed.protocol === 'http:' && (!isLoopbackHostname(parsed.hostname) || !isSecureTransportUrl(rawUrlStr))) {
+      throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
     }
     if (parsed.origin !== target.origin || !(parsed.pathname === target.basePath || parsed.pathname.startsWith(`${target.basePath}/`))) {
       throw createFirewallError(`安全拦截：请求目标（${parsed.origin}${parsed.pathname}）与已授权接口来源（${target.canonicalUrl}）不一致`, 'origin-mismatch');
@@ -557,6 +695,9 @@ export const createGatedFetch = (rawFetch, decision) => {
       return lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key';
     });
     if (hasAuthHeader) {
+      if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+        throw createFirewallError(INSECURE_HTTP_ERROR, 'insecure-http');
+      }
       if (omitAuth || !apiKey || boundOrigin !== parsed.origin || boundTargetId !== target.targetId) {
         throw createFirewallError('安全拦截：禁止向未绑定来源附带授权请求头', 'auth-header-blocked');
       }
