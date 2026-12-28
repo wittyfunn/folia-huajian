@@ -8,7 +8,7 @@ const AUDIO_INDEX = 'audIndex';
 const INDEX_KEY = 'index';
 const MAX_SONGS = 500;
 
-export const createStore = (storage, log) => {
+export const createStore = (storage, log, { readOnly = false } = {}) => {
   let index = null; // direction song keys, most recent first
   let audioIndex = null; // audio snapshot song keys, most recent first
 
@@ -20,6 +20,7 @@ export const createStore = (storage, log) => {
     }
   };
   const safeDelete = (key) => {
+    if (readOnly) return Promise.resolve();
     try {
       return Promise.resolve(storage.delete(key)).catch(() => {});
     } catch {
@@ -27,6 +28,7 @@ export const createStore = (storage, log) => {
     }
   };
   const rawSet = (key, value) => {
+    if (readOnly) return Promise.resolve();
     try {
       return Promise.resolve(storage.set(key, value));
     } catch (error) {
@@ -50,6 +52,7 @@ export const createStore = (storage, log) => {
 
   /* A write past the 1 MB cap fails: drop the oldest third of both audio and direction caches and retry. */
   const safeSet = async (key, value) => {
+    if (readOnly) return;
     try {
       await rawSet(key, value);
     } catch (error) {
@@ -85,10 +88,12 @@ export const createStore = (storage, log) => {
     /** `{ fp, d, at }`: the lyric fingerprint it was made for, the direction, when. */
     getDirection: async (songKey) => (songKey ? (await safeGet(`${SONG_PREFIX}${songKey}`)) ?? null : null),
     putDirection: async (songKey, fingerprint, direction) => {
+      if (readOnly) return;
       await safeSet(`${SONG_PREFIX}${songKey}`, { fp: fingerprint, d: direction, at: Date.now() });
       await touchList(await loadIndex(), INDEX_KEY, SONG_PREFIX, songKey);
     },
     forget: async (songKey) => {
+      if (readOnly) return;
       await safeDelete(`${SONG_PREFIX}${songKey}`);
       const keys = await loadIndex();
       const at = keys.indexOf(songKey);
@@ -100,6 +105,7 @@ export const createStore = (storage, log) => {
     /** Tempo and key heard for a song (`{ f: features, s: rhythm snapshot }`), kept for the last MAX_SONGS songs. */
     getAudio: async (songKey) => (songKey ? (await safeGet(`${AUDIO_PREFIX}${songKey}`)) ?? null : null),
     putAudio: async (songKey, record) => {
+      if (readOnly) return;
       await safeSet(`${AUDIO_PREFIX}${songKey}`, record);
       await touchList(await loadAudioIndex(), AUDIO_INDEX, AUDIO_PREFIX, songKey);
     },

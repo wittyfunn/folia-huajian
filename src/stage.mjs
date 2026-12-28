@@ -605,11 +605,13 @@ export const mountStage = ({ folium, container, ctx, director }) => {
           trail: [...trail],
         };
         folium.log.error('花笺渲染出错（已自动恢复）', { message, first: record.stack.split('\n').slice(0, 3).join(' | ') });
-        Promise.resolve(folium.storage.get('diag')).then((old) => {
-          const list = Array.isArray(old) ? old : [];
-          list.push(record);
-          return folium.storage.set('diag', list.slice(-8));
-        }).catch(() => {});
+        if (folium.env?.context === 'main') {
+          Promise.resolve(folium.storage.get('diag')).then((old) => {
+            const list = Array.isArray(old) ? old : [];
+            list.push(record);
+            return folium.storage.set('diag', list.slice(-8));
+          }).catch(() => {});
+        }
       }
       // An exception inside a render leaves PixiJS's queue of pending updates half processed;
       // left alone, every later frame fails on it. Force a clean rebuild of the instructions.

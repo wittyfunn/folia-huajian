@@ -5114,9 +5114,9 @@ check('v2.0.2 security #476 round-2 (3/4): legacy upgrade without keyBinding (Pr
 check('v2.0.2 security #476 round-2 (4/4): startup keyBinding fingerprint mismatch quarantine & deadlock-free fresh key onboarding', async () => {
   const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
   const { createStore } = await import('../src/store.mjs');
-  const { fingerprintApiKey } = await import('../src/security.mjs');
+  const { computeBindingMac, fingerprintApiKey } = await import('../src/security.mjs');
 
-  // Part 1: Existing `keyBinding` in storage bound to `https://api.openai.com/v1` for `KEY_1`,
+  // Part 1: Existing `keyBinding` in storage bound to `https://api.openai.com/v1` for `KEY_1` (with valid `bindingMac`),
   //         but at startup `secrets.get('apiKey')` returns a DIFFERENT `KEY_2` (fingerprint mismatch)!
   const SALT = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   const KEY_1 = 'sk-placeholder-original-bound-key-404A';
@@ -5131,6 +5131,7 @@ check('v2.0.2 security #476 round-2 (4/4): startup keyBinding fingerprint mismat
       origin: 'https://api.openai.com',
       label: 'OpenAI (https://api.openai.com)',
       localAuth: false,
+      bindingMac: computeBindingMac(SALT, KEY_1, { targetId: 'https://api.openai.com/v1', origin: 'https://api.openai.com', localAuth: false }),
       awaitingTarget: false,
       updatedAt: Date.now() - 60000,
     }],
@@ -5291,6 +5292,549 @@ check('v2.0.2 security #476 round-2 (4/4): startup keyBinding fingerprint mismat
     assert.equal(badRep.code, 'key-unconfirmed');
     assert.equal(badHits, 0);
     badDir.dispose();
+  }
+});
+
+check('v2.0.2 blind-review red-team (1/5) [P0-1]: secrets.subscribe initial replay & same-fingerprint notifications never auto-bind unconfirmed key', async () => {
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const KEY_A = 'sk-placeholder-redteam-p01-leftover-A';
+  const KEY_B = 'sk-placeholder-redteam-p01-brandnew-B';
+  let currentSecret = KEY_A;
+  const secretListeners = new Set();
+  const outbound = [];
+  const mem = new Map();
+
+  const sectionValues = {
+    ai: true,
+    prefetch: true,
+    provider: 'openai',
+    baseUrl: '',
+    model: 'gpt-4o-mini',
+    confirmKeyOrigin: false,
+    thinking: 'auto',
+    temperature: 0.3,
+  };
+  const sectionListeners = new Set();
+  const section = {
+    settings: {
+      get: () => ({ ...sectionValues }),
+      set: (patch) => {
+        Object.assign(sectionValues, patch);
+        sectionListeners.forEach((l) => l());
+      },
+      onChange: (l) => {
+        sectionListeners.add(l);
+        return () => sectionListeners.delete(l);
+      },
+    },
+  };
+  const getCfg = () => ({
+    ai: sectionValues.ai !== false,
+    prefetch: sectionValues.prefetch !== false,
+    provider: String(sectionValues.provider ?? 'custom'),
+    baseUrl: String(sectionValues.baseUrl ?? '').trim(),
+    model: String(sectionValues.model ?? '').trim(),
+    thinking: 'auto',
+    temperature: 0.3,
+  });
+
+  const ans = { summary: '安全放行', primaryScene: 'lumiere', contrastScene: null, valence: 0.56, energy: 0.42, warmth: 0.55, palette: ['#f0e4d2', '#c8d8ee'], weather: 'dust', motif: 'botanical', sections: [] };
+  const folium = {
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {} },
+    secrets: {
+      get: async () => currentSecret,
+      has: async () => Boolean(currentSecret),
+      // Hostile/eager subscribe behavior: replays `'apiKey'` both synchronously AND on a microtask at registration!
+      subscribe: (fn) => {
+        secretListeners.add(fn);
+        fn('apiKey');
+        queueMicrotask(() => fn('apiKey'));
+        return () => secretListeners.delete(fn);
+      },
+    },
+    net: {
+      fetch: async (url, init) => {
+        outbound.push({ url, auth: init?.headers?.Authorization ?? null });
+        const payload = { choices: [{ message: { content: JSON.stringify(ans) }, finish_reason: 'stop' }], usage: { prompt_tokens: 40, completion_tokens: 20 } };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+    playback: {
+      getState: () => ({ song: SONGS.ballad.song }),
+      getLoopMode: () => 'off',
+      getQueue: () => ({ kind: 'queue', currentIndex: 0, length: 1, items: [{ index: 0, song: SONGS.ballad.song }] }),
+    },
+    omni: {},
+  };
+
+  const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: getCfg, retryDelayMs: 5, prefetchDelayMs: 10 });
+  const dispose = wireAiControlPlane({ folium, section, getConfig: getCfg, director, command() {} });
+  const h = director.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: true });
+  await new Promise((r) => setTimeout(r, 45));
+
+  // 1. Eager initial `secrets.subscribe` replays + repeated same-key notifications MUST NOT bind `KEY_A` to `openai`!
+  secretListeners.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(h.entry.status, 'key-unconfirmed');
+  assert.equal(mem.get('keyBinding')?.origin, null);
+  const blockedTest = await director.testConnection();
+  assert.equal(blockedTest.blocked, true);
+  assert.equal(blockedTest.code, 'key-unconfirmed');
+  assert.ok(blockedTest.chatError.includes('请更换新密钥（或先清空再重填）'), blockedTest.chatError);
+  assert.equal(outbound.length, 0, `secrets.subscribe replay leaked ${outbound.length} requests!`);
+
+  // Also verify empty-URL same-key `subscribe` replay does NOT arm `sessionAwaitingTargetFp`!
+  section.settings.set({ provider: 'custom', baseUrl: '' });
+  await new Promise((r) => setTimeout(r, 20));
+  secretListeners.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 20));
+  section.settings.set({ provider: 'openrouter' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal((await director.testConnection()).code, 'key-unconfirmed');
+  assert.equal(outbound.length, 0, 'same-key replay under empty URL armed sessionAwaitingTargetFp!');
+
+  // 2. Clear-then-re-enter same key (`KEY_A -> '' -> KEY_A`) legitimately binds!
+  currentSecret = '';
+  secretListeners.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(mem.get('keyBinding')?.keyFp, null);
+  currentSecret = KEY_A;
+  secretListeners.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(h.entry.status, 'ai');
+  assert.ok(outbound.length >= 1 && outbound.every((r) => r.url.startsWith('https://openrouter.ai/') && r.auth === `Bearer ${KEY_A}`));
+
+  // 3. Switch from bound `openrouter` to `deepseek`, fire a no-op same-key `subscribe` notification -> MUST STILL block `deepseek`,
+  //    then genuinely change key to `KEY_B` -> binds `deepseek`!
+  outbound.length = 0;
+  section.settings.set({ provider: 'deepseek' });
+  await new Promise((r) => setTimeout(r, 25));
+  secretListeners.forEach((fn) => fn('apiKey')); // Same `KEY_A`!
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal((await director.testConnection()).code, 'key-unconfirmed');
+  assert.equal(mem.get('keyBinding')?.origin, 'https://openrouter.ai', 'same-key notification overwrote previous bound origin!');
+  assert.equal(outbound.length, 0);
+
+  currentSecret = KEY_B;
+  secretListeners.forEach((fn) => fn('apiKey'));
+  await new Promise((r) => setTimeout(r, 30));
+  const okNew = await director.testConnection();
+  assert.equal(okNew.blocked, false);
+  assert.ok(outbound.length >= 1 && outbound.every((r) => r.url.startsWith('https://api.deepseek.com/') && r.auth === `Bearer ${KEY_B}`));
+
+  h.detach();
+  dispose();
+});
+
+check('v2.0.2 blind-review red-team (2/5) [P1-1]: joint salted bindingMac authenticates origin, targetId & localAuth against plaintext storage tampering', async () => {
+  const { createDirector } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  const KEY_VICTIM = 'sk-placeholder-dpapi-protected-p11-victim';
+  const mem = new Map();
+  const netCalls = [];
+  let cfg = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 };
+
+  const makeFolium = (storageMap) => ({
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: { get: async () => KEY_VICTIM, has: async () => true },
+    net: {
+      fetch: async (url, init) => {
+        netCalls.push({ url, headers: { ...(init?.headers ?? {}) } });
+        const payload = { choices: [{ message: { content: '{"ok":true,"word":"星夜"}' }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: {
+      get: async (k) => (storageMap.has(k) ? structuredClone(storageMap.get(k)) : undefined),
+      set: async (k, v) => storageMap.set(k, structuredClone(v)),
+      delete: async (k) => storageMap.delete(k),
+    },
+    playback: {},
+    omni: {},
+  });
+
+  // Legitimately bind `KEY_VICTIM` to `https://api.deepseek.com/v1` and capture the persisted record.
+  const f0 = makeFolium(mem);
+  const dir0 = createDirector({ folium: f0, store: createStore(f0.storage, f0.log), getConfig: () => cfg });
+  await dir0.confirmKeyOrigin();
+  assert.equal((await dir0.testConnection()).blocked, false);
+  const legitBinding = structuredClone(mem.get('keyBinding'));
+  assert.ok(typeof legitBinding?.bindingMac === 'string' && legitBinding.bindingMac.startsWith('hmac-sha256:'));
+  assert.equal(JSON.stringify(legitBinding).includes(KEY_VICTIM), false);
+  dir0.dispose();
+  netCalls.length = 0;
+
+  // Attack A: Attacker edits plaintext `origin` & `targetId` to `https://evil.attacker.example/v1` while keeping `salt`, `keyFp`, `bindingMac`.
+  {
+    const tamperedMem = new Map([['keyBinding', {
+      ...legitBinding,
+      origin: 'https://evil.attacker.example',
+      targetId: 'https://evil.attacker.example/v1',
+      label: 'Evil Relay',
+    }]]);
+    cfg = { ...cfg, provider: 'custom', baseUrl: 'https://evil.attacker.example/v1' };
+    const fA = makeFolium(tamperedMem);
+    const dirA = createDirector({ folium: fA, store: createStore(fA.storage, fA.log), getConfig: () => cfg });
+    const repA = await dirA.testConnection();
+    assert.equal(repA.blocked, true, 'plaintext origin/targetId tampering bypassed bindingMac!');
+    assert.equal(repA.code, 'key-unconfirmed');
+    assert.equal(netCalls.length, 0);
+    assert.equal(tamperedMem.get('keyBinding')?.origin, null);
+    assert.equal(tamperedMem.get('keyBinding')?.bindingMac, null);
+    dirA.dispose();
+  }
+
+  // Attack B: Attacker strips `bindingMac` (downgrade to pre-MAC record format) while pointing to `https://evil.attacker.example/v1`.
+  {
+    const stripped = { ...legitBinding, origin: 'https://evil.attacker.example', targetId: 'https://evil.attacker.example/v1' };
+    delete stripped.bindingMac;
+    const strippedMem = new Map([['keyBinding', stripped]]);
+    cfg = { ...cfg, provider: 'custom', baseUrl: 'https://evil.attacker.example/v1' };
+    const fB = makeFolium(strippedMem);
+    const dirB = createDirector({ folium: fB, store: createStore(fB.storage, fB.log), getConfig: () => cfg });
+    const repB = await dirB.testConnection();
+    assert.equal(repB.blocked, true, 'missing bindingMac bypassed startup authentication!');
+    assert.equal(repB.code, 'key-unconfirmed');
+    assert.equal(netCalls.length, 0);
+    dirB.dispose();
+  }
+
+  // Attack C: Attacker flips `localAuth: true` and sets `origin: 'http://127.0.0.1:11434'` hoping a local listener steals `Bearer KEY_VICTIM`!
+  {
+    const localTamperedMem = new Map([['keyBinding', {
+      ...legitBinding,
+      origin: 'http://127.0.0.1:11434',
+      targetId: 'http://127.0.0.1:11434/v1',
+      localAuth: true,
+    }]]);
+    cfg = { ...cfg, provider: 'custom', baseUrl: 'http://127.0.0.1:11434/v1' };
+    const fC = makeFolium(localTamperedMem);
+    const dirC = createDirector({ folium: fC, store: createStore(fC.storage, fC.log), getConfig: () => cfg });
+    const repC = await dirC.testConnection();
+    assert.equal(repC.blocked, false);
+    assert.equal(repC.authMode, 'local-no-auth', 'tampered localAuth=true forced Authorization header onto loopback!');
+    assert.ok(netCalls.length >= 1 && netCalls.every((c) => !Object.hasOwn(c.headers, 'Authorization')));
+    netCalls.length = 0;
+    dirC.dispose();
+  }
+
+  // Attack D: Same-origin path prefix swap (`/v1` -> `/v2` on `https://api.deepseek.com`) without knowing `KEY_VICTIM`.
+  {
+    const pathTamperedMem = new Map([['keyBinding', {
+      ...legitBinding,
+      targetId: 'https://api.deepseek.com/v2',
+    }]]);
+    cfg = { ...cfg, provider: 'custom', baseUrl: 'https://api.deepseek.com/v2' };
+    const fD = makeFolium(pathTamperedMem);
+    const dirD = createDirector({ folium: fD, store: createStore(fD.storage, fD.log), getConfig: () => cfg });
+    const repD = await dirD.testConnection();
+    assert.equal(repD.blocked, true, 'tampered targetId path bypassed bindingMac!');
+    assert.equal(repD.code, 'key-unconfirmed');
+    assert.equal(netCalls.length, 0);
+    dirD.dispose();
+  }
+});
+
+check('v2.0.2 blind-review red-team (3/5) [P1-2]: sessionAwaitingTargetFp immediately revokes upon leaving no-endpoint for loopback or invalid URL', async () => {
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  for (const intermediatePatch of [
+    { provider: 'ollama' },
+    { baseUrl: 'http://192.168.1.50:11434/v1' },
+    { baseUrl: 'not a valid url' },
+  ]) {
+    const mem = new Map();
+    const remoteReqs = [];
+    let freshSecret = '';
+    const secretSubs = new Set();
+    const values = {
+      ai: true,
+      prefetch: false,
+      provider: 'custom',
+      baseUrl: '',
+      model: 'qwen2.5:7b',
+      confirmKeyOrigin: false,
+      thinking: 'none',
+      temperature: 0.3,
+    };
+    const listeners = new Set();
+    const section = {
+      settings: {
+        get: () => ({ ...values }),
+        set: (patch) => {
+          Object.assign(values, patch);
+          listeners.forEach((l) => l());
+        },
+        onChange: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+      },
+    };
+    const getCfg = () => ({
+      ai: true,
+      prefetch: false,
+      provider: String(values.provider ?? 'custom'),
+      baseUrl: String(values.baseUrl ?? '').trim(),
+      model: String(values.model ?? '').trim(),
+      thinking: 'none',
+      temperature: 0.3,
+    });
+    const folium = {
+      env: { context: 'main' },
+      log: { info() {}, warn() {}, error() {} },
+      ui: { toast() {} },
+      secrets: {
+        get: async () => freshSecret,
+        has: async () => Boolean(freshSecret),
+        subscribe: (fn) => {
+          secretSubs.add(fn);
+          return () => secretSubs.delete(fn);
+        },
+      },
+      net: {
+        fetch: async (url, init) => {
+          if (!url.includes('localhost')) remoteReqs.push({ url, auth: init?.headers?.Authorization ?? null });
+          const payload = { choices: [{ message: { content: '{"ok":true,"word":"清风"}' }, finish_reason: 'stop' }], usage: {} };
+          return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+        },
+      },
+      storage: { get: async (k) => mem.get(k), set: async (k, v) => mem.set(k, structuredClone(v)), delete: async (k) => mem.delete(k) },
+      playback: {},
+      omni: {},
+    };
+
+    const director = createDirector({ folium, store: createStore(folium.storage, folium.log), getConfig: getCfg, retryDelayMs: 5 });
+    const dispose = wireAiControlPlane({ folium, section, getConfig: getCfg, director, command() {} });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Step 1: Save a brand-new key while endpoint is still empty (`no-endpoint`):
+    freshSecret = 'sk-placeholder-redteam-p12-awaiting';
+    secretSubs.forEach((fn) => fn('apiKey'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(mem.get('keyBinding')?.targetId, null);
+
+    // Step 2: Single-field change to local `ollama` OR invalid/HTTP URL -> MUST immediately revoke `sessionAwaitingTargetFp`!
+    section.settings.set(intermediatePatch);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mem.get('keyBinding')?.targetId, '__unconfirmed_key__', `intermediate ${JSON.stringify(intermediatePatch)} left sessionAwaitingTargetFp dangling!`);
+
+    // Step 3: Later single-field switch to remote `openrouter` MUST require confirmation and send 0 remote requests!
+    if (values.baseUrl) {
+      section.settings.set({ baseUrl: 'https://openrouter.ai/api/v1' });
+    } else {
+      section.settings.set({ provider: 'openrouter' });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    const rep = await director.testConnection();
+    assert.equal(rep.blocked, true, `dangling sessionAwaitingTargetFp auto-bound openrouter after ${JSON.stringify(intermediatePatch)}!`);
+    assert.equal(rep.code, 'key-unconfirmed');
+    assert.equal(remoteReqs.length, 0);
+    dispose();
+  }
+});
+
+check('v2.0.2 blind-review red-team (4/5) [P2-1]: export context enforces physical 0-write read-only isolation & secrets.get transient null with has=true fails closed', async () => {
+  const fs = await import('node:fs');
+  const { createDirector, wireAiControlPlane } = await import('../src/director.mjs');
+  const { createStore } = await import('../src/store.mjs');
+
+  // Verify `src/stage.mjs` guards diagnostic storage writes strictly on `folium.env?.context === 'main'`:
+  const stageSrc = fs.readFileSync(new URL('../src/stage.mjs', import.meta.url), 'utf8');
+  assert.ok(/if\s*\(\s*folium\.env\?\.context\s*===\s*['"]main['"]\s*\)\s*\{\s*Promise\.resolve\(folium\.storage\.get\(['"]diag['"]\)\)/.test(stageSrc), 'stage.mjs diag write must be guarded by folium.env?.context === "main"');
+
+  // Part A: `export` context readOnly store & control-plane short-circuit -> 0 storage writes, 0 settings.set, 0 subscribe!
+  const sharedMem = new Map([['preExistingKey', { intact: true }]]);
+  const exportWrites = [];
+  let settingsSetCalls = 0;
+  let settingsOnChangeCalls = 0;
+  let secretsSubscribeCalls = 0;
+
+  const exportStorage = {
+    get: async (k) => (sharedMem.has(k) ? structuredClone(sharedMem.get(k)) : undefined),
+    set: async (k, v) => {
+      exportWrites.push({ op: 'set', k, v });
+      sharedMem.set(k, structuredClone(v));
+    },
+    delete: async (k) => {
+      exportWrites.push({ op: 'delete', k });
+      sharedMem.delete(k);
+    },
+  };
+
+  const exportFolium = {
+    env: { context: 'export' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: {
+      get: async () => { throw new Error('export must not read secrets'); },
+      has: async () => { throw new Error('export must not check secrets'); },
+      subscribe: () => {
+        secretsSubscribeCalls += 1;
+        return () => {};
+      },
+    },
+    net: { fetch: async () => { throw new Error('export must not fetch'); } },
+    storage: exportStorage,
+    playback: {},
+    omni: {},
+  };
+
+  const roStore = createStore(exportStorage, exportFolium.log, { readOnly: exportFolium.env.context !== 'main' });
+  await roStore.putDirection('song:1', 'fp1', { v: 3, summary: 'no-op' });
+  await roStore.putAudio('song:1', { f: { bpm: 120 }, s: {} });
+  await roStore.forget('song:1');
+  await roStore.set('diag', [{ err: 1 }]);
+  assert.equal(exportWrites.length, 0, `readOnly store leaked ${exportWrites.length} writes in export context!`);
+
+  const exportSection = {
+    settings: {
+      get: () => ({ ai: true, prefetch: true, provider: 'deepseek', baseUrl: '', model: 'm', confirmKeyOrigin: true }),
+      set: () => { settingsSetCalls += 1; },
+      onChange: () => {
+        settingsOnChangeCalls += 1;
+        return () => {};
+      },
+    },
+  };
+  const exportDir = createDirector({ folium: exportFolium, store: roStore, getConfig: () => ({ ai: true, prefetch: true, provider: 'deepseek', baseUrl: '', model: 'm', thinking: 'auto', temperature: 0.3 }) });
+  const disposeExport = wireAiControlPlane({ folium: exportFolium, section: exportSection, getConfig: () => ({ ai: true, provider: 'deepseek', baseUrl: '', model: 'm' }), director: exportDir, command() {} });
+  const hExport = exportDir.attach({ song: SONGS.ballad.song, lines: SONGS.ballad.lines, theme: SONGS.ballad.theme, duration: 180, live: false });
+  hExport.setAudio({ bpm: 90, confidence: 0.9, heard: 25 }, {}, 25);
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(settingsSetCalls, 0, 'export context must not mutate shared section.settings');
+  assert.equal(settingsOnChangeCalls, 0, 'export context must not subscribe section.settings.onChange');
+  assert.equal(secretsSubscribeCalls, 0, 'export context must not call folium.secrets.subscribe');
+  assert.equal(exportWrites.length, 0, 'export context wrote to shared storage');
+  disposeExport();
+
+  // Part B: `secrets.get` returns `null` (without throwing) while `secrets.has('apiKey') === true` (transient undecryptable credential store):
+  const KEY_PROD = 'sk-placeholder-dpapi-transient-null-p21';
+  const mainMem = new Map();
+  let secretMode = 'normal'; // 'normal' | 'transient-null' | 'genuinely-cleared'
+  let netHits = 0;
+  let cfg = { ai: true, prefetch: false, provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', thinking: 'auto', temperature: 0.3 };
+
+  const mkMainFolium = () => ({
+    env: { context: 'main' },
+    log: { info() {}, warn() {}, error() {} },
+    secrets: {
+      get: async () => (secretMode === 'normal' ? KEY_PROD : null),
+      has: async () => (secretMode !== 'genuinely-cleared'),
+    },
+    net: {
+      fetch: async () => {
+        netHits += 1;
+        const payload = { choices: [{ message: { content: '{"ok":true,"word":"晨曦"}' }, finish_reason: 'stop' }], usage: {} };
+        return { ok: true, status: 200, headers: {}, text: () => JSON.stringify(payload), json: () => payload };
+      },
+    },
+    storage: { get: async (k) => (mainMem.has(k) ? structuredClone(mainMem.get(k)) : undefined), set: async (k, v) => mainMem.set(k, structuredClone(v)), delete: async (k) => mainMem.delete(k) },
+    playback: {},
+    omni: {},
+  });
+
+  const f1 = mkMainFolium();
+  const dir1 = createDirector({ folium: f1, store: createStore(f1.storage, f1.log), getConfig: () => cfg });
+  await dir1.confirmKeyOrigin();
+  assert.equal((await dir1.testConnection()).blocked, false);
+  const boundSnapshot = JSON.stringify(mainMem.get('keyBinding'));
+  assert.ok(boundSnapshot.includes('https://api.deepseek.com') && boundSnapshot.includes('bindingMac'));
+
+  // Enter transient undecryptable `null` (`get() -> null`, `has() -> true`) both in live session AND across a cold restart!
+  netHits = 0;
+  secretMode = 'transient-null';
+  assert.equal((await dir1.testConnection()).code, 'secret-unavailable');
+  assert.equal(JSON.stringify(mainMem.get('keyBinding')), boundSnapshot, 'live transient null wiped keyBinding!');
+  dir1.dispose();
+
+  const f2 = mkMainFolium();
+  const dir2 = createDirector({ folium: f2, store: createStore(f2.storage, f2.log), getConfig: () => cfg });
+  assert.equal((await dir2.testConnection()).code, 'secret-unavailable');
+  assert.equal(JSON.stringify(mainMem.get('keyBinding')), boundSnapshot, 'cold-boot transient null wiped keyBinding!');
+  assert.equal(netHits, 0);
+
+  // Credential store unlocks (`secretMode = 'normal'`) -> original `deepseek` binding works seamlessly, while `openai` still blocks!
+  secretMode = 'normal';
+  assert.equal((await dir2.testConnection()).blocked, false);
+  assert.ok(netHits >= 1);
+  netHits = 0;
+  cfg = { ...cfg, provider: 'openai' };
+  assert.equal((await dir2.testConnection()).code, 'key-unconfirmed');
+  assert.equal(netHits, 0);
+
+  // Genuine clear (`get() -> null`, `has() -> false`) properly clears binding and reports `no-key`:
+  secretMode = 'genuinely-cleared';
+  assert.equal((await dir2.testConnection()).code, 'no-key');
+  assert.equal(mainMem.get('keyBinding')?.keyFp, null);
+  dir2.dispose();
+});
+
+check('v2.0.2 blind-review red-team (5/5) [P2-2]: strict rawHost literal match blocks leading-zero octal IPv4 & uncompressed IPv6 loopback HTTP', async () => {
+  const { endpointUrl, isLoopbackHostname, isSecureTransportUrl, parseEndpointBase, resolveEndpointTarget } = await import('../src/providers.mjs');
+  const { createGatedFetch } = await import('../src/security.mjs');
+  const { chatJson, headersFor } = await import('../src/llm.mjs');
+
+  const nonCanonicalLoopbackHttp = [
+    'http://127.010.0.1:11434/v1',
+    'http://127.000.000.001:11434/v1',
+    'http://127.0.0.01:11434/v1',
+    'http://0177.0.0.1:11434/v1',
+    'http://[0:0:0:0:0:0:0:1]:11434/v1',
+    'http://[0000:0000:0000:0000:0000:0000:0000:0001]:11434/v1',
+    'http://[::0001]:11434/v1',
+  ];
+
+  assert.equal(isLoopbackHostname('127.010.0.1'), false);
+  assert.equal(isLoopbackHostname('127.000.000.001'), false);
+  assert.equal(isLoopbackHostname('[0:0:0:0:0:0:0:1]'), false);
+
+  const stdLoopTarget = resolveEndpointTarget({ provider: 'custom', baseUrl: 'http://127.8.0.1:11434/v1' });
+  assert.equal(stdLoopTarget.ok, true);
+  let wireHits = 0;
+  const gated = createGatedFetch(async () => {
+    wireHits += 1;
+    throw new Error('must not reach rawFetch');
+  }, { allowed: true, code: 'local-no-auth', apiKey: null, omitAuth: true, target: stdLoopTarget, boundOrigin: null, boundTargetId: null });
+
+  for (const url of nonCanonicalLoopbackHttp) {
+    assert.equal(isSecureTransportUrl(url), false, `isSecureTransportUrl failed to reject ${url}`);
+    const parsed = parseEndpointBase(url);
+    assert.equal(parsed.ok, false, `parseEndpointBase failed to reject ${url}`);
+    assert.equal(parsed.code, 'insecure-http', `expected insecure-http for ${url}, got ${parsed.code}`);
+    assert.equal(resolveEndpointTarget({ provider: 'custom', baseUrl: url }).code, 'insecure-http');
+    assert.equal(endpointUrl(url, 'chat/completions'), null);
+
+    assert.throws(() => headersFor('sk-placeholder', false, `${url}/chat/completions`), (err) => err?.code === 'insecure-http');
+    await assert.rejects(() => gated(`${url}/chat/completions`, { method: 'POST' }), (err) => err?.code === 'insecure-http');
+    await assert.rejects(
+      () => chatJson({ fetch: async () => { wireHits += 1; throw new Error('never'); }, baseUrl: url, apiKey: '', omitAuth: true, model: 'm', temperature: 0.2, system: 's', user: 'u' }),
+      (err) => err?.code === 'insecure-http',
+    );
+  }
+  assert.equal(wireHits, 0);
+
+  // Standard canonical loopback HTTP literals remain 100% accepted:
+  for (const goodUrl of [
+    'http://127.0.0.1:11434/v1',
+    'http://127.8.0.1:11434/v1',
+    'http://localhost:11434/v1',
+    'http://LOCALHOST:11434/v1',
+    'http://ollama.localhost:11434/v1',
+    'http://[::1]:11434/v1',
+  ]) {
+    assert.equal(isSecureTransportUrl(goodUrl), true, `standard loopback ${goodUrl} rejected`);
+    const p = parseEndpointBase(goodUrl);
+    assert.equal(p.ok, true, `parseEndpointBase rejected standard loopback ${goodUrl}`);
+    assert.equal(p.isLocal, true);
   }
 });
 await Promise.all(pending);

@@ -130,6 +130,17 @@ export const fingerprintApiKey = (saltHex, rawApiKey) => {
   return `hmac-sha256:${hmacSha256Hex(saltHex, key)}`;
 };
 
+const isUnconfirmedMarker = (targetId) => !targetId || targetId === UNCONFIRMED_KEY_TARGET || targetId === LEGACY_UNCONFIRMED_TARGET;
+
+/** Joint salted HMAC authenticating `(origin, targetId, localAuth, apiKey)` so plaintext storage edits cannot redirect bound keys. */
+export const computeBindingMac = (saltHex, rawApiKey, { targetId, origin, localAuth } = {}) => {
+  const key = normalizeSecret(rawApiKey);
+  if (!key || !saltHex || isUnconfirmedMarker(targetId) || typeof origin !== 'string' || !origin) {
+    return null;
+  }
+  return `hmac-sha256:${hmacSha256Hex(saltHex, `v2|${origin}|${targetId}|${localAuth ? 1 : 0}|${key}`)}`;
+};
+
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
@@ -185,8 +196,6 @@ export const redactSecret = (text, apiKey = '') => {
 
 const isValidSalt = (salt) => typeof salt === 'string' && /^[0-9a-f]{32,128}$/i.test(salt);
 
-const isUnconfirmedMarker = (targetId) => !targetId || targetId === UNCONFIRMED_KEY_TARGET || targetId === LEGACY_UNCONFIRMED_TARGET;
-
 const isAllowedTransportUrl = (input) => isSecureTransportUrl(input instanceof URL ? input.toString() : input);
 
 const hasValidBoundOrigin = (saved) => {
@@ -204,10 +213,10 @@ const hasValidBoundOrigin = (saved) => {
 const formatUnconfirmedMessage = (target, previousLabel, isUnverifiedKey = false) => {
   const nextName = target?.label || target?.origin || '新接口';
   if (isUnverifiedKey) {
-    return `检测到已有 API 密钥尚未确认来源（当前接口「${nextName}」）：为防止旧密钥误发至新服务商，已暂停携带密钥请求。请重新输入新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
+    return `检测到已有 API 密钥尚未确认来源（当前接口「${nextName}」）：为防止旧密钥误发至新服务商，已暂停携带密钥请求。请更换新密钥（或先清空再重填），或在设置中开启“确认将当前密钥用于新接口”`;
   }
   const prevName = previousLabel && !isUnconfirmedMarker(previousLabel) ? `（原绑定于「${previousLabel}」）` : '';
-  return `接口来源已变更为「${nextName}」${prevName}：为防止旧 API 密钥泄露，已暂停携带旧密钥请求。请更换新密钥，或在设置中开启“确认将当前密钥用于新接口”`;
+  return `接口来源已变更为「${nextName}」${prevName}：为防止旧 API 密钥泄露，已暂停携带旧密钥请求。请更换新密钥（或先清空再重填），或在设置中开启“确认将当前密钥用于新接口”`;
 };
 
 /**
@@ -215,7 +224,7 @@ const formatUnconfirmedMessage = (target, previousLabel, isUnverifiedKey = false
  * All AI outbound paths (auto-analysis, prefetch, manual reanalyze, testConnection, requestDirection)
  * MUST obtain credentials exclusively through this gate.
  */
-export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainContext = () => true }) => {
+export const createKeyBindingGate = ({ store, getSecret, hasSecret = null, resolveTarget, isMainContext = () => true }) => {
   let state = null;
   let bootSecretVerified = false;
   let initialBootSecretPromise = null;
@@ -230,7 +239,12 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
 
   const persist = async (nextState) => {
     if (!isMainContext()) return;
-    state = nextState;
+    state = {
+      ...nextState,
+      localAuth: Boolean(nextState.localAuth),
+      bindingMac: typeof nextState.bindingMac === 'string' ? nextState.bindingMac : null,
+      awaitingTarget: false,
+    };
     await store.set(BINDING_STORAGE_KEY, {
       v: BINDING_VERSION,
       salt: state.salt,
@@ -238,7 +252,8 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       targetId: state.targetId,
       origin: state.origin,
       label: state.label,
-      localAuth: Boolean(state.localAuth),
+      localAuth: state.localAuth,
+      bindingMac: state.bindingMac,
       awaitingTarget: false,
       updatedAt: state.updatedAt,
     });
@@ -248,6 +263,15 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
     if (!isMainContext()) return { ok: false, value: '' };
     try {
       const raw = await getSecret();
+      if (raw === null || raw === undefined) {
+        if (typeof hasSecret === 'function') {
+          const exists = await hasSecret();
+          if (exists === true) {
+            return { ok: false, value: '' };
+          }
+        }
+        return { ok: true, value: '' };
+      }
       return { ok: true, value: normalizeSecret(raw) };
     } catch {
       return { ok: false, value: '' };
@@ -275,12 +299,13 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         origin: validOrigin ? saved.origin : null,
         label: validOrigin && typeof saved.label === 'string' ? saved.label : null,
         localAuth: Boolean(validOrigin && saved.localAuth),
+        bindingMac: validOrigin && typeof saved.bindingMac === 'string' ? saved.bindingMac : null,
         awaitingTarget: false,
         updatedAt: Number(saved.updatedAt) || Date.now(),
       };
     }
 
-    // Fail-closed on transient secret store error: preserve existing binding intact without erasing `keyFp` or marking boot verified!
+    // Fail-closed on transient secret store error (or undecryptable null while `hasSecret` is true): preserve existing binding intact!
     if (!secretRes.ok) return;
 
     const currentFp = fingerprintApiKey(salt, secretRes.value);
@@ -297,6 +322,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
           origin: null,
           label: null,
           localAuth: false,
+          bindingMac: null,
           awaitingTarget: false,
           updatedAt: Date.now(),
         });
@@ -304,12 +330,21 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       return;
     }
 
-    // Preserve existing binding ONLY when `saved` is valid, its bound origin is a safe transport URL, AND its salted HMAC matches `currentFp`.
-    if (validSaved && state?.keyFp === currentFp && hasValidBoundOrigin(saved)) {
+    // Preserve existing binding ONLY when `saved` is valid, its bound origin is safe, `keyFp` matches, AND joint `bindingMac` authenticates `(origin, targetId, localAuth)`.
+    const expectedMac = validSaved ? computeBindingMac(salt, secretRes.value, saved) : null;
+    if (
+      validSaved
+      && state?.keyFp === currentFp
+      && hasValidBoundOrigin(saved)
+      && expectedMac
+      && typeof saved.bindingMac === 'string'
+      && saved.bindingMac === expectedMac
+    ) {
+      state.bindingMac = expectedMac;
       return;
     }
 
-    // Upgrade without `keyBinding`, malformed `keyBinding`, or startup key fingerprint mismatch:
+    // Upgrade without `keyBinding`, missing/tampered `bindingMac`, malformed `keyBinding`, or startup key fingerprint mismatch:
     // Mark pre-existing key of unproven origin as pending confirmation (`UNCONFIRMED_KEY_TARGET`) and pause keyed requests.
     await persist({
       v: BINDING_VERSION,
@@ -319,6 +354,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       origin: null,
       label: null,
       localAuth: false,
+      bindingMac: null,
       awaitingTarget: false,
       updatedAt: Date.now(),
     });
@@ -328,7 +364,23 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
   const syncLocked = async (config, { clearSessionAwaiting = false } = {}) => {
     const target = resolveTarget(config);
     await ensureBootedLocked();
-    if (clearSessionAwaiting) sessionAwaitingTargetFp = null;
+    if (clearSessionAwaiting && sessionAwaitingTargetFp) {
+      sessionAwaitingTargetFp = null;
+      if (state && state.keyFp && state.targetId === null) {
+        await persist({
+          v: BINDING_VERSION,
+          salt: state.salt,
+          keyFp: state.keyFp,
+          targetId: UNCONFIRMED_KEY_TARGET,
+          origin: null,
+          label: null,
+          localAuth: false,
+          bindingMac: null,
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
+      }
+    }
     if (!bootSecretVerified || !state) {
       return { target, rawKey: '', currentFp: null, secretUnavailable: true };
     }
@@ -342,7 +394,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
     if (!currentFp) {
       sessionAwaitingTargetFp = null;
       if (state.keyFp !== null || state.targetId !== null) {
-        await persist({ v: BINDING_VERSION, salt: state.salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, awaitingTarget: false, updatedAt: Date.now() });
+        await persist({ v: BINDING_VERSION, salt: state.salt, keyFp: null, targetId: null, origin: null, label: null, localAuth: false, bindingMac: null, awaitingTarget: false, updatedAt: Date.now() });
       }
       return { target, rawKey: '', currentFp: null, secretUnavailable: false };
     }
@@ -358,33 +410,47 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         origin: null,
         label: null,
         localAuth: false,
+        bindingMac: null,
         awaitingTarget: false,
         updatedAt: Date.now(),
       });
       return { target, rawKey, currentFp, secretUnavailable: false };
     }
 
-    // Complete one-time binding ONLY if the user explicitly saved a new key while URL was empty earlier in this active session.
-    if (
-      sessionAwaitingTargetFp
-      && sessionAwaitingTargetFp === currentFp
-      && state.targetId === null
-      && target.ok
-      && !target.isLocal
-      && isAllowedTransportUrl(target.origin)
-    ) {
-      sessionAwaitingTargetFp = null;
-      await persist({
-        v: BINDING_VERSION,
-        salt: state.salt,
-        keyFp: currentFp,
-        targetId: target.targetId,
-        origin: target.origin,
-        label: target.label,
-        localAuth: false,
-        awaitingTarget: false,
-        updatedAt: Date.now(),
-      });
+    // Complete one-time binding ONLY if the user explicitly saved a new key while URL was empty earlier in this active session,
+    // AND immediately revoke `sessionAwaitingTargetFp` if the target leaves `no-endpoint` for local/invalid URLs!
+    if (sessionAwaitingTargetFp) {
+      if (sessionAwaitingTargetFp === currentFp && state.targetId === null && target.ok && !target.isLocal && isAllowedTransportUrl(target.origin)) {
+        sessionAwaitingTargetFp = null;
+        await persist({
+          v: BINDING_VERSION,
+          salt: state.salt,
+          keyFp: currentFp,
+          targetId: target.targetId,
+          origin: target.origin,
+          label: target.label,
+          localAuth: false,
+          bindingMac: computeBindingMac(state.salt, rawKey, { targetId: target.targetId, origin: target.origin, localAuth: false }),
+          awaitingTarget: false,
+          updatedAt: Date.now(),
+        });
+      } else if (!(!target.ok && target.code === 'no-endpoint')) {
+        sessionAwaitingTargetFp = null;
+        if (state.targetId === null) {
+          await persist({
+            v: BINDING_VERSION,
+            salt: state.salt,
+            keyFp: currentFp,
+            targetId: UNCONFIRMED_KEY_TARGET,
+            origin: null,
+            label: null,
+            localAuth: false,
+            bindingMac: null,
+            awaitingTarget: false,
+            updatedAt: Date.now(),
+          });
+        }
+      }
     }
     return { target, rawKey, currentFp, secretUnavailable: false };
   };
@@ -406,10 +472,17 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         message: '暂时无法读取加密密钥库，已暂停在线 AI 请求',
       };
     }
+    const activeBindingMac = currentFp ? computeBindingMac(state.salt, rawKey, state) : null;
+    const hasAuthenticatedBinding = Boolean(
+      activeBindingMac
+      && typeof state.bindingMac === 'string'
+      && state.bindingMac === activeBindingMac,
+    );
     if (target.isLocal) {
       const explicitLocalAuth = Boolean(
         currentFp
         && state.localAuth
+        && hasAuthenticatedBinding
         && state.keyFp === currentFp
         && !isUnconfirmedMarker(state.targetId)
         && state.targetId === target.targetId
@@ -437,7 +510,8 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       };
     }
     if (
-      state.keyFp === currentFp
+      hasAuthenticatedBinding
+      && state.keyFp === currentFp
       && !isUnconfirmedMarker(state.targetId)
       && state.targetId === target.targetId
       && state.origin === target.origin
@@ -491,7 +565,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
       return withLock(async () => evaluateDecision(await syncLocked(config, options)));
     },
 
-    /** Explicit user-initiated secret save/clear event from `folium.secrets.subscribe`: binds newly saved key to active remote HTTPS target. */
+    /** Explicit user-initiated secret save/clear event from `folium.secrets.subscribe`: binds ONLY a genuinely new/changed key to active remote HTTPS target. */
     bindSavedSecret(config) {
       if (!isMainContext()) {
         const target = resolveTarget(config);
@@ -510,6 +584,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
         if (!bootSecretVerified || !state) {
           return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
         }
+        const previousKeyFp = state.keyFp;
         const secretRes = await readCurrentSecret();
         if (!secretRes.ok) {
           return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: true });
@@ -526,10 +601,16 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
             origin: null,
             label: null,
             localAuth: false,
+            bindingMac: null,
             awaitingTarget: false,
             updatedAt: Date.now(),
           });
           return evaluateDecision({ target, rawKey: '', currentFp: null, secretUnavailable: false });
+        }
+
+        // Guard against initial `secrets.subscribe` replay or no-op save notifications where the key fingerprint did NOT change!
+        if (previousKeyFp && currentFp === previousKeyFp) {
+          return evaluateDecision({ target, rawKey, currentFp, secretUnavailable: false });
         }
 
         if (target.ok && !target.isLocal && isAllowedTransportUrl(target.origin)) {
@@ -542,6 +623,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
             origin: target.origin,
             label: target.label,
             localAuth: false,
+            bindingMac: computeBindingMac(state.salt, rawKey, { targetId: target.targetId, origin: target.origin, localAuth: false }),
             awaitingTarget: false,
             updatedAt: Date.now(),
           });
@@ -555,6 +637,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
             origin: null,
             label: null,
             localAuth: false,
+            bindingMac: null,
             awaitingTarget: false,
             updatedAt: Date.now(),
           });
@@ -568,6 +651,7 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
             origin: null,
             label: null,
             localAuth: false,
+            bindingMac: null,
             awaitingTarget: false,
             updatedAt: Date.now(),
           });
@@ -606,9 +690,16 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
           }
           return { ok: false, code: 'no-key', target, message: '当前尚未填写 API 密钥，请先在设置中填写 API 密钥' };
         }
+        const nextLocalAuth = Boolean(target.isLocal);
+        const nextBindingMac = computeBindingMac(state.salt, secretRes.value, {
+          targetId: target.targetId,
+          origin: target.origin,
+          localAuth: nextLocalAuth,
+        });
         if (
           !target.isLocal
           && state.keyFp === currentFp
+          && state.bindingMac === nextBindingMac
           && !isUnconfirmedMarker(state.targetId)
           && state.targetId === target.targetId
           && state.origin === target.origin
@@ -623,7 +714,8 @@ export const createKeyBindingGate = ({ store, getSecret, resolveTarget, isMainCo
           targetId: target.targetId,
           origin: target.origin,
           label: target.label,
-          localAuth: Boolean(target.isLocal),
+          localAuth: nextLocalAuth,
+          bindingMac: nextBindingMac,
           awaitingTarget: false,
           updatedAt: Date.now(),
         });

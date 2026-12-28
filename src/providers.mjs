@@ -79,8 +79,23 @@ export const isLoopbackHostname = (hostname) => {
   if (host === 'localhost') return true;
   if (/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost$/.test(host)) return true;
   if (host === '[::1]' || host === '::1') return true;
-  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(host)) return true;
   return false;
+};
+
+const extractRawAuthorityHost = (urlStr) => {
+  const schemeIdx = urlStr.indexOf('://');
+  if (schemeIdx === -1) return '';
+  const authority = (urlStr.slice(schemeIdx + 3).split(/[/?#]/)[0] ?? '');
+  if (!authority || authority.includes('@')) return '';
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx === -1) return '';
+    const afterBracket = authority.slice(closeIdx + 1);
+    if (afterBracket && !/^:\d+$/.test(afterBracket)) return '';
+    return authority.slice(0, closeIdx + 1);
+  }
+  return authority.replace(/:\d+$/, '');
 };
 
 /** Verifies a URL string uses `https:` or standard un-obfuscated loopback `http:` without embedded credentials. */
@@ -98,16 +113,14 @@ export const isSecureTransportUrl = (rawUrl) => {
   const authorityPart = (str.split('://')[1] ?? '').split(/[/?#]/)[0];
   if (authorityPart.includes('@')) return false;
   if (parsed.protocol === 'http:') {
-    const rawHost = authorityPart.startsWith('[')
-      ? authorityPart.slice(0, authorityPart.indexOf(']') + 1)
-      : authorityPart.replace(/:\d+$/, '');
-    if (/^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawHost)) return false;
+    const rawHost = extractRawAuthorityHost(str);
+    if (!rawHost || rawHost.toLowerCase() !== parsed.hostname.toLowerCase()) return false;
     if (!isLoopbackHostname(parsed.hostname)) return false;
   }
   return true;
 };
 
-const looksLikeBareLocalHost = (raw) => /^(?:localhost|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw);
+const looksLikeBareLocalHost = (raw) => /^(?:localhost|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw);
 
 /**
  * Parses and normalizes a raw base URL string into canonical `{ origin, basePath, canonicalUrl, isLocal }`,
@@ -171,9 +184,9 @@ export const parseEndpointBase = (rawBase) => {
   if (!parsed.hostname) {
     return { ok: false, code: 'invalid-url', error: '接口地址缺少有效域名或主机名' };
   }
-  const rawAuthorityHost = (candidate.split('://')[1] ?? '').split(/[/?#]/)[0].replace(/:\d+$/, '');
-  const nonStandardIpv4Loopback = /^127\./.test(parsed.hostname) && !/^127(?:\.\d{1,3}){3}$/.test(rawAuthorityHost);
-  const isLocal = !nonStandardIpv4Loopback && isLoopbackHostname(parsed.hostname);
+  const rawHost = extractRawAuthorityHost(candidate);
+  const literalLoopbackMatch = Boolean(rawHost) && rawHost.toLowerCase() === parsed.hostname.toLowerCase();
+  const isLocal = literalLoopbackMatch && isLoopbackHostname(parsed.hostname);
   if (parsed.protocol === 'http:' && !isLocal) {
     return { ok: false, code: 'insecure-http', error: INSECURE_HTTP_ERROR };
   }

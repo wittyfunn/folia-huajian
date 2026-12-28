@@ -168,6 +168,7 @@ export const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, t
   const keyGate = createKeyBindingGate({
     store,
     getSecret: () => folium.secrets.get('apiKey'),
+    hasSecret: () => folium.secrets?.has?.('apiKey'),
     resolveTarget: resolveEndpointTarget,
     isMainContext,
   });
@@ -670,6 +671,7 @@ export const createDirector = ({ folium, store, getConfig, retryDelayMs = 350, t
         },
         setAudio(features, state, time = null) {
           applyAudio(entry, features, state, { time });
+          if (!isMainContext()) return;
           const now = Date.now();
           if (now - (entry.audioSavedAt ?? 0) > 20000) {
             entry.audioSavedAt = now;
@@ -956,6 +958,11 @@ const CONFIRM_COOLDOWN_MS = 150;
  * and all AI commands onto a `director` instance.
  */
 export const wireAiControlPlane = ({ folium, section, getConfig, director, command }) => {
+  if (folium.env?.context !== 'main') {
+    return () => {
+      director.dispose();
+    };
+  }
   let resettingConfirmToggle = false;
   const bootValues = { ...(section.settings.get() ?? {}) };
   if (bootValues.confirmKeyOrigin === true) {
